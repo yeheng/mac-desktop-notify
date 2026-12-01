@@ -224,6 +224,32 @@
   opacity: 1;
 }
 
+/* dwell 倒计时条：贴内底边、随剩余预算由右向左收缩；Rust 权威，前端插值。
+   坐在卡片底部 padding 区，不压正文/按钮；hold 时变暗表示冻结。 */
+.toast-dwell {
+  position: absolute;
+  left: var(--toast-card-radius);
+  right: var(--toast-card-radius);
+  bottom: 0;
+  height: 3px;
+  overflow: hidden;
+  border-bottom-left-radius: var(--toast-card-radius);
+  border-bottom-right-radius: var(--toast-card-radius);
+  pointer-events: none;
+  z-index: 1;
+}
+.toast-dwell-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  height: 100%;
+  background: var(--toast-accent);
+  opacity: 0.7;
+  /* 无 width transition：倒计时由 rAF 逐帧驱动，避免与 JS 插值相互打架。 */
+}
+.toast-dwell[data-held="true"] .toast-dwell-fill {
+  opacity: 0.35;
+}
+
 .toast-card-inner {
   position: relative;
   display: flex;
@@ -442,8 +468,10 @@
 .toast-card-body-clip {
   overflow: hidden;
   min-height: 0;
-  /* 超长正文在此截断（设计变更：无点击展开，恒直显）。 */
-  max-height: var(--toast-body-max, 320px);
+  /* 超长正文在此截断（设计变更：无点击展开，恒直显）。
+     预算 = 单卡上限与栈上限取小者：栈上限由 Rust 按「屏幕可见区 × 60%」
+     下发（--toast-max-stack-height），小屏上正文自动收窄。 */
+  max-height: min(var(--toast-body-max, 320px), var(--toast-max-stack-height, 320px));
 }
 
 /* 截断指示：底部 26px 渐隐（mask 作用于内容本身，玻璃/纯色底皆宜）。 */
@@ -590,6 +618,10 @@
   background: color-mix(in srgb, var(--toast-accent) 85%, transparent);
 }
 
+.toast-action-capsule[data-primary="true"]:active {
+  background: color-mix(in srgb, var(--toast-accent) 70%, transparent);
+}
+
 .toast-action-capsule[data-primary="false"] {
   background: color-mix(in srgb, var(--toast-text-primary) 10%, transparent);
   color: var(--toast-text-primary);
@@ -597,6 +629,10 @@
 
 .toast-action-capsule[data-primary="false"]:hover {
   background: color-mix(in srgb, var(--toast-text-primary) 16%, transparent);
+}
+
+.toast-action-capsule[data-primary="false"]:active {
+  background: color-mix(in srgb, var(--toast-text-primary) 6%, transparent);
 }
 
 .toast-comment {

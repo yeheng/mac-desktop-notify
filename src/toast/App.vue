@@ -6,9 +6,14 @@
  */
 import ToastStack from "@/components/toast/ToastStack.vue";
 
-// 调试纯色模式：VITE_DEBUG_SOLID=1（.env），视觉验收时移除。
-// 调试纯色模式：视觉验收时改回 false（恢复原生毛玻璃）。
-const debugSolid = true;
+/**
+ * 调试纯色模式：VITE_DEBUG_SOLID=1（.env）。
+ *
+ * 毛玻璃在亮色壁纸下难辨，调试期用 DOM 纯色盖住原生材质面。
+ * 默认**关**——开着的话整张卡被不透明底色盖住，下面那套
+ * NSVisualEffectView 机制等于被静音，既看不见也验不了。
+ */
+const debugSolid = import.meta.env.VITE_DEBUG_SOLID === "1";
 </script>
 
 <template>

@@ -11,8 +11,8 @@
  * 原生材质面在整段退场期间由 useFrameReporter 持续上报。
  */
 import { reactive } from "vue";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { invokeQuiet, invokeSafe } from "@/lib/invoke";
 import type {
   NotificationAction,
   Presentation,
@@ -23,7 +23,6 @@ import type {
 
 const DEFAULT_SETTINGS: ToastSettings = {
   position: "topRight",
-  material: "popover",
   opacity: 1,
   motionEnter: "slide",
   motionExit: "slide",
@@ -35,8 +34,20 @@ const DEFAULT_SETTINGS: ToastSettings = {
   ageOutCriticals: true,
   quietMode: "off",
   reduceMotion: false,
+  reduceTransparency: false,
+  fullscreenHide: true,
+  screenRecordingExclude: true,
   soundEnabled: true,
   hapticsEnabled: true,
+  persistHistory: true,
+  httpEnabled: true,
+  httpPort: 4770,
+  socketEnabled: true,
+  socketPath: null,
+  systemNotificationMode: "whenHidden",
+  skin: "windows",
+  hotkeyEnabled: true,
+  autostart: false,
 };
 
 interface StoreState {
@@ -46,7 +57,6 @@ interface StoreState {
   unreadCount: number;
   silenced: boolean;
   maxStackHeight: number;
-  ready: boolean;
 }
 
 const state = reactive<StoreState>({
@@ -55,8 +65,7 @@ const state = reactive<StoreState>({
   settings: { ...DEFAULT_SETTINGS },
   unreadCount: 0,
   silenced: false,
-  maxStackHeight: 0,
-  ready: false,
+  maxStackHeight: 540,
 });
 
 /** 拖拽中的实时偏移（退场时从当前偏移续滑，对应 Swift withAnimation(exit)）。 */
@@ -74,7 +83,6 @@ function applyState(next: ToastState) {
   state.unreadCount = next.unreadCount;
   state.silenced = next.silenced;
   state.maxStackHeight = next.maxStackHeight;
-  state.ready = true;
 }
 
 let unlisten: (() => void) | null = null;
@@ -84,17 +92,9 @@ export async function initStore() {
   unlisten = await listen<ToastState>("toast://state", (event) => {
     applyState(event.payload);
   });
-  try {
-    const initial = await invoke<ToastState>("get_state");
-    applyState(initial);
-  } catch {
-    // 首帧未就绪时保持默认值，事件会补上。
-  }
-}
-
-export function disposeStore() {
-  unlisten?.();
-  unlisten = null;
+  // 再拉一次快照兜底（事件流会覆盖它）。失败时保持默认值——事件会补上。
+  const res = await invokeQuiet<ToastState>("get_state");
+  if (res.ok) applyState(res.value);
 }
 
 export const toastStore = {
@@ -124,58 +124,74 @@ export const toastStore = {
   // ---- 交互意图 → Rust ----------------------------------------------------
 
   tap(id: string) {
-    void invoke("tap_card", { id });
+    void invokeSafe("tap_card", { id }, "标记已读失败");
   },
   close(id: string) {
-    void invoke("close_card", { id });
+    void invokeSafe("close_card", { id }, "关闭通知失败");
   },
   hover(id: string, hovering: boolean) {
-    void invoke("set_hovering", { id, hovering });
+    // 高频路径：只记日志，不推通知（鼠标来回移动就能刷满通知）。
+    void invokeQuiet("set_hovering", { id, hovering });
   },
   setStackExpanded(expanded: boolean) {
-    void invoke("set_stack_expanded", { expanded });
+    void invokeSafe("set_stack_expanded", { expanded }, "展开/收起失败");
   },
   performAction(cardId: string, action: NotificationAction, comment?: string) {
-    void invoke("perform_action", { cardId, action, comment: comment ?? null });
+    void invokeSafe(
+      "perform_action",
+      { cardId, action, comment: comment ?? null },
+      "动作执行失败",
+    );
   },
   dragDismiss(id: string) {
-    void invoke("drag_dismiss", { id });
+    void invokeSafe("drag_dismiss", { id }, "滑走失败");
+  },
+  haptic(kind: string) {
+    if (state.settings.hapticsEnabled) void invokeQuiet("haptic", { kind });
   },
   remindLater(id: string, seconds: number) {
-    void invoke("remind_later", { id, seconds });
+    void invokeSafe("remind_later", { id, seconds }, "稍后提醒失败");
   },
 
   // ---- 演示 / 静默 --------------------------------------------------------
 
   pushDemo() {
-    void invoke("push_demo");
+    void invokeSafe("push_demo", undefined, "演示推送失败");
   },
   clearAll() {
-    void invoke("clear_all");
+    void invokeSafe("clear_all", undefined, "清空消息失败");
   },
   silence(minutes = 60) {
-    void invoke("silence", { minutes });
+    void invokeSafe("silence", { minutes }, "静默设置失败");
   },
   resumeSilence() {
-    void invoke("resume_silence");
+    void invokeSafe("resume_silence", undefined, "取消静默失败");
   },
 
   // ---- 原生材质面同步 ------------------------------------------------------
 
+  /**
+   * 上报原生材质面的几何。
+   *
+   * **空数组 = 「把全部原生面清掉」**，不是「没东西可发」——它是唯一的
+   * 拆除信号。曾经这里有一句 `if (frames.length === 0) return;` 把空数组
+   * 当噪声吞掉：Rust 于是永远收不到拆除信号，原生面泄漏，LAST_FRAMES
+   * 留着旧矩形，点击穿透继续按已经消失的卡片判定命中。
+   */
   reportFrames(frames: SurfaceFrame[]) {
-    if (frames.length === 0) return;
-    void invoke("report_frames", { frames });
+    // 每帧路径：只记日志。
+    void invokeQuiet("report_frames", { frames });
   },
   reportContentHeight(height: number) {
-    void invoke("report_content_height", { height });
+    void invokeQuiet("report_content_height", { height });
   },
   borrowKey() {
-    void invoke("borrow_key");
+    void invokeSafe("borrow_key", undefined, "无法获取键盘输入焦点");
   },
   releaseKey() {
-    void invoke("release_key");
+    void invokeQuiet("release_key");
   },
   openUrl(url: string) {
-    void invoke("open_url", { url });
+    void invokeSafe("open_url", { url }, "打开链接失败");
   },
 };

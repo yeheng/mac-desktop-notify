@@ -1,0 +1,27 @@
+[package]
+name = "gpui-nc"
+version = "0.1.0"
+edition = "2024"
+description = "macOS 通知中心复刻：gpui_kit 实现的 toast 横幅栈 + 历史面板 + HTTP/WS/Unix socket 三通道 API"
+license = "MIT"
+
+[dependencies]
+gpui-kit = { version = "0.12", features = ["test-support"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+unicode-segmentation = "1"
+futures = "0.3"
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+debug = true
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+redundant_clone = "deny"

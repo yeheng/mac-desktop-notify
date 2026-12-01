@@ -22,11 +22,12 @@ export default defineConfig({
     target: "safari16",
     minify: false,
     sourcemap: false,
-    // 每窗口一个 webview：toast 与 settings 各自的入口 HTML。
+    // 每窗口一个 webview：toast、settings、win11（Windows 复刻壳）各自入口 HTML。
     rollupOptions: {
       input: {
         toast: path.resolve(__dirname, "toast.html"),
         settings: path.resolve(__dirname, "settings.html"),
+        win11: path.resolve(__dirname, "win11.html"),
       },
     },
   },

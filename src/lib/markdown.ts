@@ -113,26 +113,6 @@ function matchListMarker(line: string): { ordered: boolean; text: string } | nul
  * Swift `MarkdownPreview.text(_:maxLines:)`：Markdown → 纯文本摘要。
  * 代码块整体丢弃，语法标记永不泄漏，最多 maxLines 行以空格连接。
  */
-export function previewText(body: string, maxLines: number): string {
-  if (maxLines <= 0 || body.length === 0) return "";
-  const lines = segments(body)
-    .flatMap((segment) => {
-      switch (segment.kind) {
-        case "prose":
-          return segment.lines;
-        case "heading":
-          return [segment.text];
-        case "list":
-          return segment.items;
-        case "code":
-          return [];
-      }
-    })
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  if (lines.length === 0) return "";
-  return lines.slice(0, maxLines).join(" ");
-}
 
 /* ------------------------------------------------------------------------
  * 行内 Markdown（Swift `AttributedString(markdown:options:.inlineOnly…)`）

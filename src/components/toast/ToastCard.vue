@@ -15,6 +15,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import { toastStore } from "@/stores/notifications";
 import { clockTime } from "@/lib/relativeTime";
+import { useDwellProgress } from "@/composables/useDwellProgress";
 import {
   DRAG_OPACITY_RANGE,
   rubberBand,
@@ -115,6 +116,7 @@ function onPointerUp(event: PointerEvent) {
     // 滑走：从当前偏移续滑到屏幕外（Swift withAnimation(exitAnimation)）。
     toastStore.setDragOffset(props.presentation.id, dragX.value);
     toastStore.dragDismiss(props.presentation.id);
+    toastStore.haptic("swipe");
   } else {
     // 短拖弹回（Swift .spring(response: 0.3, dampingFraction: 0.8)）。
     springBack.value = true;
@@ -153,6 +155,7 @@ function onLeave() {
 
 function onClose() {
   toastStore.close(props.presentation.id);
+  toastStore.haptic("close");
 }
 
 function onContextMenu(event: MouseEvent) {
@@ -173,6 +176,12 @@ function onBodyClick(event: MouseEvent) {
 
 const item = computed(() => props.presentation);
 const progress = computed(() => item.value.island?.progress ?? null);
+
+// dwell 倒计时条：Rust 是权威（广播 dwellRemaining），这里只做平滑视觉插值。
+const { progress: dwellProgress, held: dwellHeld } = useDwellProgress(
+  () => props.presentation,
+  () => props.settings.reduceMotion,
+);
 
 // ---- 超长截断：max-height 之外的内容裁掉（渐隐），按钮不受影响 --------
 const bodyClip = ref<HTMLElement | null>(null);
@@ -267,6 +276,16 @@ const hasMeta = computed(() => item.value.occurrences > 1 || item.value.tags.len
 
     <div class="toast-card-border" />
     <div class="toast-card-wash" />
+
+    <!-- dwell 倒计时条：贴底、随剩余预算收缩；hold 时变暗冻住 -->
+    <div
+      v-if="dwellProgress !== null"
+      class="toast-dwell"
+      :data-held="dwellHeld"
+      aria-hidden="true"
+    >
+      <div class="toast-dwell-fill" :style="{ width: `${(dwellProgress ?? 0) * 100}%` }" />
+    </div>
 
     <!-- hover 显隐的关闭圆盘：探出左上角，背面同为原生材质 -->
     <button

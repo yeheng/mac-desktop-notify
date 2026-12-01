@@ -12,10 +12,10 @@
  * 分组只是视觉：Rust 侧已把同组重复推送合并为一条（occurrences 累计），
  * 这里只负责把连续同组卡片相邻并标注。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { toastStore } from "@/stores/notifications";
 import { useFrameReporter } from "@/composables/useFrameReporter";
-import { membershipOffsetTransform, membershipTransition } from "@/lib/motion";
+import { membershipOffsetTransform, membershipTransition, springEase } from "@/lib/motion";
 import ToastCard from "./ToastCard.vue";
 import DeckEdges from "./DeckEdges.vue";
 import ToastContextMenu from "./ToastContextMenu.vue";
@@ -34,6 +34,53 @@ const isBottom = computed(() => {
   return p === "bottomRight" || p === "bottomLeft" || p === "bottomCenter";
 });
 
+// ---- 整栈入场（空 → 非空）：整个栈从锚点边缘滑入 ------------------------
+// 原生搬 WKWebView 窗会掉帧；CSS transform 才是合成器平滑的那条路，且
+// useFrameReporter 上报的是变换后矩形，原生材质面会跟着一起滑。
+const stackEntering = ref(false);
+const stackStyle = ref<Record<string, string>>({});
+let stackEnterTimer = 0;
+
+function stackEnterTransform(): string {
+  switch (settings.value.position) {
+    case "topLeft":
+    case "bottomLeft":
+      return "translate3d(-100%, 0, 0)";
+    case "topCenter":
+      return "translate3d(0, -100%, 0)";
+    case "bottomCenter":
+      return "translate3d(0, 100%, 0)";
+    default:
+      return "translate3d(100%, 0, 0)";
+  }
+}
+
+watch(
+  () => visibleCards.value.length,
+  (n, prev) => {
+    const s = settings.value;
+    if (prev !== 0 || n === 0) return;
+    if (s.reduceMotion || s.motionEnter === "none") return;
+    stackEntering.value = true;
+    stackStyle.value = { transform: stackEnterTransform(), transition: "none" };
+    // 两帧后再上过渡：确保起始态被绘制过（与 onEnter 同法）。
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        stackStyle.value = {
+          transform: "translate3d(0, 0, 0)",
+          transition: `transform ${s.motionEnterMs}ms ${springEase(s.motionEnter, s.motionDamping)}`,
+        };
+      });
+    });
+    window.clearTimeout(stackEnterTimer);
+    stackEnterTimer = window.setTimeout(() => {
+      stackEntering.value = false;
+      stackStyle.value = {};
+    }, s.motionEnterMs + 80);
+  },
+);
+onBeforeUnmount(() => window.clearTimeout(stackEnterTimer));
+
 const menu = ref<{ cardId: string; x: number; y: number } | null>(null);
 
 function showsGroupLabel(cards: Presentation[], index: number): boolean {
@@ -44,6 +91,11 @@ function showsGroupLabel(cards: Presentation[], index: number): boolean {
   return !!previous.group && previous.group === current.group;
 }
 
+function onDeckExpand() {
+  toastStore.haptic("deck");
+  toastStore.setStackExpanded(true);
+}
+
 // ---- 成员动画（Settings 驱动；对应 ToastMotion.animation / transition） ----
 
 function onEnter(el: Element, done: () => void) {
@@ -51,7 +103,7 @@ function onEnter(el: Element, done: () => void) {
   const s = settings.value;
   const ms = s.motionEnterMs + 40;
   // 同组标签不参与成员动画（Swift 里它没有 transition）。
-  if (s.reduceMotion || s.motionEnter === "none" || element.classList.contains("group-label")) {
+  if (s.reduceMotion || s.motionEnter === "none" || stackEntering.value || element.classList.contains("group-label")) {
     done();
     return;
   }
@@ -61,7 +113,7 @@ function onEnter(el: Element, done: () => void) {
   // 两帧后再上过渡：确保起始态被绘制过，否则浏览器可能合并成无动画。
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
-      element.style.transition = membershipTransition(s.motionEnter, true, s.motionEnterMs, s.reduceMotion);
+      element.style.transition = membershipTransition(s.motionEnter, true, s.motionEnterMs, s.reduceMotion, s.motionDamping);
       element.style.transform = "none";
       element.style.opacity = "1";
     });
@@ -104,10 +156,10 @@ function onLeave(el: Element, done: () => void) {
     :data-reduce-motion="settings.reduceMotion"
     :style="{ '--toast-max-stack-height': `${toastStore.state.maxStackHeight}px` }"
   >
-    <div class="toast-stack" :data-piled="piled">
+    <div class="toast-stack" :data-piled="piled" :style="stackStyle">
       <div class="toast-deck-slot" :data-open="piled">
         <div class="toast-deck-clip">
-          <DeckEdges @expand="toastStore.setStackExpanded(true)" />
+          <DeckEdges @expand="onDeckExpand" />
         </div>
       </div>
 

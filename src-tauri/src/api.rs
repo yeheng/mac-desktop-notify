@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -119,7 +119,9 @@ fn percent_decode(raw: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() + 1 && i + 2 <= bytes.len() - 1 + 1 && i + 2 < bytes.len() + 1 => {
+            // '%' 后必须还剩两个十六进制位，否则这就不是一个转义序列
+            // （原写法是一串恒真的算术垃圾，靠 bytes.get 兜底才没出错）。
+            b'%' if i + 2 < bytes.len() => {
                 let hex = bytes.get(i + 1..i + 3);
                 match hex.and_then(|h| {
                     u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()
@@ -232,6 +234,7 @@ pub fn reason_for(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         101 => "Switching Protocols",
         _ => "Status",
     }
@@ -270,7 +273,7 @@ pub fn is_allowed_origin(origin: &str) -> bool {
 
 /// RFC 6455 的 Sec-WebSocket-Key：存在且是合法 base64（Swift handshakeKey）。
 fn valid_ws_key(key: &str) -> bool {
-    if key.is_empty() || key.len() % 4 != 0 {
+    if key.is_empty() || !key.len().is_multiple_of(4) {
         return false;
     }
     let bytes = key.as_bytes();
@@ -754,7 +757,30 @@ fn ws_session<S: RawStream>(mut stream: S, key: &str, bridge: Arc<dyn ApiBridge>
 
 const READ_DEADLINE: Duration = Duration::from_secs(30);
 
+/// 同时在线的连接数上限。每个连接一个 OS 线程，不设上限 = 一段本地脚本
+/// 就能把进程的线程数撑爆。
+const MAX_CONNECTIONS: usize = 64;
+
+static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// 连接计数守卫：连接结束（含异常退出）时归还名额。
+struct ConnectionGuard;
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn handle_connection<S: RawStream>(mut stream: S, bridge: Arc<dyn ApiBridge>) {
+    if CONNECTIONS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+        CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+        let body = r#"{"error":"连接数已达上限"}"#.as_bytes();
+        let _ = stream.write_all(&response(503, reason_for(503), body));
+        return;
+    }
+    let _guard = ConnectionGuard;
+
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 65536];
     let head = loop {
@@ -907,14 +933,16 @@ fn socket_is_live(path: &str) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
-fn start_tcp(bridge: Arc<dyn ApiBridge>, port: u16) {
+/// 绑定 TCP 监听。返回**实际**端口（传入 0 = 让系统分配）——测试需要它。
+pub(crate) fn start_tcp(bridge: Arc<dyn ApiBridge>, port: u16) -> Option<u16> {
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
         Err(e) => {
             *flags().http_error.lock().unwrap() = Some(format!("端口 {port} 无法监听：{e}"));
-            return;
+            return None;
         }
     };
+    let bound = listener.local_addr().ok().map(|a| a.port());
     flags().http.store(true, Ordering::SeqCst);
     *flags().http_error.lock().unwrap() = None;
     std::thread::spawn(move || {
@@ -924,20 +952,22 @@ fn start_tcp(bridge: Arc<dyn ApiBridge>, port: u16) {
             std::thread::spawn(move || handle_connection(stream, bridge));
         }
     });
+    bound
 }
 
-fn start_unix(bridge: Arc<dyn ApiBridge>, preferred: &str) {
+/// 绑定 Unix socket 监听。返回**实际**路径——测试需要它。
+pub(crate) fn start_unix(bridge: Arc<dyn ApiBridge>, preferred: &str) -> Option<String> {
     let (path, notice) = resolve_socket_path(preferred);
     *flags().socket_notice.lock().unwrap() = notice;
     if std::path::Path::new(&path).exists() {
         // 文件在 ≠ 死了：先探测，活着就是另一个实例的——绝不拔线。
         if socket_is_live(&path) {
             *flags().socket_error.lock().unwrap() = Some("另一个实例正在使用该 socket".into());
-            return;
+            return None;
         }
         if let Err(e) = std::fs::remove_file(&path) {
             *flags().socket_error.lock().unwrap() = Some(format!("旧 socket 文件无法移除：{e}"));
-            return;
+            return None;
         }
     }
     if let Some(dir) = std::path::Path::new(&path).parent() {
@@ -947,14 +977,14 @@ fn start_unix(bridge: Arc<dyn ApiBridge>, preferred: &str) {
         Ok(l) => l,
         Err(e) => {
             *flags().socket_error.lock().unwrap() = Some(format!("Unix socket 无法监听：{e}"));
-            return;
+            return None;
         }
     };
     // NWListener 没有权限参数；收紧刚建好的文件（0600）。
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     SOCKET_OWNED.store(true, Ordering::SeqCst);
-    *SOCKET_PATH.lock().unwrap() = Some(path);
+    *SOCKET_PATH.lock().unwrap() = Some(path.clone());
     flags().socket.store(true, Ordering::SeqCst);
     *flags().socket_error.lock().unwrap() = None;
     std::thread::spawn(move || {
@@ -964,13 +994,14 @@ fn start_unix(bridge: Arc<dyn ApiBridge>, preferred: &str) {
             std::thread::spawn(move || handle_connection(stream, bridge));
         }
     });
+    Some(path)
 }
 
 /// 启动两路监听（配置开关各管各的；失败进 flags 供 /v1/status 与设置页）。
 pub fn start(bridge: Arc<dyn ApiBridge>) {
     let config = crate::config::Config::load();
     if config.http_enabled {
-        start_tcp(bridge.clone(), config.http_port);
+        let _ = start_tcp(bridge.clone(), config.http_port);
     }
     if config.socket_enabled {
         start_unix(bridge, config.socket_path.as_deref().unwrap_or(&default_socket_path()));
@@ -1302,5 +1333,335 @@ mod tests {
         assert!(valid_ws_key("dGhlIHNhbXBsZSBub25jZQ=="));
         assert!(!valid_ws_key(""));
         assert!(!valid_ws_key("not base64!!"));
+    }
+}
+
+// ── 集成测试：真实 socket ───────────────────────────────────────────────
+//
+// 单元测试全部走 `route()` / `handle_ws_command()` 这两个纯函数，**没有
+// 任何一个跑过真实 socket**。于是这些只有真连一次才会暴露的东西一直没
+// 被验过：HTTP 头部解析与分帧、Connection: close 的响应边界、socket
+// 文件的生命周期、WS 握手与帧层、Host/Origin 闸在真实请求上的行为。
+// 这一组补的就是这一层。
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use crate::manager::ToastState;
+    use crate::model::{CardPayload, PushOutcome};
+    use std::collections::HashSet;
+    use std::io::{Read, Write};
+
+    /// 走完整线路的桥：维护一份内存历史 + 已读集，事件记下来供断言。
+    #[derive(Default)]
+    struct WireBridge {
+        items: Mutex<Vec<CardPayload>>,
+        read: Mutex<HashSet<uuid::Uuid>>,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl ApiBridge for WireBridge {
+        fn deliver(&self, item: CardPayload) -> PushOutcome {
+            self.items.lock().unwrap().push(item);
+            PushOutcome::Displayed
+        }
+        fn send(&self, event: StackEvent) {
+            let label = match &event {
+                StackEvent::ClearAll => "clear-all".into(),
+                StackEvent::ClearGroup(key) => format!("clear-group:{key}"),
+                StackEvent::Silence(None) => "resume".into(),
+                StackEvent::Silence(Some(m)) => format!("silence:{m}"),
+                _ => "other".into(),
+            };
+            self.events.lock().unwrap().push(label);
+        }
+        fn snapshot(&self) -> Option<ToastState> {
+            Some(ToastState {
+                presentations: vec![],
+                stack_expanded: false,
+                settings: crate::manager::settings_dto(&crate::config::Config::default()),
+                unread_count: 0,
+                silenced: false,
+                max_stack_height: 540.0,
+            })
+        }
+        fn history(&self) -> (Vec<CardPayload>, Vec<uuid::Uuid>) {
+            let items = self.items.lock().unwrap().clone();
+            let read = self.read.lock().unwrap().iter().copied().collect();
+            (items, read)
+        }
+    }
+
+    /// 起一条真实 TCP 监听（端口 0 = 系统分配）。
+    fn tcp_server() -> (u16, Arc<WireBridge>) {
+        let bridge = Arc::new(WireBridge::default());
+        let port = start_tcp(bridge.clone() as Arc<dyn ApiBridge>, 0).expect("TCP 监听应成功");
+        (port, bridge)
+    }
+
+    /// 起一条真实 Unix socket 监听（临时目录下的唯一路径）。
+    fn unix_server() -> (String, Arc<WireBridge>) {
+        let bridge = Arc::new(WireBridge::default());
+        let path = std::env::temp_dir()
+            .join(format!("nc-wire-{}", uuid::Uuid::new_v4()))
+            .join("api.sock");
+        let bound = start_unix(bridge.clone() as Arc<dyn ApiBridge>, path.to_str().unwrap())
+            .expect("Unix socket 监听应成功");
+        (bound, bridge)
+    }
+
+    /// 发一段原始请求，读完整响应，返回 (状态码, 头, 体)。
+    fn exchange<S: Read + Write>(mut stream: S, request: &str) -> (u16, String, String) {
+        stream.write_all(request.as_bytes()).expect("写请求");
+        stream.flush().expect("flush");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).expect("读响应");
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body.to_string())
+    }
+
+    fn http(port: u16, request: &str) -> (u16, String, String) {
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("连接 TCP");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        exchange(stream, request)
+    }
+
+    fn unix(path: &str, request: &str) -> (u16, String, String) {
+        let stream = UnixStream::connect(path).expect("连接 Unix socket");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        exchange(stream, request)
+    }
+
+    /// 构造一条带体的 POST 请求——**长度必须由代码算**，手写常量早晚会
+    /// 和体对不上（对不上时服务器会等一个永远不来的字节，测试就挂在读超时上）。
+    fn post_request(path: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    fn get_request(path: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    }
+
+    fn push_request(body: &str) -> String {
+        post_request("/v1/push", body)
+    }
+
+    // ── HTTP 线路 ────────────────────────────────────────────────────
+
+    #[test]
+    fn http_push_lands_in_history_and_status() {
+        let (port, bridge) = tcp_server();
+        let (status, head, body) = http(
+            port,
+            &push_request(r#"{"title":"构建完成","body":"12 个目标通过"}"#),
+        );
+        assert_eq!(status, 200);
+        assert!(head.contains("Connection: close"), "响应必须声明关闭：{head}");
+        assert!(head.contains("Content-Length:"), "响应必须有长度：{head}");
+        let json: Value = serde_json::from_str(&body).expect("响应体是 JSON");
+        assert_eq!(json["outcome"], "displayed");
+        assert_eq!(json["id"].as_str().unwrap().len(), 36);
+
+        // 同一份状态从另一扇门读出来。
+        let (status, _, body) = http(port, &get_request("/v1/history"));
+        assert_eq!(status, 200);
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(json["items"][0]["title"], "构建完成");
+        assert_eq!(json["items"][0]["body"], "12 个目标通过");
+
+        let (status, _, body) = http(port, &get_request("/v1/status"));
+        assert_eq!(status, 200);
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["historyCount"], 1);
+        assert_eq!(json["unreadCount"], 1);
+        assert_eq!(json["listening"]["http"], true);
+
+        assert_eq!(bridge.items.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn http_invalid_push_is_400_and_changes_nothing() {
+        let (port, bridge) = tcp_server();
+        let (status, _, body) = http(port, &push_request(r#"{"body":"没有标题"}"#));
+        assert_eq!(status, 400);
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["field"], "title");
+        assert!(bridge.items.lock().unwrap().is_empty(), "被拒的推送不进历史");
+
+        // 坏 JSON 同样是 400，不是 500。
+        let (status, _, _) = http(port, &push_request("not json"));
+        assert_eq!(status, 400);
+        assert!(bridge.items.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn http_method_and_path_gates_over_the_wire() {
+        let (port, _) = tcp_server();
+        let (status, _, body) = http(port, "GET /v1/push HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert_eq!(status, 405);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"],
+            "方法不允许"
+        );
+        let (status, _, _) = http(port, &get_request("/v1/nope"));
+        assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn http_rejects_non_local_host_header() {
+        let (port, bridge) = tcp_server();
+        let (status, _, _) = http(
+            port,
+            "GET /v1/status HTTP/1.1\r\nHost: evil.example.com\r\n\r\n",
+        );
+        assert_eq!(status, 403, "DNS rebinding 防御必须在真实请求上生效");
+        assert!(bridge.items.lock().unwrap().is_empty());
+        // 缺席 Host 头 = 非浏览器客户端，放行。
+        let (status, _, _) = http(port, "GET /v1/status HTTP/1.1\r\n\r\n");
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn http_oversized_body_is_413_not_malformed() {
+        let (port, _) = tcp_server();
+        let big = "x".repeat(MAX_BODY_LENGTH + 1);
+        let (status, _, body) = http(port, &push_request(&big));
+        assert_eq!(status, 413);
+        assert!(body.contains("过大"), "413 要说清原因：{body}");
+    }
+
+    #[test]
+    fn http_silence_and_clear_round_trip() {
+        let (port, bridge) = tcp_server();
+        let (status, _, body) = http(port, &post_request("/v1/silence", r#"{"minutes":30}"#));
+        assert_eq!(status, 200);
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["silenced"], true);
+        assert!(json["until"].is_number());
+        assert_eq!(bridge.events.lock().unwrap().as_slice(), &["silence:30"]);
+
+        let (status, _, body) = http(port, "DELETE /v1/silence HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["silenced"], false);
+        assert_eq!(
+            bridge.events.lock().unwrap().as_slice(),
+            &["silence:30", "resume"]
+        );
+
+        let (status, _, _) = http(port, &post_request("/v1/clear", r#"{"group":"ci"}"#));
+        assert_eq!(status, 200);
+        assert_eq!(
+            bridge.events.lock().unwrap().as_slice(),
+            &["silence:30", "resume", "clear-group:ci"]
+        );
+    }
+
+    // ── Unix socket 线路 ─────────────────────────────────────────────
+
+    #[test]
+    fn unix_socket_serves_the_same_routes() {
+        let (path, bridge) = unix_server();
+        let (status, _, body) = unix(&path, &push_request(r#"{"title":"来自 unix"}"#));
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["outcome"],
+            "displayed"
+        );
+        let (status, _, body) = unix(&path, &get_request("/v1/history"));
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["items"][0]["title"],
+            "来自 unix"
+        );
+        assert_eq!(bridge.items.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unix_socket_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, _) = unix_server();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "socket 文件必须是 0600");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── WebSocket 线路 ───────────────────────────────────────────────
+
+    #[test]
+    fn websocket_handshake_push_and_result_frame() {
+        let (port, bridge) = tcp_server();
+        let url = format!("ws://127.0.0.1:{port}/v1/events");
+        let (mut ws, response) = tungstenite::connect(&url).expect("WS 握手应成功");
+        assert_eq!(response.status().as_u16(), 101);
+        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        }
+
+        // 握手的问候帧。
+        let hello = ws.read().expect("读 hello 帧");
+        let hello: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+        assert_eq!(hello["type"], "hello");
+        assert!(hello["unreadCount"].is_number());
+
+        // 一条命令一帧结果。
+        ws.send(tungstenite::Message::Text(
+            r#"{"op":"push","ref":"r1","title":"来自 ws"}"#.into(),
+        ))
+        .expect("发命令帧");
+        let reply = ws.read().expect("读结果帧");
+        let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(reply["type"], "result");
+        assert_eq!(reply["ref"], "r1");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["outcome"], "displayed");
+        assert_eq!(bridge.items.lock().unwrap().len(), 1);
+
+        // 未知操作 = 错误结果帧，不是断连。
+        ws.send(tungstenite::Message::Text(r#"{"op":"nope"}"#.into()))
+            .unwrap();
+        let reply = ws.read().expect("读错误帧");
+        let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "未知操作");
+    }
+
+    #[test]
+    fn websocket_rejects_bad_version_and_missing_key() {
+        let (port, _) = tcp_server();
+        // RFC 6455 §4.2.1：只讲 13。
+        let (status, _, _) = http(
+            port,
+            "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+        assert_eq!(status, 400);
+        // 缺 key → 400，不是 101。
+        let (status, _, _) = http(
+            port,
+            "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn websocket_rejects_foreign_origin() {
+        let (port, _) = tcp_server();
+        let (status, _, _) = http(
+            port,
+            "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://evil.example.com\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+        assert_eq!(status, 403);
     }
 }

@@ -13,3 +13,4 @@ DerivedData/
 repomix-output.xml
 node_modules/
 dist/
+.local/agent-work/

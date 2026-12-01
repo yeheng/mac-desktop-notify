@@ -1,0 +1,6 @@
+[toolchain]
+# gpui-kit 0.12 → gpui-pre-macros 0.3.15 使用了 Rust 1.100 才稳定的 `str::trim_prefix`，
+# 本文件把本目录的 cargo 钉在 1.100.1，避免影响机器上其它项目的 `stable`。
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

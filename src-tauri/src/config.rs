@@ -12,109 +12,16 @@ use std::path::PathBuf;
 
 use crate::layout::ToastPosition;
 
-/// 卡片背面的系统材质（Swift `ToastMaterial` 的同一策展子集）。
-/// 值是 AppKit `NSVisualEffectMaterial` 的原始枚举值（取自 SDK 头文件）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ToastMaterial {
-    Popover,
-    Menu,
-    HudWindow,
-    Sidebar,
-    HeaderView,
-    Tooltip,
-    ContentBackground,
-    UnderWindowBackground,
-    UnderPageBackground,
-    WindowBackground,
-    Titlebar,
-    Sheet,
-    FullScreenUI,
-    Selection,
-}
-
-impl Default for ToastMaterial {
-    fn default() -> Self {
-        Self::Popover
-    }
-}
-
-impl ToastMaterial {
-    /// NSVisualEffectMaterial 原始值。
-    pub fn raw(self) -> isize {
-        match self {
-            Self::Popover => 6,
-            Self::Menu => 5,
-            Self::HudWindow => 13,
-            Self::Sidebar => 7,
-            Self::HeaderView => 10,
-            Self::Tooltip => 17,
-            Self::ContentBackground => 18,
-            Self::UnderWindowBackground => 21,
-            Self::UnderPageBackground => 22,
-            Self::WindowBackground => 12,
-            Self::Titlebar => 3,
-            Self::Sheet => 11,
-            Self::FullScreenUI => 15,
-            Self::Selection => 4,
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        Some(match raw {
-            "popover" => Self::Popover,
-            "menu" => Self::Menu,
-            "hudWindow" => Self::HudWindow,
-            "sidebar" => Self::Sidebar,
-            "headerView" => Self::HeaderView,
-            "tooltip" => Self::Tooltip,
-            "contentBackground" => Self::ContentBackground,
-            "underWindowBackground" => Self::UnderWindowBackground,
-            "underPageBackground" => Self::UnderPageBackground,
-            "windowBackground" => Self::WindowBackground,
-            "titlebar" => Self::Titlebar,
-            "sheet" => Self::Sheet,
-            "fullScreenUI" => Self::FullScreenUI,
-            "selection" => Self::Selection,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Popover => "popover",
-            Self::Menu => "menu",
-            Self::HudWindow => "hudWindow",
-            Self::Sidebar => "sidebar",
-            Self::HeaderView => "headerView",
-            Self::Tooltip => "tooltip",
-            Self::ContentBackground => "contentBackground",
-            Self::UnderWindowBackground => "underWindowBackground",
-            Self::UnderPageBackground => "underPageBackground",
-            Self::WindowBackground => "windowBackground",
-            Self::Titlebar => "titlebar",
-            Self::Sheet => "sheet",
-            Self::FullScreenUI => "fullScreenUI",
-            Self::Selection => "selection",
-        }
-    }
-}
-
 /// 卡片的入退场动效（Swift `ToastMotion`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MotionKind {
+    #[default]
     Slide,
     Fade,
     Zoom,
     Bounce,
     None,
-}
-
-impl Default for MotionKind {
-    fn default() -> Self {
-        Self::Slide
-    }
 }
 
 impl MotionKind {
@@ -141,18 +48,13 @@ impl MotionKind {
 }
 
 /// 用户离开机器时的行为（Swift `QuietMode`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum QuietMode {
+    #[default]
     Off,
     HistoryOnly,
     CriticalOnly,
-}
-
-impl Default for QuietMode {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 impl QuietMode {
@@ -164,12 +66,65 @@ impl QuietMode {
             _ => return None,
         })
     }
+}
+
+/// 系统通知中心镜像档位（Swift `SystemNotificationMode` 三档）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SystemNotificationMode {
+    /// 不用系统通知中心。
+    Off,
+    /// 仅当卡片不上屏（静默/锁屏/全屏压制）时补发，不重复（默认）。
+    #[default]
+    WhenHidden,
+    /// 每条都发（可受专注模式过滤，代价是重复）。
+    Always,
+}
+
+impl SystemNotificationMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "off" => Self::Off,
+            "whenHidden" => Self::WhenHidden,
+            "always" => Self::Always,
+            _ => return None,
+        })
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::HistoryOnly => "historyOnly",
-            Self::CriticalOnly => "criticalOnly",
+            Self::WhenHidden => "whenHidden",
+            Self::Always => "always",
+        }
+    }
+}
+
+/// 通知皮肤：Windows 11 通知中心复刻（wincenter 窗口），或 macOS 原生栈。
+/// 两档互斥——决定哪一侧负责把通知画上屏（Rust 只按它分叉 show）。
+/// 默认 Windows：本项目当前的主题就是 Windows 通知中心复刻；旧设置档
+/// 缺 skin 字段时 serde default 也落在 Windows，开箱即见。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Skin {
+    Macos,
+    #[default]
+    Windows,
+}
+
+impl Skin {
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "macos" => Self::Macos,
+            "windows" => Self::Windows,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Macos => "macos",
+            Self::Windows => "windows",
         }
     }
 }
@@ -178,6 +133,8 @@ impl QuietMode {
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
     /// NC_SILENCED=1：只记录历史，永不显示。运行时状态，不持久化。
+    /// 生效点在 `stack.rs::StackState::silenced()`——环境播种的永久静默
+    /// 与菜单/API 的定时静默在这里汇成同一个答案。
     #[serde(skip)]
     pub silenced: bool,
     /// 发送方 timeout 缺席时的兜底秒数（Swift messageDwellSeconds）。
@@ -186,8 +143,7 @@ pub struct Config {
     pub age_out_criticals: bool,
     /// 卡片位置（Swift toastPosition，默认右上）。
     pub position: ToastPosition,
-    /// 材质与透明度（Swift toastMaterial / toastOpacity）。
-    pub material: ToastMaterial,
+    /// 卡片整体不透明度（Swift toastOpacity）。
     pub toast_opacity: f64,
     /// 入退场动效与时长（Swift toastMotionEnter/Exit + ms + damping）。
     pub motion_enter: MotionKind,
@@ -214,6 +170,14 @@ pub struct Config {
     pub socket_enabled: bool,
     /// Unix socket 路径（None = 默认 api.sock；客户端契约路径）。
     pub socket_path: Option<String>,
+    /// 系统通知中心镜像档位（Swift systemNotificationMode）。
+    pub system_notification_mode: SystemNotificationMode,
+    /// 通知皮肤（macOS 原生栈 / Windows 11 复刻壳）。
+    pub skin: Skin,
+    /// ⌃⌥N 全局热键开关（Swift globalHotkeyEnabled，默认开）。
+    pub hotkey_enabled: bool,
+    /// 登录时启动（Swift launchAtLogin；由 tauri-plugin-autostart 落地）。
+    pub autostart: bool,
 }
 
 impl Default for Config {
@@ -223,7 +187,6 @@ impl Default for Config {
             dwell_seconds: 5.0,
             age_out_criticals: true,
             position: ToastPosition::TopRight,
-            material: ToastMaterial::Popover,
             toast_opacity: 1.0,
             motion_enter: MotionKind::Slide,
             motion_exit: MotionKind::Slide,
@@ -241,6 +204,12 @@ impl Default for Config {
             http_port: 4770,
             socket_enabled: true,
             socket_path: None,
+            system_notification_mode: SystemNotificationMode::WhenHidden,
+            // 与 Skin 枚举的 #[default] 保持一致：本项目当前主题是 Windows
+            // 通知中心复刻，旧设置档缺 skin 字段时 serde 也落在这里。
+            skin: Skin::Windows,
+            hotkey_enabled: true,
+            autostart: false,
         }
     }
 }
@@ -291,11 +260,6 @@ impl Config {
                 config.position = position;
             }
         }
-        if let Ok(raw) = std::env::var("NC_MATERIAL") {
-            if let Some(material) = ToastMaterial::parse(&raw) {
-                config.material = material;
-            }
-        }
         if let Ok(raw) = std::env::var("NC_MOTION_ENTER") {
             if let Some(motion) = MotionKind::parse(&raw) {
                 config.motion_enter = motion;
@@ -320,6 +284,22 @@ impl Config {
             if let Ok(value) = raw.parse::<f64>() {
                 config.dwell_seconds = value.max(0.1);
             }
+        }
+        if let Ok(raw) = std::env::var("NC_SYSTEM_NOTIFICATION") {
+            if let Some(mode) = SystemNotificationMode::parse(&raw) {
+                config.system_notification_mode = mode;
+            }
+        }
+        if let Ok(raw) = std::env::var("NC_SKIN") {
+            if let Some(skin) = Skin::parse(&raw) {
+                config.skin = skin;
+            }
+        }
+        if let Some(v) = env_flag("NC_HOTKEY") {
+            config.hotkey_enabled = v;
+        }
+        if let Some(v) = env_flag("NC_AUTOSTART") {
+            config.autostart = v;
         }
         config
     }
@@ -346,11 +326,12 @@ impl Config {
         config
     }
 
-    /// temp 文件 + rename 原子落盘（设置只在启动时读）。
+    /// 原子落盘到 settings.json（设置 UI 保存时触发）。
     pub fn save(&self) {
         self.save_at(settings_path());
     }
 
+    /// temp 文件 + rename 原子落盘。
     fn save_at(&self, path: PathBuf) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -384,17 +365,6 @@ pub fn history_path() -> PathBuf {
         .unwrap_or_else(|_| {
             PathBuf::from(std::env::var("HOME").unwrap_or_default())
                 .join("Library/Application Support/NcReplica/history.json")
-        })
-}
-
-/// 回执目录：与 Swift 相同（`MacDesktopNotify/acks`），发送方轮询同一个
-/// 位置即可同时看到两个 App 的回执。
-pub fn acks_dir() -> PathBuf {
-    std::env::var("NC_ACKS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                .join("Library/Application Support/MacDesktopNotify/acks")
         })
 }
 
@@ -439,8 +409,44 @@ pub fn bun_path() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// 环境变量是**进程全局**的，而测试是**并行**的。任何碰 `NC_*` 的测试
+    /// 都必须持这把锁，否则「A 设了 NC_SILENCED=1、B 正在断言 !silenced」
+    /// 会随机挂——而随机挂的测试比不写更糟。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 环境变量现场守卫：析构时**原样恢复**（包括 panic 展开时）。
+    struct EnvGuard {
+        saved: Vec<(String, Option<String>)>,
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// 在指定的环境变量下跑闭包，结束后恢复现场。
+    fn with_env(vars: &[(&str, &str)], body: impl FnOnce()) {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<(String, Option<String>)> = vars
+            .iter()
+            .map(|(k, _)| (k.to_string(), std::env::var(k).ok()))
+            .collect();
+        for (k, v) in vars {
+            std::env::set_var(k, v);
+        }
+        body();
+        drop(EnvGuard { saved });
+    }
+
     #[test]
     fn settings_round_trip_keeps_every_field() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let directory = std::env::temp_dir().join(format!("nc-config-{}", uuid::Uuid::new_v4()));
         let path = directory.join("settings.json");
 
@@ -463,6 +469,7 @@ mod tests {
 
     #[test]
     fn unreadable_settings_keep_the_env_view() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let directory = std::env::temp_dir().join(format!("nc-config-{}", uuid::Uuid::new_v4()));
         let path = directory.join("settings.json");
         std::fs::create_dir_all(&directory).unwrap();
@@ -474,13 +481,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    /// 每个布尔开关环境变量都必须真的被读到——曾经 NC_SILENCED 被读进来
+    /// 却从来没人看（文档说有、代码没做）。
     #[test]
-    fn material_raw_values_match_appkit_enum() {
-        // NSVisualEffectMaterial（AppKit SDK 头文件）
-        assert_eq!(ToastMaterial::Popover.raw(), 6);
-        assert_eq!(ToastMaterial::Menu.raw(), 5);
-        assert_eq!(ToastMaterial::HudWindow.raw(), 13);
-        assert_eq!(ToastMaterial::Tooltip.raw(), 17);
-        assert_eq!(ToastMaterial::UnderPageBackground.raw(), 22);
+    fn boolean_env_flags_are_all_wired() {
+        with_env(
+            &[
+                ("NC_SILENCED", "1"),
+                ("NC_AGE_OUT_CRITICALS", "0"),
+                ("NC_FULLSCREEN_HIDE", "0"),
+                ("NC_EXCLUDE_SCREEN_RECORDING", "0"),
+                ("NC_SOUND", "0"),
+                ("NC_HAPTICS", "0"),
+                ("NC_HTTP", "0"),
+                ("NC_SOCKET", "0"),
+                ("NC_HOTKEY", "0"),
+                ("NC_AUTOSTART", "1"),
+            ],
+            || {
+                let c = Config::from_env();
+                assert!(c.silenced);
+                assert!(!c.age_out_criticals);
+                assert!(!c.fullscreen_hide);
+                assert!(!c.screen_recording_exclude);
+                assert!(!c.sound_enabled);
+                assert!(!c.haptics_enabled);
+                assert!(!c.http_enabled);
+                assert!(!c.socket_enabled);
+                assert!(!c.hotkey_enabled);
+                assert!(c.autostart);
+            },
+        );
+    }
+
+    /// 「0」必须能把开关**关掉**（不只是「1」能开）。
+    #[test]
+    fn zero_turns_a_flag_off() {
+        with_env(&[("NC_SOUND", "0"), ("NC_SILENCED", "0")], || {
+            let c = Config::from_env();
+            assert!(!c.sound_enabled);
+            assert!(!c.silenced);
+        });
+    }
+
+    /// 枚举/数字环境变量：合法值生效，非法值**退回默认**而不是崩溃或写坏。
+    #[test]
+    fn enum_and_number_env_values_are_applied_or_ignored() {
+        with_env(
+            &[
+                ("NC_POSITION", "bottomLeft"),
+                ("NC_MOTION_ENTER", "fade"),
+                ("NC_MOTION_EXIT", "zoom"),
+                ("NC_AWAY", "criticalOnly"),
+                ("NC_SYSTEM_NOTIFICATION", "always"),
+                ("NC_SKIN", "windows"),
+                ("NC_HTTP_PORT", "5123"),
+            ],
+            || {
+                let c = Config::from_env();
+                assert_eq!(c.position, ToastPosition::BottomLeft);
+                assert_eq!(c.motion_enter, MotionKind::Fade);
+                assert_eq!(c.motion_exit, MotionKind::Zoom);
+                assert_eq!(c.quiet_mode, QuietMode::CriticalOnly);
+                assert_eq!(c.system_notification_mode, SystemNotificationMode::Always);
+                assert_eq!(c.skin, Skin::Windows);
+                assert_eq!(c.http_port, 5123);
+            },
+        );
+
+        // 非法值：退回默认，绝不 panic、绝不接受垃圾。
+        with_env(
+            &[
+                ("NC_POSITION", "nowhere"),
+                ("NC_MOTION_ENTER", "spin"),
+                ("NC_AWAY", "loud"),
+                ("NC_SYSTEM_NOTIFICATION", "sometimes"),
+                ("NC_SKIN", "win95"),
+                ("NC_HTTP_PORT", "not-a-port"),
+            ],
+            || {
+                let c = Config::from_env();
+                assert_eq!(c.position, Config::default().position);
+                assert_eq!(c.motion_enter, Config::default().motion_enter);
+                assert_eq!(c.quiet_mode, Config::default().quiet_mode);
+                assert_eq!(
+                    c.system_notification_mode,
+                    Config::default().system_notification_mode
+                );
+                assert_eq!(c.skin, Config::default().skin);
+                assert_eq!(c.http_port, Config::default().http_port);
+            },
+        );
+    }
+
+    /// 数值环境变量按文档钳制：透明度 0.4…1.0、dwell ≥ 0.1。
+    #[test]
+    fn numeric_env_values_are_clamped() {
+        with_env(&[("NC_OPACITY", "5.0"), ("NC_DWELL", "0")], || {
+            let c = Config::from_env();
+            assert_eq!(c.toast_opacity, 1.0, "透明度上限 1.0");
+            assert_eq!(c.dwell_seconds, 0.1, "dwell 下限 0.1");
+        });
+        with_env(&[("NC_OPACITY", "0.0"), ("NC_DWELL", "12.5")], || {
+            let c = Config::from_env();
+            assert_eq!(c.toast_opacity, 0.4, "透明度下限 0.4");
+            assert_eq!(c.dwell_seconds, 12.5);
+        });
+    }
+
+    /// 启动优先级：默认 → 环境 → settings.json（文件覆盖环境），
+    /// **只有运行时静默跨覆盖存活**。
+    #[test]
+    fn settings_file_overrides_env_but_silenced_survives() {
+        let directory = std::env::temp_dir().join(format!("nc-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        std::fs::write(&path, br#"{"httpPort": 5555, "dwellSeconds": 9.0}"#).unwrap();
+
+        with_env(&[("NC_HTTP_PORT", "1234"), ("NC_SILENCED", "1")], || {
+            let loaded = Config::load_at(path.clone());
+            assert_eq!(loaded.http_port, 5555, "文件是设置存储，覆盖环境");
+            assert_eq!(loaded.dwell_seconds, 9.0);
+            assert!(loaded.silenced, "运行时静默永不经过文件");
+        });
+
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

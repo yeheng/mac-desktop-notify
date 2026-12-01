@@ -4,7 +4,7 @@
 //! 已读集。写入原子（tmp + rename）；读取永远给三态答案而不是抛错——
 //! 坏档/降级档不会被下一次防抖保存覆盖成空历史（静默全损）。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -37,10 +37,6 @@ pub struct NotificationHistoryStore {
 impl NotificationHistoryStore {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     pub fn load(&self) -> HistoryLoadOutcome {
@@ -94,7 +90,7 @@ impl NotificationHistoryStore {
             },
         };
         let bytes = serde_json::to_vec(&snapshot)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &self.path)

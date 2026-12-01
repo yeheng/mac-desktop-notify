@@ -98,12 +98,14 @@ impl AckStore {
         }
         std::fs::create_dir_all(&self.dir)?;
         let bytes = serde_json::to_vec(ack)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         let tmp = self.dir.join(format!("{}.json.tmp", ack.token));
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, self.file_url(&ack.token))
     }
 
+    /// 读取回执（发送方/`/v1/acks` 查询用；当前由测试触达）。
+    #[allow(dead_code)]
     pub fn read(&self, token: &str) -> Option<NotificationAck> {
         if !is_accepted_token(token) {
             return None;
@@ -112,6 +114,7 @@ impl AckStore {
         serde_json::from_slice(&bytes).ok()
     }
 
+    #[allow(dead_code)]
     pub fn remove(&self, token: &str) {
         if !is_accepted_token(token) {
             return;
@@ -119,7 +122,8 @@ impl AckStore {
         let _ = std::fs::remove_file(self.file_url(token));
     }
 
-    /// 没人等的回执一文不值：超过 24 小时的扫掉。
+    /// 没人等的回执一文不值：超过 24 小时的扫掉（保留待定期清理接通）。
+    #[allow(dead_code)]
     pub fn prune_stale(&self, older_than: Duration) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;

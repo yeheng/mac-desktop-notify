@@ -10,6 +10,7 @@
  *
  * Web 侧用 cubic-bezier 近似弹簧曲线（重度阻尼 spring ≈ easeOutQuint；
  * 欠阻尼 bounce ≈ easeOutBack 的轻微回冲），并以 transition 实现同一形状。
+ * 阻尼设置（motionDamping）经 springEase 进曲线——null = 动效各自默认。
  */
 import type { MotionKind, ToastPosition } from "@/types";
 
@@ -29,20 +30,41 @@ export function slideVector(position: ToastPosition, cardWidth = 346) {
   }
 }
 
-const ENTER_EASE = "cubic-bezier(0.22, 1, 0.36, 1)"; // ≈ spring(0.86)
-const BOUNCE_EASE = "cubic-bezier(0.34, 1.56, 0.64, 1)"; // ≈ spring(0.68) 回冲
+const ENTER_EASE = "cubic-bezier(0.22, 1, 0.36, 1)"; // ≈ spring(0.86)，重阻尼段共用
+// spring(0.68) 的回冲近似由 springEase(bounce, null) 动态生成：
+// cubic-bezier(0.34, 1.56, 0.64, 1)
 const EXIT_EASE = "cubic-bezier(0.16, 1, 0.3, 1)"; // easeOut
 
-/** 卡片入/出场的 CSS transition（transform + opacity）。 */
+/**
+ * 弹簧阻尼 → 进场缓动曲线（Swift `spring(dampingFraction:)` 的 CSS 近似）。
+ *
+ * 映射：阻尼 0.86（slide 默认）→ 无回冲的 ENTER_EASE；0.68（bounce 默认）
+ * → BOUNCE_EASE 的 1.56 回冲；线性内插，回冲上限 1.9（0.3 阻尼封顶）。
+ * `null` 表示沿用动效各自的默认阻尼（与 Swift `damping ?? default` 同义）。
+ */
+export function springEase(motion: MotionKind, damping: number | null): string {
+  const d = damping ?? (motion === "bounce" ? 0.68 : 0.86);
+  if (d >= 0.86) return ENTER_EASE;
+  const overshoot = Math.min(1.9, 1 + (0.86 - d) * 3.1);
+  return `cubic-bezier(0.34, ${overshoot.toFixed(2)}, 0.64, 1)`;
+}
+
+/** 卡片入/出场的 CSS transition（transform + opacity）。退场一律 easeOut
+ *  （Swift 同规格：damping 只作用于进场弹簧）。 */
 export function membershipTransition(
   motion: MotionKind,
   entering: boolean,
   ms: number,
   reduceMotion: boolean,
+  damping: number | null = null,
 ): string {
   if (motion === "none" || reduceMotion) return "none";
   const duration = `${Math.max(50, ms) / 1000}s`;
-  const ease = entering ? (motion === "bounce" ? BOUNCE_EASE : ENTER_EASE) : EXIT_EASE;
+  const ease = entering
+    ? motion === "bounce" || motion === "slide"
+      ? springEase(motion, damping)
+      : ENTER_EASE
+    : EXIT_EASE;
   const props =
     motion === "fade"
       ? ["opacity"]
@@ -86,36 +108,7 @@ export function shouldDismissDrag(travelled: number, predicted: number): boolean
   return travelled > DRAG_DISMISS_TRAVELLED || predicted > DRAG_DISMISS_PREDICTED;
 }
 
-/**
- * SwiftUI `spring(response:dampingFraction:)` → motion-v spring 参数。
- * 两个引擎解同一个阻尼谐振子（质量 1）：
- *   ω = 2π/response → stiffness = ω²；  ζ = dampingFraction → damping = 2ζω
- * 换算精确而非近似。与上面 CSS 近似并存：成员动画当前走 CSS，
- * 展开卡内弹簧与后续迁移逐步换到 motion-v。
- */
-export function swiftSpring(response: number, dampingFraction: number) {
-  const omega = (2 * Math.PI) / response;
-  return {
-    type: "spring" as const,
-    mass: 1,
-    stiffness: omega * omega,
-    damping: 2 * dampingFraction * omega,
-  };
-}
 
-/** Swift `ToastMetrics`（ToastStyle.swift）：卡片固定几何，钉在系统横幅上。 */
-export const TOAST_METRICS = {
-  cardWidth: 346,
-  cardRadius: 16,
-  padding: 16,
-  gap: 8,
-  titleSize: 13,
-  bodySize: 13,
-  borderWidth: 1,
-  summaryLines: 2,
-  deckPeek: 7,
-  stackPadding: 8,
-} as const;
 
 /** 层叠边缘的每层缩放（ToastStackView.deckEdge）。 */
 export const deckScale = (depth: number) => (depth === 1 ? 0.94 : 0.88);

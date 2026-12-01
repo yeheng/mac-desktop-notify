@@ -7,21 +7,16 @@ use serde::{Deserialize, Serialize};
 
 /// 栈在屏幕上的位置。全部落在 `screen.visibleFrame` 内——它已排除菜单栏
 /// 与 Dock，所以 topCenter 直接落在菜单栏下方而无需知道菜单栏高度。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToastPosition {
+    #[default]
     TopRight,
     BottomRight,
     TopCenter,
     TopLeft,
     BottomLeft,
     BottomCenter,
-}
-
-impl Default for ToastPosition {
-    fn default() -> Self {
-        Self::TopRight
-    }
 }
 
 impl ToastPosition {
@@ -47,27 +42,6 @@ impl ToastPosition {
             _ => return None,
         })
     }
-
-    /// 底锚点的栈向上生长：窗口长大时锚边的卡片不能动。
-    pub fn is_bottom(self) -> bool {
-        matches!(self, Self::BottomRight | Self::BottomLeft | Self::BottomCenter)
-    }
-
-    /// 左锚点的卡片从左缘进入、朝左缘退场。
-    pub fn is_leading(self) -> bool {
-        matches!(self, Self::TopLeft | Self::BottomLeft)
-    }
-
-    /// Swift `ToastPosition.slideVector(cardWidth:)`：slide/bounce 动效中
-    /// 卡片沿锚点最近边缘离屏的方向。
-    pub fn slide_vector(self, card_width: f64) -> (f64, f64) {
-        match self {
-            Self::TopRight | Self::BottomRight => (card_width + 64.0, 0.0),
-            Self::TopLeft | Self::BottomLeft => (-(card_width + 64.0), 0.0),
-            Self::TopCenter => (0.0, -140.0),
-            Self::BottomCenter => (0.0, 140.0),
-        }
-    }
 }
 
 /// 一个矩形（Cocoa 坐标系：左下原点，逻辑点）。
@@ -91,9 +65,6 @@ impl Rect {
     }
     pub fn min_y(&self) -> f64 {
         self.y
-    }
-    pub fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.x && x <= self.max_x() && y >= self.y && y <= self.max_y()
     }
 }
 
@@ -129,46 +100,38 @@ impl ToastLayout {
             .max(0.0)
             .min(visible_frame.height * Self::MAX_HEIGHT_FRACTION)
             .min(visible_frame.height - 2.0 * Self::MARGIN);
-        let x;
-        let y;
-        match position {
-            ToastPosition::TopRight => {
-                x = visible_frame.max_x() - Self::MARGIN - width;
-                y = visible_frame.max_y() - Self::MARGIN - height;
-            }
-            ToastPosition::BottomRight => {
-                x = visible_frame.max_x() - Self::MARGIN - width;
-                y = visible_frame.min_y() + Self::MARGIN;
-            }
-            ToastPosition::TopCenter => {
-                x = visible_frame.mid_x() - width / 2.0;
-                y = visible_frame.max_y() - Self::MARGIN - height;
-            }
-            ToastPosition::TopLeft => {
-                x = visible_frame.x + Self::MARGIN;
-                y = visible_frame.max_y() - Self::MARGIN - height;
-            }
-            ToastPosition::BottomLeft => {
-                x = visible_frame.x + Self::MARGIN;
-                y = visible_frame.min_y() + Self::MARGIN;
-            }
-            ToastPosition::BottomCenter => {
-                x = visible_frame.mid_x() - width / 2.0;
-                y = visible_frame.min_y() + Self::MARGIN;
-            }
-        }
+        let (x, y) = match position {
+            ToastPosition::TopRight => (
+                visible_frame.max_x() - Self::MARGIN - width,
+                visible_frame.max_y() - Self::MARGIN - height,
+            ),
+            ToastPosition::BottomRight => (
+                visible_frame.max_x() - Self::MARGIN - width,
+                visible_frame.min_y() + Self::MARGIN,
+            ),
+            ToastPosition::TopCenter => (
+                visible_frame.mid_x() - width / 2.0,
+                visible_frame.max_y() - Self::MARGIN - height,
+            ),
+            ToastPosition::TopLeft => (
+                visible_frame.x + Self::MARGIN,
+                visible_frame.max_y() - Self::MARGIN - height,
+            ),
+            ToastPosition::BottomLeft => (
+                visible_frame.x + Self::MARGIN,
+                visible_frame.min_y() + Self::MARGIN,
+            ),
+            ToastPosition::BottomCenter => (
+                visible_frame.mid_x() - width / 2.0,
+                visible_frame.min_y() + Self::MARGIN,
+            ),
+        };
         Rect {
             x,
             y,
             width,
             height,
         }
-    }
-
-    /// 内容高度的上限（展开态滚动预算由前端推导）。
-    pub fn max_content_height(visible_frame: Rect) -> f64 {
-        (visible_frame.height * Self::MAX_HEIGHT_FRACTION)
-            .min(visible_frame.height - 2.0 * Self::MARGIN)
     }
 }
 
@@ -221,16 +184,6 @@ mod tests {
         // 钳制后仍在屏内。
         assert!(frame.min_y() >= visible.min_y());
         assert!(frame.max_y() <= visible.max_y());
-    }
-
-    #[test]
-    fn slide_vectors_follow_the_anchor() {
-        assert_eq!(ToastPosition::TopRight.slide_vector(346.0), (410.0, 0.0));
-        assert_eq!(ToastPosition::TopLeft.slide_vector(346.0), (-410.0, 0.0));
-        assert_eq!(ToastPosition::TopCenter.slide_vector(346.0), (0.0, -140.0));
-        assert_eq!(ToastPosition::BottomCenter.slide_vector(346.0), (0.0, 140.0));
-        assert!(ToastPosition::BottomLeft.is_bottom());
-        assert!(ToastPosition::TopLeft.is_leading());
     }
 
     #[test]

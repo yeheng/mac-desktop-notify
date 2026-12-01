@@ -29,6 +29,7 @@ impl NotificationLog {
     }
 
     /// 仅测试与恢复路径使用：直接写已读集。
+    #[allow(dead_code)]
     pub fn read_ids_mut(&mut self) -> &mut HashSet<Uuid> {
         &mut self.read_ids
     }
@@ -82,12 +83,36 @@ impl NotificationLog {
         self.read_ids.retain(|id| !ids.contains(id));
     }
 
-    pub fn remove(&mut self, id: Uuid) {
-        self.history.retain(|m| m.id != id);
+    /// 历史条目标已读（历史页/展开行用；在册且未读才动，返回是否有变）。
+    pub fn mark_read(&mut self, id: Uuid) -> bool {
+        self.contains(id) && self.read_ids.insert(id)
+    }
+
+    /// 全部标已读。
+    pub fn mark_all_read(&mut self) {
+        let ids: Vec<Uuid> = self.history.iter().map(|m| m.id).collect();
+        self.read_ids.extend(ids);
+    }
+
+    /// 移除单条并返回它（历史页删除 + 4 秒撤销用）。
+    pub fn remove(&mut self, id: Uuid) -> Option<CardPayload> {
+        let idx = self.history.iter().position(|m| m.id == id)?;
+        let item = self.history.remove(idx);
         self.read_ids.remove(&id);
+        Some(item)
+    }
+
+    /// 撤销删除：把一条按时间戳归位，读状态照旧。
+    pub fn restore_one(&mut self, item: CardPayload, read: bool) {
+        let mut read_set = HashSet::new();
+        if read {
+            read_set.insert(item.id);
+        }
+        self.reinsert(vec![item], read_set);
     }
 
     /// 撤销删除：按时间戳归位（时间戳即到达序），恢复已读标记。
+    #[allow(dead_code)]
     pub fn reinsert(&mut self, items: Vec<CardPayload>, read: HashSet<Uuid>) {
         self.history.extend(items);
         self.history.sort_by(|a, b| {

@@ -45,7 +45,12 @@ export interface Presentation {
   read: boolean;
   /** 系统通知中心镜像档（null = 跟随应用设置）。 */
   native: boolean | null;
-  expanded: boolean;
+  /** dwell 总预算（秒）；undefined = 阻塞（critical），无倒计时条。 */
+  dwellTotal?: number;
+  /** dwell 剩余（秒，广播时刻的真实余量或暂停时的冻结值）。 */
+  dwellRemaining?: number;
+  /** 倒计时是否被 hold（hover / 未回应动作 / 压制）：前端据此冻住进度条。 */
+  dwellHeld?: boolean;
 }
 
 export type ToastPosition =
@@ -60,10 +65,14 @@ export type MotionKind = "slide" | "fade" | "zoom" | "bounce" | "none";
 
 export type QuietMode = "off" | "historyOnly" | "criticalOnly";
 
-/** Rust `config.rs` 下发的运行时设置（AppSettings 的呈现面子集）。 */
+export type SystemNotificationMode = "off" | "whenHidden" | "always";
+
+/** 通知皮肤：macOS 原生栈，或 Windows 11 通知中心复刻壳（互斥上屏）。 */
+export type ToastSkin = "macos" | "windows";
+
+/** Rust `config.rs` 下发的运行时设置（设置窗的完整可编辑面 + 系统派生项）。 */
 export interface ToastSettings {
   position: ToastPosition;
-  material: string;
   opacity: number;
   motionEnter: MotionKind;
   motionExit: MotionKind;
@@ -74,9 +83,50 @@ export interface ToastSettings {
   contentFontSize: number;
   ageOutCriticals: boolean;
   quietMode: QuietMode;
+  /** 系统「减少动态效果」派生（只读）。 */
   reduceMotion: boolean;
+  /** 系统「减少透明度」派生（只读）：开时材质退化实色。 */
+  reduceTransparency: boolean;
+  fullscreenHide: boolean;
+  screenRecordingExclude: boolean;
   soundEnabled: boolean;
   hapticsEnabled: boolean;
+  persistHistory: boolean;
+  httpEnabled: boolean;
+  httpPort: number;
+  socketEnabled: boolean;
+  socketPath: string | null;
+  systemNotificationMode: SystemNotificationMode;
+  /** 通知皮肤（macos | windows）。 */
+  skin: ToastSkin;
+  hotkeyEnabled: boolean;
+  autostart: boolean;
+}
+
+/** 历史页的一条（CardPayload 形状）。 */
+export interface HistoryItem {
+  id: string;
+  title: string;
+  bodyMarkdown: string;
+  urgency: Urgency;
+  timeout: number | null;
+  timestamp: number;
+  actions: NotificationAction[];
+  group: string | null;
+  tags: string[];
+  clickUrl: string | null;
+  island: StatusLine | null;
+  script: string | null;
+  occurrences: number;
+  read: boolean;
+  native: boolean | null;
+}
+
+/** `get_history` 返回。 */
+export interface HistoryData {
+  items: HistoryItem[];
+  readIds: string[];
+  unreadCount: number;
 }
 
 /** `toast://state` 事件载荷。 */

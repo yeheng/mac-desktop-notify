@@ -25,6 +25,20 @@
         "shadow": false,
         "focus": false,
         "visible": false
+      },
+      {
+        "label": "wincenter",
+        "url": "win11.html",
+        "width": 378,
+        "height": 480,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false,
+        "focus": false,
+        "visible": false
       }
     ],
     "security": {

@@ -3,11 +3,16 @@
 //! 「这张卡能活多久」是一张表——`resolve` 在卡片上屏时按它的字段与设置
 //! 算一次（脚本回填改写字段后再算一次）。状态机只*应用*这张表。
 //!
-//! | urgency  | actions | budget              | auto-close | holds | ages out        |
-//! |----------|---------|---------------------|------------|-------|-----------------|
-//! | critical | -       | 无（阻塞）          | 无         | 无    | 5 分钟，之后 5 分钟倒计时 |
-//! | 其他     | 有      | timeout ?? dwell    | 无         | 有    | 无              |
-//! | 其他     | 无      | timeout ?? dwell    | 10 秒      | 无    | 无              |
+//! | urgency  | actions | budget           | holds | ages out                  |
+//! |----------|---------|------------------|-------|---------------------------|
+//! | critical | -       | 无（阻塞）       | 无    | 5 分钟，之后 5 分钟倒计时 |
+//! | 其他     | 有      | timeout ?? dwell | 有    | 无                        |
+//! | 其他     | 无      | timeout ?? dwell | 无    | 无                        |
+//!
+//! Swift 版还有第四列「auto-close（10 秒自动收起）」：那是*收起*语义，
+//! 不是退役语义。Tauri 版卡片恒显直展（没有收起态），该规则无处落地，
+//! 于是被整列删除——**不留一个算了没人读的字段，也不留一行没人实现的
+//! 表格**。规格表必须和实现逐字段对应，否则它就不再是规格。
 
 use std::time::Duration;
 
@@ -24,8 +29,6 @@ pub struct DwellTiming {
     pub critical_idle: Duration,
     /// 降级（「稍后处理」）后运行的预算。
     pub critical_snooze: Duration,
-    /// 展开态信息卡无人接招时的自动收起。
-    pub auto_close: Duration,
 }
 
 impl Default for DwellTiming {
@@ -35,7 +38,6 @@ impl Default for DwellTiming {
             action_hold_idle: Duration::from_secs(300),
             critical_idle: Duration::from_secs(300),
             critical_snooze: Duration::from_secs(300),
-            auto_close: Duration::from_secs(10),
         }
     }
 }
@@ -45,8 +47,6 @@ impl Default for DwellTiming {
 pub struct DwellPolicy {
     /// 自退倒计时；`None` = 阻塞（critical），永不自消失。
     pub budget: Option<Duration>,
-    /// 无人接招的信息卡自动收起。
-    pub auto_close_after: Option<Duration>,
     /// 未回应的动作挂起倒计时直到 hold 老去。
     pub hold_for_actions: bool,
     /// 阻塞卡片占屏这么久后降级（`None` = ageOutCriticals 关）。
@@ -71,7 +71,6 @@ impl DwellPolicy {
             return Self {
                 budget: None,
                 // critical 的出口是动作、老化或手动关闭。
-                auto_close_after: None,
                 hold_for_actions: false,
                 age_out_after: age_out_criticals.then_some(timing.critical_idle),
                 age_out_budget: timing.critical_snooze,
@@ -85,7 +84,6 @@ impl DwellPolicy {
                     .unwrap_or(Duration::from_millis(100))
                     .max(Duration::from_millis(100)),
             ),
-            auto_close_after: (!has_actions).then_some(timing.auto_close),
             hold_for_actions: has_actions,
             age_out_after: None,
             age_out_budget: timing.critical_snooze,
@@ -100,7 +98,6 @@ impl DwellPolicy {
     pub fn demoted_to_snooze(self, has_actions: bool, timing: DwellTiming) -> Self {
         Self {
             budget: Some(self.age_out_budget),
-            auto_close_after: None,
             hold_for_actions: has_actions,
             age_out_after: None,
             age_out_budget: self.age_out_budget,
@@ -120,10 +117,9 @@ mod tests {
     #[test]
     fn table_matches_swift() {
         let t = timing();
-        // critical：阻塞、不自动收起、5 分钟老化后 5 分钟倒计时。
+        // critical：阻塞、5 分钟老化后 5 分钟倒计时。
         let policy = DwellPolicy::resolve(Urgency::Critical, true, Some(30.0), 5.0, true, t);
         assert_eq!(policy.budget, None);
-        assert_eq!(policy.auto_close_after, None);
         assert_eq!(policy.age_out_after, Some(Duration::from_secs(300)));
         assert_eq!(policy.age_out_budget, Duration::from_secs(300));
         assert!(!policy.hold_for_actions);
@@ -131,17 +127,16 @@ mod tests {
         let policy = DwellPolicy::resolve(Urgency::Critical, false, None, 5.0, false, t);
         assert_eq!(policy.age_out_after, None);
 
-        // 普通 + 动作：timeout ?? dwell，挂起但 10 秒不自动收起。
+        // 普通 + 动作：timeout ?? dwell，挂起。
         let policy = DwellPolicy::resolve(Urgency::Normal, true, Some(20.0), 5.0, true, t);
         assert_eq!(policy.budget, Some(Duration::from_secs(20)));
-        assert_eq!(policy.auto_close_after, None);
         assert!(policy.hold_for_actions);
         assert_eq!(policy.hold_release_after, Some(Duration::from_secs(300)));
 
-        // 普通 + 无动作：dwell 兜底 + 10 秒自动收起。
+        // 普通 + 无动作：dwell 兜底、不挂起。
         let policy = DwellPolicy::resolve(Urgency::Normal, false, None, 7.0, true, t);
         assert_eq!(policy.budget, Some(Duration::from_secs(7)));
-        assert_eq!(policy.auto_close_after, Some(Duration::from_secs(10)));
+        assert!(!policy.hold_for_actions);
 
         // resolve 层的地板（Swift `.max(0.1, …)`）：万一上游漏钳，
         // 零预算也不会把消息困死。钳制本体在 validator（norm_timeout 测试）。
@@ -159,8 +154,6 @@ mod tests {
         assert_eq!(demoted.budget, Some(Duration::from_secs(300)));
         assert!(demoted.hold_for_actions);
         assert_eq!(demoted.hold_release_after, Some(Duration::from_secs(300)));
-        // critical 不再霸屏，但不像信息卡一样开始过期。
-        assert_eq!(demoted.auto_close_after, None);
         // 无动作的降级卡没有 hold。
         let demoted = policy.demoted_to_snooze(false, t);
         assert!(!demoted.hold_for_actions);

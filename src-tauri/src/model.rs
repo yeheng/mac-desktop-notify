@@ -29,15 +29,6 @@ impl Urgency {
             _ => Self::Normal,
         }
     }
-
-    /// Swift `UrgencyLevel.accessibilityLabel`。
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Low => "低紧急度",
-            Self::Normal => "普通紧急度",
-            Self::Critical => "紧急",
-        }
-    }
 }
 
 /// push 的 `island` 字段：发送方驱动的状态行。每字段可选；全部归一为空的
@@ -225,21 +216,12 @@ pub fn now_secs() -> f64 {
 }
 
 impl CardPayload {
-    pub fn is_critical(&self) -> bool {
-        self.urgency == Urgency::Critical
-    }
-
     /// Swift `CardPayload.groupingKey`：非空 trim 后的组，空白组永不折叠。
     pub fn grouping_key(&self) -> Option<&str> {
         self.group
             .as_deref()
             .map(str::trim)
             .filter(|key| !key.is_empty())
-    }
-
-    /// 小写排序的标签串——history 搜索键（Swift `searchableTags`）。
-    pub fn searchable_tags(&self) -> String {
-        self.tags.join(" ").to_lowercase()
     }
 }
 
@@ -256,11 +238,6 @@ pub fn valid_script(name: &str) -> bool {
 
 pub fn valid_url(s: &str) -> bool {
     url::Url::parse(s).is_ok()
-}
-
-/// 进度类推送的进度值（0…1），越界钳制（Swift ProgressCapsule 同规则）。
-pub fn clamped_progress(value: f64) -> f64 {
-    value.clamp(0.0, 1.0)
 }
 
 #[cfg(test)]

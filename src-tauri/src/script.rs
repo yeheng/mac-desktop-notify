@@ -1,10 +1,10 @@
 //! 脚本回填与失败诊断的纯逻辑（Swift `ScriptRunner.applySuccess /
 //! failureBody / applyFailure` 的移植）。
 //!
-//! 引擎住在 toast webview（前端 TS），但「脚本结果如何改写消息」是状态
-//! 语义，必须留在 Rust：回填是唯一绕过入口校验的写入路径，这里把归一化
-//! 全部交回 validator 同一道闸（Swift 的教训：回填曾自搞一套字段规则，
-//! `{timeout: NaN}` 直进模型毒化了整个会话的落盘）。
+//! 引擎住在 bun 子进程（`script_host.rs`），但「脚本结果如何改写消息」
+//! 是状态语义，必须留在 Rust：回填是唯一绕过入口校验的写入路径，这里把
+//! 归一化全部交回 validator 同一道闸（Swift 的教训：回填曾自搞一套字段
+//! 规则，`{timeout: NaN}` 直进模型毒化了整个会话的落盘）。
 
 use serde_json::{json, Value};
 

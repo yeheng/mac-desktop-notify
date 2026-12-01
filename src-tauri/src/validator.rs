@@ -6,7 +6,6 @@
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 use crate::model::{
@@ -20,7 +19,6 @@ pub const TIMEOUT_RANGE: (f64, f64) = (1.0, 60.0);
 pub const MAX_ACTIONS: usize = 3;
 pub const MAX_ACTION_LABEL_LENGTH: usize = 24;
 pub const MAX_GROUP_LENGTH: usize = 64;
-pub const MAX_ISLAND_TEXT_LENGTH: usize = 64;
 pub const MAX_TAGS: usize = 8;
 pub const MAX_TAG_LENGTH: usize = 24;
 
@@ -272,29 +270,6 @@ pub fn error(status: u16, reason: &str, field: Option<&str>) -> (u16, Value) {
         value["field"] = field.into();
     }
     (status, value)
-}
-
-/// URL scheme 入口的 `actions=` 载荷：JSON 数组字符串，最长 1000。
-pub fn parse_actions_payload(raw: Option<&str>) -> Vec<NotificationAction> {
-    let Some(raw) = raw else { return Vec::new() };
-    if raw.chars().count() > 1000 {
-        return Vec::new();
-    }
-    let Ok(values) = serde_json::from_str::<Vec<Value>>(raw) else {
-        return Vec::new();
-    };
-    norm_actions(&values)
-}
-
-/// URL scheme 的 `tags=`：逗号分隔。
-pub fn parse_tags_param(raw: Option<&str>) -> Vec<Value> {
-    match raw {
-        Some(raw) if !raw.is_empty() => raw
-            .split(',')
-            .map(|tag| Value::String(tag.to_owned()))
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 #[cfg(test)]

@@ -8,31 +8,20 @@ use serde_json::{json, Value};
 use crate::model::CardPayload;
 use url::Url;
 
-/// 一个 `notch-notify://ack` 回调要求记录什么。
-#[derive(Clone, Debug, PartialEq)]
-pub struct AckRequest {
-    pub token: String,
-    pub label: String,
-    /// 发送方要求在回执前先记一行文字（「驳回并说明理由」由此闭环）。
-    pub wants_comment: bool,
-}
-
 /// Swift `NotificationAckStore.isAcceptedToken`：token 落进文件路径，
 /// 只接受字母数字与 `-_`，1…128。
-pub fn is_accepted_token(token: &str) -> bool {
-    (1..=128).contains(&token.len())
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
+///
+/// 规则只有一份，在 `ack_store`（token 真正落地的地方）定义；这里转过去
+/// ——两处漂移等于路径穿越。
+pub use crate::ack_store::is_accepted_token;
 
 /// 读一个布尔型 query 标志：只有 `1` / `true` / `yes` 算真。缺失或拼错
 /// 都按否处理——拼错 input 的发送方拿到普通回执，而不是意外的输入框。
 pub fn parse_flag(raw: Option<&str>) -> bool {
-    match raw.map(str::trim).map(str::to_lowercase).as_deref() {
-        Some("1" | "true" | "yes") => true,
-        _ => false,
-    }
+    matches!(
+        raw.map(str::trim).map(str::to_lowercase).as_deref(),
+        Some("1" | "true" | "yes")
+    )
 }
 
 /// 解析 `notch-notify://ack?token=…&label=…&input=1`。
