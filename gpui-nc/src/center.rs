@@ -13,16 +13,15 @@
 //!    「只标已读不关闭」的中间态；
 //! 3. 没有脚本引擎：`script` 字段保证 wire 兼容，按钮点了会推一条诊断通知。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::{
-    assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, Theme, WindowExt,
+        Theme, WindowExt,
         input::{InputEvent, InputState},
         notification::Notification,
     },
@@ -32,7 +31,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ack_store::{self, AckStore, NotificationAck};
-use crate::card::ToastCardContent;
+use crate::card::{CommentEntry, action_button, toast_card_height, toast_copy};
 use crate::config::{Config, SystemNotificationMode};
 use crate::dwell::{DwellPolicy, DwellTiming};
 use crate::history::NotificationLog;
@@ -47,23 +46,17 @@ pub struct ToastKind;
 /// 寿命时钟步长。倒计时精度对用户不可见（横幅不画进度条），250ms 足够。
 const TICK: Duration = Duration::from_millis(250);
 
-/// 横幅窗口几何（像素）。宽度 = 组件库卡片默认宽。高度**贴合卡片栈**：
-/// 窗口背景是系统毛玻璃材质（`WindowBackgroundAppearance::Blurred`），多出来
-/// 的空白也会被材质盖住，所以窗口必须刚好包住卡片；没卡时缩成 2px 并把
-/// 背景切回透明（gpui 没有单窗口 hide）。
+/// 横幅窗口几何（像素）。宽度 = 组件库卡片默认宽。高度贴合卡片栈。
+/// 窗口保持透明：卡片是 `Notification` 自己的那一张，后面不再铺毛玻璃 panel。
+/// 没卡时缩成 2px（gpui 没有单窗口 hide）。
 pub const TOAST_WIDTH: f32 = 382.0;
 pub const TOAST_MARGIN: f32 = 8.0;
 pub const TOAST_HIDDEN_H: f32 = 2.0;
 /// 底部锚点没法按内容缩放（gpui 不能编程移动窗口，缩高会让栈底上浮），
 /// 常驻这个高度。
 pub const TOAST_EXPANDED_H: f32 = 640.0;
-/// 栈顶留的一条：悬停时显示「全部清除」药丸。
-pub const TOAST_PILL_STRIP: f32 = 30.0;
-/// 组件库卡片外壳的上下 padding（`py_3p5` = 14px × 2）；内容高度由卡片
-/// 自己量上来（`card_measured`），外壳高度 = 内容 + 这个数。
-const CARD_CHROME: f32 = 28.0;
-/// 还没量到高度的新卡的估算值（只在第一帧用）。
-const CARD_ESTIMATE: f32 = 96.0;
+/// 组件库卡片自带下落阴影（约 10px 偏移 + 模糊）。窗口贴着卡片会把阴影裁掉。
+const TOAST_SHADOW_PAD: f32 = 16.0;
 /// Sonner 栈的层叠参数，与 `gpui_base::toast::ToastMotion::sonner` 保持一致。
 const STACK_PEEK: f32 = 14.0;
 const STACK_GAP: f32 = 14.0;
@@ -204,12 +197,6 @@ pub struct NotificationCenter {
     /// 横幅窗口（Root 包着 `ToastRoot`，所以这里只拿 Any 句柄）。
     toast_window: Option<AnyWindowHandle>,
     toast_height: Option<f32>,
-    /// 当前窗口背景档：空栈透明，有卡毛玻璃。
-    toast_background: Option<WindowBackgroundAppearance>,
-    /// 栈顶药丸条当前是否在窗口里（悬停时才在）。
-    toast_strip: bool,
-    /// 每张活卡的内容高度（卡片自己量上来的）。
-    measured: HashMap<Uuid, f32>,
     hub: Arc<Hub>,
     last_unread: Option<usize>,
     ticking: bool,
@@ -248,9 +235,6 @@ impl NotificationCenter {
             timing: DwellTiming::default(),
             toast_window: None,
             toast_height: None,
-            toast_background: None,
-            toast_strip: false,
-            measured: HashMap::new(),
             hub,
             last_unread: Some(unread),
             ticking: false,
@@ -299,31 +283,22 @@ impl NotificationCenter {
         self.stack_hovered
     }
 
-    /// 卡片内容在 prepaint 时把高度报上来；变了就重新贴合窗口（延后到
-    /// 本帧之后，布局中途不动窗口）。
-    pub fn card_measured(&mut self, id: Uuid, height: f32, cx: &mut Context<Self>) {
-        if !self.is_live(id) || self.measured.get(&id).is_some_and(|h| (h - height).abs() < 0.5) {
-            return;
-        }
-        self.measured.insert(id, height);
-        let weak = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = weak.update(cx, |center, cx| center.fit_toast_window(cx));
-        });
-    }
-
-    /// 卡片栈的高度（折叠, 展开），按 `ToastStack` 的几何算：折叠时每张比
-    /// 前一张低 `peek`，展开时依次排列留 `gap`。
+    /// 卡片栈的高度（折叠, 展开）。高度按组件库 `Notification` 的文案估算，
+    /// 几何与 `ToastStack` 一致：折叠时每张比前一张低 `peek`，展开时留 `gap`。
     fn stack_height(&self) -> (f32, f32) {
         let heights: Vec<f32> = self
             .live
             .iter()
             .map(|card| {
-                self.measured
-                    .get(&card.item.id)
-                    .copied()
-                    .unwrap_or(CARD_ESTIMATE)
-                    + CARD_CHROME
+                let commenting = self
+                    .comment
+                    .as_ref()
+                    .is_some_and(|draft| draft.card == card.item.id);
+                toast_card_height(
+                    &toast_copy(&card.item),
+                    !card.item.actions.is_empty(),
+                    commenting,
+                )
             })
             .collect();
         let count = heights.len();
@@ -332,7 +307,8 @@ impl NotificationCenter {
             .enumerate()
             .map(|(index, height)| height + STACK_PEEK * (count - 1 - index) as f32)
             .fold(0.0, f32::max);
-        let expanded: f32 = heights.iter().sum::<f32>() + STACK_GAP * count.saturating_sub(1) as f32;
+        let expanded: f32 =
+            heights.iter().sum::<f32>() + STACK_GAP * count.saturating_sub(1) as f32;
         (collapsed, expanded)
     }
 
@@ -534,34 +510,46 @@ impl NotificationCenter {
         };
         let weak = cx.weak_entity();
         let id = item.id;
-        let theme = cx.theme();
-        let icon_color = if item.urgency == Urgency::Critical {
-            theme.danger
-        } else {
-            theme.primary
-        };
-        let note = Notification::new()
+        let copy = toast_copy(item);
+        // 寿命由 actor 时钟退役。组件库的 autohide 到期会走 on_close，
+        // 那会被当成用户关闭并标已读。
+        let mut note = Notification::new()
             .id1::<ToastKind>(ElementId::Uuid(id))
             .autohide(false)
-            .icon(Icon::new(IconName::Bell).small().text_color(icon_color))
-            // 卡片自己是一层半透明的深色底（macOS 通知卡的材质层）：挡住折叠
-            // 栈里后面的卡，又让窗口的毛玻璃从圆角和露头处透出来。不画边框、
-            // 阴影——系统已经给窗口画了阴影。
-            .bg(theme.tokens.popover.opacity(0.78))
-            .border_0()
-            .shadow_none()
-            .content({
-                // 内容闭包每帧重建，所以持有一份消息数据和一个弱引用进 actor。
-                let item = item.clone();
-                let weak = weak.clone();
-                move |_, _, _| {
-                    ToastCardContent {
-                        item: item.clone(),
-                        center: weak.clone(),
+            .title(copy.title)
+            .with_type(copy.kind);
+        if let Some(message) = copy.message {
+            note = note.message(message);
+        }
+        if let Some(action) = item.actions.first() {
+            let label = action.label.clone();
+            let center = weak.clone();
+            note = note.action(move |_, _, _| action_button(&center, id, 0, &label));
+        }
+        // 组件没有批注槽。只有第一个动作要求批注时，才用它公开的 content
+        // 槽放输入行；没有草稿时是空元素，不画卡片正文。
+        if item
+            .actions
+            .first()
+            .is_some_and(|action| action.wants_comment)
+        {
+            let center = weak.clone();
+            note = note.content(move |_, _, cx| {
+                let draft = center
+                    .upgrade()
+                    .and_then(|entity| entity.read(cx).comment_input_for(id));
+                match draft {
+                    Some(input) => CommentEntry {
+                        card: id,
+                        input,
+                        center: center.clone(),
                     }
-                    .into_any_element()
+                    .into_any_element(),
+                    None => div().into_any_element(),
                 }
-            })
+            });
+        }
+        let note = note
             .on_click({
                 let weak = weak.clone();
                 move |_, _, cx| {
@@ -580,7 +568,6 @@ impl NotificationCenter {
             return;
         };
         self.live.remove(index);
-        self.measured.remove(&id);
         if self.comment.as_ref().is_some_and(|draft| draft.card == id) {
             self.take_comment();
         }
@@ -852,6 +839,7 @@ impl NotificationCenter {
             input,
         });
         self._subscriptions.push(subscription);
+        self.fit_toast_window(cx);
         // 卡片是组件库的实体，不是我们的：它不观察 actor，只能整窗重绘。
         cx.refresh_windows();
     }
@@ -863,11 +851,13 @@ impl NotificationCenter {
         let comment = draft.input.read(cx).value().to_string();
         let _ = window;
         self.perform_action(card, draft.action, Some(comment), cx);
+        self.fit_toast_window(cx);
         cx.refresh_windows();
     }
 
     pub fn cancel_comment(&mut self, cx: &mut Context<Self>) {
         self.take_comment();
+        self.fit_toast_window(cx);
         cx.refresh_windows();
     }
 
@@ -968,41 +958,26 @@ impl NotificationCenter {
         let Some(window) = self.toast_window else {
             return;
         };
-        let (height, background) = if self.live.is_empty() {
-            (TOAST_HIDDEN_H, WindowBackgroundAppearance::Transparent)
+        let height = if self.live.is_empty() {
+            TOAST_HIDDEN_H
         } else if self.config.position.is_bottom() {
-            (TOAST_EXPANDED_H, WindowBackgroundAppearance::Blurred)
+            TOAST_EXPANDED_H
         } else {
-            // 药丸条只在指针停着时存在：栈整体下移一条，给「全部清除」让位。
             let (collapsed, expanded) = self.stack_height();
-            let (stack, strip) = if self.stack_hovered {
-                (expanded, true)
+            let stack = if self.stack_hovered {
+                expanded
             } else {
-                (collapsed, false)
+                collapsed
             };
-            let strip_height = if strip { TOAST_PILL_STRIP } else { 0.0 };
-            if self.toast_strip != strip {
-                self.toast_strip = strip;
-                set_stack_top_margin(strip_height, cx);
-            }
-            (
-                strip_height + stack.ceil() + 1.0,
-                WindowBackgroundAppearance::Blurred,
-            )
+            stack.ceil() + TOAST_SHADOW_PAD
         };
         let height_changed = self.toast_height != Some(height);
-        let background_changed = self.toast_background != Some(background);
-        if !height_changed && !background_changed {
-            return;
-        }
         self.toast_height = Some(height);
-        self.toast_background = Some(background);
         let _ = window.update(cx, |_, window, _| {
+            // 每次贴合都关一次：AppKit 不会因为我们没改背景就自己关掉阴影。
+            crate::toast::disable_window_shadow(window);
             if height_changed {
                 window.resize(size(px(TOAST_WIDTH), px(height)));
-            }
-            if background_changed {
-                window.set_background_appearance(background);
             }
         });
     }
@@ -1053,11 +1028,6 @@ impl NotificationCenter {
 }
 
 impl EventEmitter<()> for NotificationCenter {}
-
-/// 栈顶留白：药丸条在的时候是 `TOAST_PILL_STRIP`，否则 0（窗口贴合栈）。
-fn set_stack_top_margin(top: f32, cx: &mut App) {
-    Theme::update(cx, |theme| theme.notification.margins.top = px(top));
-}
 
 /// 把配置里的锚点与同显上限写进主题——组件库的 `NotificationList` 从主题
 /// 读默认 placement / 边距 / max_items。

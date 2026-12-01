@@ -1,7 +1,7 @@
 //! 横幅窗口的根视图。
 //!
-//! 卡片本身由 gpui-component 的 `NotificationList` 画在 Base Root 的
-//! deferred 层——这里一个像素都不画。根视图只做三件事：
+//! 卡片由 gpui-kit 的 `Notification` 画在 Root 的 deferred 层，这里不自绘卡片。
+//! 根视图只做三件事：
 //! 1. 把 Root 表面的主题底色抹成透明（横幅是透明的 PopUp 窗口）；
 //! 2. 跟随系统亮暗外观；
 //! 3. 用**窗口级**鼠标事件告诉 actor「指针在窗口里」——不能用在卡片上挂
@@ -10,14 +10,12 @@
 
 use gpui_kit::base::Root;
 use gpui_kit::{
-    component::{button::Button, ActiveTheme as _, Sizable as _, Theme},
-    prelude::FluentBuilder as _,
+    component::{ActiveTheme as _, Theme},
     *,
 };
 
 use crate::center::{
-    Command, NotificationCenter, TOAST_EXPANDED_H, TOAST_HIDDEN_H, TOAST_MARGIN, TOAST_PILL_STRIP,
-    TOAST_WIDTH,
+    NotificationCenter, TOAST_EXPANDED_H, TOAST_HIDDEN_H, TOAST_MARGIN, TOAST_WIDTH,
 };
 use crate::config::ToastPosition;
 
@@ -44,7 +42,7 @@ impl ToastRoot {
 
 impl Render for ToastRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Root 表面默认是主题底色；横幅的底是窗口自己的毛玻璃材质，这里抹掉。
+        // Root 表面默认是主题底色。窗口本身保持透明，这里再抹掉，避免卡片后面再垫一块 panel。
         Root::update(window, cx, |root, _, _| {
             root.style().background = Some(transparent_black().into());
         });
@@ -54,43 +52,8 @@ impl Render for ToastRoot {
         let theme = cx.theme().clone();
         eprintln!("[toast] viewport={:?} visual={:?} fully_visible={:?} margins_top={:?} hover={:?}", window.viewport_size(), window.visual_viewport_bounds(), window.fully_visible_bounds(), theme.notification.margins.top, self.center.upgrade().is_some_and(|c| c.read(cx).stack_hovered()));
 
-        // 「全部清除」药丸：栈顶那一条（`TOAST_PILL_STRIP`）里，只在指针停在
-        // 窗口内且有卡时出现——与 macOS 通知横幅的 Clear All 同款位置。
-        let pill = self
-            .center
-            .upgrade()
-            .filter(|center| {
-                let center = center.read(cx);
-                center.stack_hovered() && !center.live().is_empty()
-            })
-            .map(|center| {
-                Button::new("clear-all")
-                    .small()
-                    .label("全部清除")
-                    .bg(theme.muted.opacity(0.7))
-                    .text_color(theme.foreground.opacity(0.85))
-                    .rounded_full()
-                    .on_click(move |_, _, cx| {
-                        center.update(cx, |center, cx| {
-                            center.handle_command(Command::Clear(None), cx)
-                        });
-                    })
-            });
-
         div()
             .size_full()
-            .when_some(pill, |this, pill| {
-                this.child(
-                    div()
-                        .absolute()
-                        .top(px(4.))
-                        .left(px(4.))
-                        .h(px(TOAST_PILL_STRIP - 4.))
-                        .flex()
-                        .items_center()
-                        .child(pill),
-                )
-            })
             .child(
                 canvas(
                     |_, _, _| {},
@@ -145,6 +108,35 @@ pub fn toast_window_bounds(position: ToastPosition, visible: Bounds<Pixels>) -> 
         origin: point(x, y),
         size: size(width, height),
     }
+}
+
+/// 关掉 NSWindow 的矩形阴影。透明窗口默认 `hasShadow`，会沿窗口边界画一圈，
+/// 看起来像卡片后面还垫着一块 panel。卡片自己的阴影是组件画的，不受影响。
+pub fn disable_window_shadow(window: &Window) {
+    #[cfg(target_os = "macos")]
+    macos_disable_window_shadow(window);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
+#[cfg(target_os = "macos")]
+fn macos_disable_window_shadow(window: &Window) {
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let view = unsafe { &*appkit.ns_view.as_ptr().cast::<AnyObject>() };
+    let ns_window: *mut AnyObject = unsafe { objc2::msg_send![view, window] };
+    if ns_window.is_null() {
+        return;
+    }
+    let ns_window = unsafe { &*ns_window };
+    let _: () = unsafe { objc2::msg_send![ns_window, setHasShadow: false] };
 }
 
 #[cfg(test)]

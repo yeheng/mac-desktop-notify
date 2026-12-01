@@ -1,28 +1,39 @@
-//! 横幅卡片内容：挂在 gpui-component `Notification::content` 上的自定义元素。
+//! 横幅文案，不是卡片。
 //!
-//! 组件库负责卡片外壳（圆角、阴影、关闭按钮、入退场、栈层叠），这里只画
-//! 卡片**里面**的东西：来源行、标题、正文、状态行、动作按钮行、内联批注输入。
-//! Markdown 不在这里富文本渲染——横幅是提醒，不是阅读器；一个极简的
-//! 纯文本降级（`plain_text`）足够让 `**加粗**` 不以星号示人。
+//! 卡片由 gpui-kit [`Notification`](gpui_kit::component::notification::Notification)
+//! 自己画：外壳、图标、标题、正文、关闭按钮、单个动作按钮、入退场和栈层叠。
+//! 这里只准备它要的字符串，以及它没有的那一行批注输入（走它公开的 `content` 槽，
+//! 没有草稿时不挂）。历史列表面板不是 toast，不走这个组件。
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, ElementExt as _, Sizable as _, StyledExt as _,
+        Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputState},
-        v_flex,
+        notification::NotificationType,
     },
-    prelude::FluentBuilder as _,
     *,
 };
 use uuid::Uuid;
 
 use crate::center::NotificationCenter;
-use crate::model::{ActionKind, CardPayload};
+use crate::model::{ActionKind, CardPayload, StatusLine, Urgency};
 
-/// 正文最多显示这么多行；再多就在窗口边界外了（横幅窗口按此高度定尺）。
+/// 正文最多显示这么多行。横幅是提醒，不是阅读器。
 pub const BODY_MAX_LINES: usize = 4;
+
+/// `Notification` 外壳：`py_3p5`（28px）+ `border_1`（2px）。
+const CARD_CHROME: f32 = 30.0;
+/// `text_sm` 按 20px 一行估。标题和正文都是这个字号。
+const LINE_HEIGHT: f32 = 20.0;
+/// 动作按钮在右侧。单行标题比按钮矮，有动作时不低于这个高度。
+const ACTION_MIN_HEIGHT: f32 = 62.0;
+/// 批注输入行。只在草稿打开时加上。
+const COMMENT_ROW: f32 = 40.0;
+/// 有类型图标时，一行大约排得下的字。估少一点，窗口略高，避免裁字。
+const CHARS_WITH_ACTION: usize = 14;
+const CHARS_WITHOUT_ACTION: usize = 18;
 
 /// Markdown → 纯文本的最小降级：围栏、标题井号、强调符号、链接语法。
 /// 列表符号保留（它承载语义），代码块保留原文。
@@ -55,10 +66,130 @@ pub fn plain_text(markdown: &str) -> String {
     out.trim_end().to_owned()
 }
 
-#[derive(IntoElement)]
-pub struct ToastCardContent {
-    pub item: CardPayload,
-    pub center: WeakEntity<NotificationCenter>,
+/// 交给 `Notification::title` / `message` / `with_type` 的那一份。
+#[derive(Clone, Debug)]
+pub struct ToastCopy {
+    pub title: String,
+    pub message: Option<String>,
+    pub kind: NotificationType,
+}
+
+pub fn toast_copy(item: &CardPayload) -> ToastCopy {
+    let mut title = if !item.title.trim().is_empty() {
+        item.title.trim().to_owned()
+    } else if let Some(key) = item.grouping_key() {
+        key.to_owned()
+    } else {
+        "通知".to_owned()
+    };
+    if item.occurrences > 1 {
+        title.push_str(&format!(" ×{}", item.occurrences));
+    }
+
+    let mut parts = Vec::new();
+    // 分组只在没被拿去当标题时出现。组件没有单独的来源行。
+    if !item.title.trim().is_empty()
+        && let Some(key) = item.grouping_key()
+    {
+        parts.push(key.to_owned());
+    }
+    let body = plain_text(&item.body_markdown);
+    if !body.is_empty() {
+        parts.push(clamp_lines(&body, BODY_MAX_LINES));
+    }
+    if let Some(island) = item.island.as_ref().and_then(island_line) {
+        parts.push(island);
+    }
+    if !item.tags.is_empty() {
+        parts.push(
+            item.tags
+                .iter()
+                .map(|tag| format!("#{tag}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    // 组件只有一个动作槽，横幅挂第一个。其余留在历史面板，这里只报个数。
+    if item.actions.len() > 1 {
+        parts.push(format!("另有 {} 个动作", item.actions.len() - 1));
+    }
+
+    ToastCopy {
+        title,
+        message: if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        },
+        kind: match item.urgency {
+            Urgency::Critical => NotificationType::Error,
+            Urgency::Low | Urgency::Normal => NotificationType::Info,
+        },
+    }
+}
+
+/// 组件库卡片的估算高度。没有自绘内容可以实测，窗口按这个贴合。
+pub fn toast_card_height(copy: &ToastCopy, has_action: bool, commenting: bool) -> f32 {
+    let width = if has_action {
+        CHARS_WITH_ACTION
+    } else {
+        CHARS_WITHOUT_ACTION
+    };
+    let mut lines = wrapped_lines(&copy.title, width).max(1);
+    if let Some(message) = &copy.message {
+        lines += wrapped_lines(message, width);
+    }
+    let mut height = CARD_CHROME + lines as f32 * LINE_HEIGHT + 4.0;
+    if has_action {
+        height = height.max(ACTION_MIN_HEIGHT);
+    }
+    if commenting {
+        height += COMMENT_ROW;
+    }
+    height
+}
+
+fn wrapped_lines(text: &str, chars_per_line: usize) -> usize {
+    let width = chars_per_line.max(1);
+    text.lines()
+        .map(|line| line.chars().count().max(1).div_ceil(width))
+        .sum()
+}
+
+fn clamp_lines(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if max == 0 || lines.len() <= max {
+        return text.to_owned();
+    }
+    let mut kept = lines[..max - 1].join("\n");
+    if !kept.is_empty() {
+        kept.push('\n');
+    }
+    kept.push('…');
+    kept
+}
+
+fn island_line(island: &StatusLine) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(text) = island
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        parts.push(text.to_owned());
+    }
+    if let Some(progress) = island.progress {
+        parts.push(format!(
+            "{}%",
+            (progress.clamp(0.0, 1.0) * 100.0).round() as i32
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
 }
 
 /// 动作按钮：点了先截断冒泡（卡片本体的 on_click 是「点了就读/关闭」），
@@ -85,142 +216,46 @@ pub fn action_button(
         })
 }
 
-impl RenderOnce for ToastCardContent {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let item = self.item.clone();
-        let id_for_measure = item.id;
-        let center_measure = self.center.clone();
-        let comment = self
-            .center
-            .upgrade()
-            .and_then(|center| center.read(cx).comment_input_for(item.id));
+/// 批注输入。只在组件的 `content` 槽里出现，不替代卡片本身。
+#[derive(IntoElement)]
+pub struct CommentEntry {
+    pub card: Uuid,
+    pub input: Entity<InputState>,
+    pub center: WeakEntity<NotificationCenter>,
+}
 
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let danger = theme.danger;
-        let source_color = if item.urgency == crate::model::Urgency::Critical {
-            danger
-        } else {
-            muted
-        };
-        let source = item
-            .grouping_key()
-            .map(str::to_owned)
-            .unwrap_or_else(|| "通知".to_owned());
-
-        v_flex()
+impl RenderOnce for CommentEntry {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let id = self.card;
+        let center = self.center.clone();
+        let cancel_center = self.center.clone();
+        h_flex()
             .w_full()
-            .relative()
-            .gap_1()
-            // 把内容高度报给 actor：窗口要贴合卡片栈，材质才只盖住卡片。
-            .on_prepaint(move |bounds, _, cx| {
-                let _ = center_measure.update(cx, |center, cx| {
-                    center.card_measured(id_for_measure, f32::from(bounds.size.height), cx)
-                });
-            })
-            // 来源行：应用名/分组 + ×N + 标签。
+            .gap_2()
+            .items_center()
+            .mt_1()
+            .child(div().flex_1().child(Input::new(&self.input)))
             .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .text_xs()
-                    .text_color(source_color)
-                    .child(source)
-                    .when(item.occurrences > 1, |this| {
-                        this.child(format!("×{}", item.occurrences))
-                    })
-                    .children(
-                        item.tags
-                            .iter()
-                            .map(|tag| div().text_xs().text_color(muted).child(format!("#{tag}"))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .line_clamp(2)
-                    .child(item.title.clone()),
-            )
-            .when(!item.body_markdown.trim().is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.foreground.opacity(0.85))
-                        .line_clamp(BODY_MAX_LINES)
-                        .child(plain_text(&item.body_markdown)),
-                )
-            })
-            .when_some(item.island.clone(), |this, island| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .text_xs()
-                        .text_color(muted)
-                        .when_some(island.text, |this, text| this.child(text))
-                        .when_some(island.progress, |this, progress| {
-                            this.child(
-                                div()
-                                    .flex_1()
-                                    .h_1()
-                                    .rounded_full()
-                                    .bg(theme.secondary)
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(progress as f32))
-                                            .rounded_full()
-                                            .bg(theme.primary),
-                                    ),
-                            )
-                        }),
-                )
-            })
-            .when(!item.actions.is_empty(), |this| {
-                this.child(h_flex().flex_wrap().gap_2().mt_1().children(
-                    item.actions.iter().enumerate().map(|(index, action)| {
-                        action_button(&self.center, item.id, index, &action.label)
+                Button::new("comment-send")
+                    .small()
+                    .primary()
+                    .label("发送")
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ =
+                            center.update(cx, |center, cx| center.submit_comment(id, window, cx));
                     }),
-                ))
-            })
-            .when_some(comment, |this, input: Entity<InputState>| {
-                let center = self.center.clone();
-                let cancel_center = self.center.clone();
-                let id = item.id;
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .mt_1()
-                        .child(div().flex_1().child(Input::new(&input)))
-                        .child(
-                            Button::new("comment-send")
-                                .small()
-                                .primary()
-                                .label("发送")
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = center.update(cx, |center, cx| {
-                                        center.submit_comment(id, window, cx)
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("comment-cancel")
-                                .small()
-                                .ghost()
-                                .label("取消")
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = cancel_center
-                                        .update(cx, |center, cx| center.cancel_comment(cx));
-                                }),
-                        ),
-                )
-            })
+            )
+            .child(
+                Button::new("comment-cancel")
+                    .small()
+                    .ghost()
+                    .label("取消")
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = cancel_center.update(cx, |center, cx| center.cancel_comment(cx));
+                    }),
+            )
     }
 }
 
@@ -252,5 +287,80 @@ mod tests {
         let out = plain_text(&long);
         assert_eq!(out.chars().count(), 241);
         assert!(out.ends_with('…'));
+    }
+
+    fn action(label: &str) -> crate::model::NotificationAction {
+        crate::model::NotificationAction {
+            label: label.into(),
+            kind: ActionKind::Url {
+                url: "https://x.example".into(),
+            },
+            wants_comment: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn toast_copy_uses_component_fields_not_a_drawn_card() {
+        let mut item = CardPayload::minimal("  构建失败  ");
+        item.body_markdown = "**main** 未通过".into();
+        item.group = Some("ci".into());
+        item.tags = vec!["rust".into()];
+        item.occurrences = 2;
+        item.urgency = Urgency::Critical;
+        item.island = Some(StatusLine {
+            text: Some("deploying".into()),
+            icon: None,
+            progress: Some(0.4),
+        });
+        item.actions = vec![action("通过"), action("拒绝")];
+
+        let copy = toast_copy(&item);
+        assert_eq!(copy.title, "构建失败 ×2");
+        assert_eq!(
+            copy.message.as_deref(),
+            Some("ci\nmain 未通过\ndeploying 40%\n#rust\n另有 1 个动作")
+        );
+        assert!(matches!(copy.kind, NotificationType::Error));
+    }
+
+    #[::core::prelude::v1::test]
+    fn empty_title_falls_back_without_repeating_the_group() {
+        let mut item = CardPayload::minimal("   ");
+        item.group = Some("mail".into());
+        let copy = toast_copy(&item);
+        assert_eq!(copy.title, "mail");
+        assert_eq!(copy.message, None);
+        assert!(matches!(copy.kind, NotificationType::Info));
+
+        let bare = toast_copy(&CardPayload::minimal(""));
+        assert_eq!(bare.title, "通知");
+    }
+
+    #[::core::prelude::v1::test]
+    fn long_body_is_clamped_before_it_reaches_the_component() {
+        let mut item = CardPayload::minimal("t");
+        item.body_markdown = "a\nb\nc\nd\ne".into();
+        let copy = toast_copy(&item);
+        assert_eq!(copy.message.as_deref(), Some("a\nb\nc\n…"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn height_grows_with_text_action_and_comment() {
+        let short = ToastCopy {
+            title: "hi".into(),
+            message: None,
+            kind: NotificationType::Info,
+        };
+        let tall = ToastCopy {
+            title: "hi".into(),
+            message: Some("one\ntwo".into()),
+            kind: NotificationType::Info,
+        };
+        assert!(toast_card_height(&tall, false, false) > toast_card_height(&short, false, false));
+        assert!(toast_card_height(&short, true, false) >= ACTION_MIN_HEIGHT);
+        assert!(
+            toast_card_height(&short, true, true)
+                >= toast_card_height(&short, true, false) + COMMENT_ROW
+        );
     }
 }
