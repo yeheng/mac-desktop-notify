@@ -3,7 +3,7 @@
 //! 内存态唯一真源（history + readIDs）；持久化（原子写）在
 //! `history_store.rs` 之上，不进这里。两条不变式：
 //! 1. 已读状态只对仍在 history 里的 id 有意义（prune 收口，不搞平行清理）；
-//! 2. 容量在写入时执行——50 条，最老的先走。
+//! 2. 容量在写入时执行——默认 50 条，`settings.json` 的 `historyLimit` 可改，最老的先走。
 
 use std::collections::HashSet;
 
@@ -11,15 +11,30 @@ use uuid::Uuid;
 
 use crate::model::CardPayload;
 
+/// 磁盘历史的默认上限。运行时用 [`NotificationLog::with_limit`]。
 pub const MAX_HISTORY_COUNT: usize = 50;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NotificationLog {
     history: Vec<CardPayload>,
     read_ids: HashSet<Uuid>,
+    limit: usize,
+}
+
+impl Default for NotificationLog {
+    fn default() -> Self {
+        Self::with_limit(MAX_HISTORY_COUNT)
+    }
 }
 
 impl NotificationLog {
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            history: Vec::new(),
+            read_ids: HashSet::new(),
+            limit: limit.max(1),
+        }
+    }
     pub fn history(&self) -> &[CardPayload] {
         &self.history
     }
@@ -48,7 +63,7 @@ impl NotificationLog {
     /// 记录一条消息，容量在此执行。淘汰的已读标记由 prune 收口。
     pub fn record(&mut self, notification: CardPayload) {
         self.history.push(notification);
-        let overflow = self.history.len().saturating_sub(MAX_HISTORY_COUNT);
+        let overflow = self.history.len().saturating_sub(self.limit);
         if overflow > 0 {
             self.history.drain(0..overflow);
             self.prune_read_state();
@@ -99,12 +114,7 @@ impl NotificationLog {
 
     /// 恢复自磁盘快照。
     pub fn restore(&mut self, items: Vec<CardPayload>, read: HashSet<Uuid>) {
-        self.history = items
-            .into_iter()
-            .rev()
-            .take(MAX_HISTORY_COUNT)
-            .rev()
-            .collect();
+        self.history = items.into_iter().rev().take(self.limit).rev().collect();
         self.read_ids = read;
         self.prune_read_state();
     }
@@ -141,6 +151,17 @@ mod tests {
         // 最老的 10 条被淘汰，对应已读标记一并消失。
         assert!(!log.contains(Uuid::from_u64_pair(0, 0)));
         assert!(log.contains(Uuid::from_u64_pair(59, 0)));
+    }
+
+    #[test]
+    fn configured_limit_replaces_the_old_cap() {
+        let mut log = NotificationLog::with_limit(3);
+        for i in 0..5 {
+            log.record(item(i, None));
+        }
+        assert_eq!(log.history().len(), 3);
+        assert!(!log.contains(Uuid::from_u64_pair(0, 0)));
+        assert!(log.contains(Uuid::from_u64_pair(4, 0)));
     }
 
     #[test]

@@ -19,11 +19,9 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use crate::card::{action_hint, plain_text};
-use crate::center::{Command, NotificationCenter};
+use crate::center::{Command, NotificationCenter, refresh_appearance};
 use crate::model::CardPayload;
 use crate::timefmt::{format_timestamp, now_epoch};
-
-pub const HISTORY_WINDOW_SIZE: Size<Pixels> = size(px(440.), px(680.));
 
 pub struct HistoryView {
     center: Entity<NotificationCenter>,
@@ -37,8 +35,10 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&center, |_, _, cx| cx.notify());
-        let appearance = window.observe_window_appearance(|window, cx| {
-            gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+        let appearance_center = center.clone();
+        let appearance = window.observe_window_appearance(move |window, cx| {
+            let config = appearance_center.read(cx).config.clone();
+            refresh_appearance(&config, Some(window), cx);
         });
         Self {
             center,

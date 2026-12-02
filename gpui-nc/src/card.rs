@@ -20,9 +20,6 @@ use uuid::Uuid;
 use crate::center::NotificationCenter;
 use crate::model::{ActionKind, CardPayload, StatusLine, Urgency};
 
-/// 正文最多显示这么多行。横幅是提醒，不是阅读器。
-pub const BODY_MAX_LINES: usize = 4;
-
 /// `Notification` 外壳：`py_3p5`（28px）+ `border_1`（2px）。
 const CARD_CHROME: f32 = 30.0;
 /// `text_sm` 按 20px 一行估。标题和正文都是这个字号。
@@ -74,7 +71,7 @@ pub struct ToastCopy {
     pub kind: NotificationType,
 }
 
-pub fn toast_copy(item: &CardPayload) -> ToastCopy {
+pub fn toast_copy(item: &CardPayload, body_max_lines: usize) -> ToastCopy {
     let mut title = if !item.title.trim().is_empty() {
         item.title.trim().to_owned()
     } else if let Some(key) = item.grouping_key() {
@@ -95,7 +92,7 @@ pub fn toast_copy(item: &CardPayload) -> ToastCopy {
     }
     let body = plain_text(&item.body_markdown);
     if !body.is_empty() {
-        parts.push(clamp_lines(&body, BODY_MAX_LINES));
+        parts.push(clamp_lines(&body, body_max_lines));
     }
     if let Some(island) = item.island.as_ref().and_then(island_line) {
         parts.push(island);
@@ -314,7 +311,7 @@ mod tests {
         });
         item.actions = vec![action("通过"), action("拒绝")];
 
-        let copy = toast_copy(&item);
+        let copy = toast_copy(&item, 4);
         assert_eq!(copy.title, "构建失败 ×2");
         assert_eq!(
             copy.message.as_deref(),
@@ -327,12 +324,12 @@ mod tests {
     fn empty_title_falls_back_without_repeating_the_group() {
         let mut item = CardPayload::minimal("   ");
         item.group = Some("mail".into());
-        let copy = toast_copy(&item);
+        let copy = toast_copy(&item, 4);
         assert_eq!(copy.title, "mail");
         assert_eq!(copy.message, None);
         assert!(matches!(copy.kind, NotificationType::Info));
 
-        let bare = toast_copy(&CardPayload::minimal(""));
+        let bare = toast_copy(&CardPayload::minimal(""), 4);
         assert_eq!(bare.title, "通知");
     }
 
@@ -340,8 +337,10 @@ mod tests {
     fn long_body_is_clamped_before_it_reaches_the_component() {
         let mut item = CardPayload::minimal("t");
         item.body_markdown = "a\nb\nc\nd\ne".into();
-        let copy = toast_copy(&item);
+        let copy = toast_copy(&item, 4);
         assert_eq!(copy.message.as_deref(), Some("a\nb\nc\n…"));
+        let shorter = toast_copy(&item, 2);
+        assert_eq!(shorter.message.as_deref(), Some("a\n…"));
     }
 
     #[::core::prelude::v1::test]

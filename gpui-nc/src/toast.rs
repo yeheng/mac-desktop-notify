@@ -9,13 +9,10 @@
 //!    「离开」，栈就会在指针还在时缩回去。
 
 use gpui_kit::base::Root;
-use gpui_kit::{
-    component::{ActiveTheme as _, Theme},
-    *,
-};
+use gpui_kit::{component::ActiveTheme as _, *};
 
-use crate::center::{NotificationCenter, TOAST_HIDDEN_H, TOAST_MARGIN, TOAST_WIDTH};
-use crate::config::ToastPosition;
+use crate::center::{NotificationCenter, TOAST_HIDDEN_H, refresh_appearance};
+use crate::config::{ToastPosition, ToastSettings};
 
 pub struct ToastRoot {
     center: WeakEntity<NotificationCenter>,
@@ -28,8 +25,13 @@ impl ToastRoot {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Self {
-        let appearance = window.observe_window_appearance(|window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
+        let center_for_appearance = center.clone();
+        let appearance = window.observe_window_appearance(move |window, cx| {
+            let Some(center) = center_for_appearance.upgrade() else {
+                return;
+            };
+            let config = center.read(cx).config.clone();
+            refresh_appearance(&config, Some(window), cx);
         });
         Self {
             center,
@@ -48,29 +50,34 @@ impl Render for ToastRoot {
         let enter = self.center.clone();
         let exit = self.center.clone();
         let theme = cx.theme().clone();
-        eprintln!("[toast] viewport={:?} visual={:?} fully_visible={:?} margins_top={:?} hover={:?}", window.viewport_size(), window.visual_viewport_bounds(), window.fully_visible_bounds(), theme.notification.margins.top, self.center.upgrade().is_some_and(|c| c.read(cx).stack_hovered()));
+        eprintln!(
+            "[toast] viewport={:?} visual={:?} fully_visible={:?} margins_top={:?} hover={:?}",
+            window.viewport_size(),
+            window.visual_viewport_bounds(),
+            window.fully_visible_bounds(),
+            theme.notification.margins.top,
+            self.center
+                .upgrade()
+                .is_some_and(|c| c.read(cx).stack_hovered())
+        );
 
-        div()
-            .size_full()
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, window, _cx| {
-                        // 鼠标事件只派发给指针所在的窗口，所以「有移动」=「在窗口内」，
-                        // `MouseExitEvent` = 离开窗口。
-                        window.on_mouse_event(move |_: &MouseMoveEvent, _, _, cx| {
-                            let _ =
-                                enter.update(cx, |center, cx| center.set_stack_hovered(true, cx));
-                        });
-                        window.on_mouse_event(move |_: &MouseExitEvent, _, _, cx| {
-                            let _ =
-                                exit.update(cx, |center, cx| center.set_stack_hovered(false, cx));
-                        });
-                    },
-                )
-                .absolute()
-                .size_full(),
+        div().size_full().child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _cx| {
+                    // 鼠标事件只派发给指针所在的窗口，所以「有移动」=「在窗口内」，
+                    // `MouseExitEvent` = 离开窗口。
+                    window.on_mouse_event(move |_: &MouseMoveEvent, _, _, cx| {
+                        let _ = enter.update(cx, |center, cx| center.set_stack_hovered(true, cx));
+                    });
+                    window.on_mouse_event(move |_: &MouseExitEvent, _, _, cx| {
+                        let _ = exit.update(cx, |center, cx| center.set_stack_hovered(false, cx));
+                    });
+                },
             )
+            .absolute()
+            .size_full(),
+        )
     }
 }
 
@@ -79,9 +86,13 @@ impl Render for ToastRoot {
 /// gpui 不能编程移动窗口，高度只能从原点往下长。顶部锚点从隐藏线起步，
 /// 之后按 pending 卡片展开高度往下加。底部锚点一开始就用屏幕可见高，
 /// 否则缩高会让栈底上浮。
-pub fn toast_window_bounds(position: ToastPosition, visible: Bounds<Pixels>) -> Bounds<Pixels> {
-    let width = px(TOAST_WIDTH);
-    let margin = px(TOAST_MARGIN);
+pub fn toast_window_bounds(
+    position: ToastPosition,
+    visible: Bounds<Pixels>,
+    toast: &ToastSettings,
+) -> Bounds<Pixels> {
+    let width = px(toast.width);
+    let margin = px(toast.margin);
     let height = if position.is_bottom() {
         (visible.size.height - margin * 2.0).max(px(TOAST_HIDDEN_H))
     } else {
@@ -151,26 +162,29 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn top_right_sits_below_menu_bar_with_margin() {
-        let bounds = toast_window_bounds(ToastPosition::TopRight, visible());
-        assert_eq!(bounds.origin.x, px(1440.0 - TOAST_WIDTH - TOAST_MARGIN));
-        assert_eq!(bounds.origin.y, px(25.0 + TOAST_MARGIN));
+        let toast = ToastSettings::default();
+        let bounds = toast_window_bounds(ToastPosition::TopRight, visible(), &toast);
+        assert_eq!(bounds.origin.x, px(1440.0 - toast.width - toast.margin));
+        assert_eq!(bounds.origin.y, px(25.0 + toast.margin));
         assert_eq!(bounds.size.height, px(TOAST_HIDDEN_H));
     }
 
     #[::core::prelude::v1::test]
     fn bottom_anchor_uses_visible_screen_height() {
-        let bounds = toast_window_bounds(ToastPosition::BottomLeft, visible());
-        assert_eq!(bounds.origin.x, px(TOAST_MARGIN));
-        assert_eq!(bounds.size.height, px(900.0 - 25.0 - TOAST_MARGIN * 2.0));
+        let toast = ToastSettings::default();
+        let bounds = toast_window_bounds(ToastPosition::BottomLeft, visible(), &toast);
+        assert_eq!(bounds.origin.x, px(toast.margin));
+        assert_eq!(bounds.size.height, px(900.0 - 25.0 - toast.margin * 2.0));
         assert_eq!(
             bounds.origin.y,
-            px(900.0 - (900.0 - 25.0 - TOAST_MARGIN * 2.0) - TOAST_MARGIN)
+            px(900.0 - (900.0 - 25.0 - toast.margin * 2.0) - toast.margin)
         );
     }
 
     #[::core::prelude::v1::test]
     fn top_center_is_centered() {
-        let bounds = toast_window_bounds(ToastPosition::TopCenter, visible());
-        assert_eq!(bounds.origin.x, px((1440.0 - TOAST_WIDTH) / 2.0));
+        let toast = ToastSettings::default();
+        let bounds = toast_window_bounds(ToastPosition::TopCenter, visible(), &toast);
+        assert_eq!(bounds.origin.x, px((1440.0 - toast.width) / 2.0));
     }
 }

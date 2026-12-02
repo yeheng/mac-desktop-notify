@@ -22,11 +22,11 @@ mod validator;
 
 use std::sync::Arc;
 
-use gpui_kit::{component::Theme, *};
+use gpui_kit::*;
 
-use center::{Bridge, NotificationCenter, apply_theme_settings};
+use center::{Bridge, NotificationCenter, refresh_appearance};
 use config::Config;
-use history_view::{HISTORY_WINDOW_SIZE, HistoryView};
+use history_view::HistoryView;
 use hub::Hub;
 use toast::{ToastRoot, toast_window_bounds};
 
@@ -52,15 +52,15 @@ fn primary_visible_bounds(cx: &App) -> Bounds<Pixels> {
 }
 
 /// 历史面板（主窗口）：有标题栏、可缩放，居中打开。
-fn history_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+fn history_window_options(bounds: Bounds<Pixels>, window_size: Size<Pixels>) -> WindowOptions {
     let origin = point(
-        bounds.origin.x + (bounds.size.width - HISTORY_WINDOW_SIZE.width) / 2.0,
-        bounds.origin.y + (bounds.size.height - HISTORY_WINDOW_SIZE.height) / 2.0,
+        bounds.origin.x + (bounds.size.width - window_size.width) / 2.0,
+        bounds.origin.y + (bounds.size.height - window_size.height) / 2.0,
     );
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin,
-            size: HISTORY_WINDOW_SIZE,
+            size: window_size,
         })),
         titlebar: Some(TitlebarOptions {
             title: Some("通知中心".into()),
@@ -99,13 +99,19 @@ fn open_history_window(cx: &mut App) {
         return;
     };
     if let Some(handle) = slot.history_window
-        && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
     {
         return;
     }
     let center = slot.center.clone();
+    let window_size = {
+        let settings = slot.center.read(cx).config.history_window.clone();
+        size(px(settings.width), px(settings.height))
+    };
     let (handle, _) = gpui_kit::open_window(
-        history_window_options(primary_visible_bounds(cx)),
+        history_window_options(primary_visible_bounds(cx), window_size),
         cx,
         move |window, cx| cx.new(|cx| HistoryView::new(center, window, cx)),
     )
@@ -116,7 +122,9 @@ fn open_history_window(cx: &mut App) {
 
 /// `notch-notify://` 深链的处理：只有 bundle 声明了 CFBundleURLTypes 才会被派发。
 fn handle_open_urls(cx: &mut App, urls: Vec<String>) {
-    let Some(center) = cx.try_global::<HistoryCenter>().map(|slot| slot.center.clone())
+    let Some(center) = cx
+        .try_global::<HistoryCenter>()
+        .map(|slot| slot.center.clone())
     else {
         return;
     };
@@ -152,14 +160,13 @@ fn main() {
         *url_sink.borrow_mut() = Some(cx.to_async());
 
         gpui_kit::init(cx);
-        Theme::sync_system_appearance(None, cx);
         // 关掉面板不退进程：横幅与 API 继续活着，dock 点击重开面板。
         cx.set_quit_mode(QuitMode::Explicit);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let config = Config::load();
-        apply_theme_settings(&config, cx);
+        refresh_appearance(&config, None, cx);
 
         // 单 actor、单通道：API 线程、横幅、面板、时钟都从这里进。
         let hub = Arc::new(Hub::new());
@@ -175,7 +182,8 @@ fn main() {
         api::start(bridge, hub, &config);
 
         // 横幅窗口（先建：面板里的按钮可能立刻推卡）。
-        let bounds = toast_window_bounds(config.position, primary_visible_bounds(cx));
+        let bounds =
+            toast_window_bounds(config.position, primary_visible_bounds(cx), &config.toast);
         let weak = center.downgrade();
         let (toast_handle, _) =
             gpui_kit::open_window(toast_window_options(bounds), cx, move |window, cx| {

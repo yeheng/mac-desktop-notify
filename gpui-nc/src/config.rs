@@ -1,15 +1,17 @@
 //! 配置：一个结构体、一个文件。启动优先级 **默认值 → `NC_*` 环境变量 →
 //! `settings.json`**（文件是设置存储，覆盖环境）。`NC_SILENCED` 只播种运行时
-//! 静默，永不持久化。
+//! 静默，永不持久化。主题、横幅几何和停留时长也在这个文件里；没写的字段保持默认。
 //!
 //! 落盘目录 `~/Library/Application Support/GpuiNc/`——与 Tauri 版的
 //! `NcReplica/`、Swift 版的 `MacDesktopNotify/` 都不同，三版互不覆盖对方的
 //! 历史与设置；只有 Unix socket 路径是共享契约（`MacDesktopNotify/api.sock`）。
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::dwell::DwellTiming;
 use crate::validator::norm_timeout;
 
 /// 卡片锚点（Swift toastPosition）。wire 名与 Tauri 版一致。
@@ -82,6 +84,143 @@ impl SystemNotificationMode {
     }
 }
 
+/// 横幅窗口几何。栈间距不在这里：组件库的 Sonner 动画写死 14px，
+/// 配成别的数只会让窗口和卡片错位。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToastSettings {
+    /// 横幅窗口宽度，也是卡片宽度。
+    pub width: f32,
+    /// 窗口离屏幕可见区边缘的距离。
+    pub margin: f32,
+    /// 窗口上沿留白。实际留白不会小于圆角加 4px，否则上圆角会被裁成直角。
+    pub corner_inset: f32,
+    /// 卡片阴影伸出窗口下沿的余量。
+    pub shadow_pad: f32,
+    /// 横幅正文最多几行。
+    pub body_max_lines: usize,
+}
+
+impl Default for ToastSettings {
+    fn default() -> Self {
+        Self {
+            width: 382.0,
+            margin: 8.0,
+            corner_inset: 12.0,
+            shadow_pad: 16.0,
+            body_max_lines: 4,
+        }
+    }
+}
+
+impl ToastSettings {
+    /// 上沿至少留出圆角曲线，否则卡片贴着窗口裁切线。
+    pub fn corner_clearance(&self, radius_lg: f32) -> f32 {
+        self.corner_inset.max(radius_lg + 4.0)
+    }
+}
+
+/// 动作保持和 critical 计时。普通停留仍是 `dwellSeconds`。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TimingSettings {
+    pub action_hold_seconds: f64,
+    pub critical_idle_seconds: f64,
+    pub critical_snooze_seconds: f64,
+}
+
+impl Default for TimingSettings {
+    fn default() -> Self {
+        Self {
+            action_hold_seconds: 300.0,
+            critical_idle_seconds: 300.0,
+            critical_snooze_seconds: 300.0,
+        }
+    }
+}
+
+/// 历史面板窗口的初始大小。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryWindowSettings {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for HistoryWindowSettings {
+    fn default() -> Self {
+        Self {
+            width: 440.0,
+            height: 680.0,
+        }
+    }
+}
+
+/// 主题外观。`system` 跟随系统；`light` / `dark` 固定，不再被系统外观冲掉。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeAppearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeAppearance {
+    pub fn follows_system(self) -> bool {
+        self == Self::System
+    }
+}
+
+/// 只覆盖写了的颜色。空字符串和非法值在应用时忽略，不让整份配置失败。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThemeColors {
+    pub background: Option<String>,
+    pub foreground: Option<String>,
+    pub primary: Option<String>,
+    pub primary_foreground: Option<String>,
+    pub popover: Option<String>,
+    pub popover_foreground: Option<String>,
+    pub muted: Option<String>,
+    pub muted_foreground: Option<String>,
+    pub border: Option<String>,
+    pub danger: Option<String>,
+    pub danger_foreground: Option<String>,
+    pub info: Option<String>,
+    pub info_foreground: Option<String>,
+    pub success: Option<String>,
+    pub success_foreground: Option<String>,
+    pub warning: Option<String>,
+    pub warning_foreground: Option<String>,
+}
+
+/// 自定义主题。没写的字段保持组件库当前值，避免缺省 `mode=light` 把系统暗色整表换掉。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThemeSettings {
+    pub mode: ThemeAppearance,
+    pub font_family: Option<String>,
+    pub font_size: Option<f32>,
+    pub radius: Option<f32>,
+    /// 通知卡片圆角。窗口上沿留白会跟着抬，避免圆角被裁掉。
+    pub radius_lg: Option<f32>,
+    pub colors: ThemeColors,
+}
+
+impl Default for ThemeSettings {
+    fn default() -> Self {
+        Self {
+            mode: ThemeAppearance::System,
+            font_family: None,
+            font_size: None,
+            radius: None,
+            radius_lg: None,
+            colors: ThemeColors::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
@@ -103,6 +242,16 @@ pub struct Config {
     pub socket_enabled: bool,
     /// 系统通知中心镜像档位。
     pub system_notification_mode: SystemNotificationMode,
+    /// 历史记录最多保留多少条。屏上的卡片不按这个数截。
+    pub history_limit: usize,
+    /// 横幅窗口几何和正文行数。
+    pub toast: ToastSettings,
+    /// 动作保持和 critical 计时。
+    pub timing: TimingSettings,
+    /// 历史面板窗口大小。
+    pub history_window: HistoryWindowSettings,
+    /// 自定义主题。缺省跟随系统，不覆盖组件库颜色。
+    pub theme: ThemeSettings,
 }
 
 impl Default for Config {
@@ -117,6 +266,11 @@ impl Default for Config {
             http_port: 4770,
             socket_enabled: true,
             system_notification_mode: SystemNotificationMode::Off,
+            history_limit: 50,
+            toast: ToastSettings::default(),
+            timing: TimingSettings::default(),
+            history_window: HistoryWindowSettings::default(),
+            theme: ThemeSettings::default(),
         }
     }
 }
@@ -184,24 +338,92 @@ impl Config {
 
     /// 文件只覆盖它写出来的字段；`silenced` 永不从文件来。
     pub fn apply_file(&mut self, loaded: Config) {
-        self.dwell_seconds = loaded.dwell_seconds;
-        self.age_out_criticals = loaded.age_out_criticals;
-        self.position = loaded.position;
-        self.visible_card_limit = loaded.visible_card_limit;
-        self.http_enabled = loaded.http_enabled;
-        self.http_port = loaded.http_port;
-        self.socket_enabled = loaded.socket_enabled;
-        self.system_notification_mode = loaded.system_notification_mode;
+        let silenced = self.silenced;
+        *self = loaded;
+        self.silenced = silenced;
+    }
+
+    pub fn dwell_timing(&self) -> DwellTiming {
+        DwellTiming {
+            dwell: seconds(self.dwell_seconds, 5.0),
+            action_hold_idle: seconds(self.timing.action_hold_seconds, 300.0),
+            critical_idle: seconds(self.timing.critical_idle_seconds, 300.0),
+            critical_snooze: seconds(self.timing.critical_snooze_seconds, 300.0),
+        }
     }
 
     /// 把越界值收回合法区间：设置文件是手写的，不能信任。
     pub fn sanitize(self) -> Self {
+        let mut toast = self.toast;
+        toast.width = finite_clamp(toast.width, 160.0, 1200.0, 382.0);
+        toast.margin = finite_clamp(toast.margin, 0.0, 80.0, 8.0);
+        toast.corner_inset = finite_clamp(toast.corner_inset, 0.0, 64.0, 12.0);
+        toast.shadow_pad = finite_clamp(toast.shadow_pad, 0.0, 64.0, 16.0);
+        toast.body_max_lines = toast.body_max_lines.clamp(1, 20);
+
+        let mut timing = self.timing;
+        timing.action_hold_seconds =
+            finite_clamp_f64(timing.action_hold_seconds, 0.0, 86_400.0, 300.0);
+        timing.critical_idle_seconds =
+            finite_clamp_f64(timing.critical_idle_seconds, 0.0, 86_400.0, 300.0);
+        timing.critical_snooze_seconds =
+            finite_clamp_f64(timing.critical_snooze_seconds, 0.0, 86_400.0, 300.0);
+
+        let mut history_window = self.history_window;
+        history_window.width = finite_clamp(history_window.width, 280.0, 1600.0, 440.0);
+        history_window.height = finite_clamp(history_window.height, 240.0, 1600.0, 680.0);
+
+        let mut theme = self.theme;
+        if let Some(size) = theme.font_size {
+            theme.font_size = Some(finite_clamp(size, 10.0, 32.0, 16.0));
+        }
+        if let Some(radius) = theme.radius {
+            theme.radius = Some(finite_clamp(radius, 0.0, 32.0, 6.0));
+        }
+        if let Some(radius_lg) = theme.radius_lg {
+            theme.radius_lg = Some(finite_clamp(radius_lg, 0.0, 48.0, 8.0));
+        }
+        if let Some(family) = theme.font_family {
+            let family = family.trim().to_owned();
+            theme.font_family = if family.is_empty() {
+                None
+            } else {
+                Some(family)
+            };
+        }
+
         Self {
             dwell_seconds: norm_timeout(Some(self.dwell_seconds)).unwrap_or(5.0),
             visible_card_limit: self.visible_card_limit.clamp(1, 10),
+            history_limit: self.history_limit.clamp(1, 10_000),
+            toast,
+            timing,
+            history_window,
+            theme,
             ..self
         }
     }
+}
+
+fn finite_clamp(raw: f32, min: f32, max: f32, default: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn finite_clamp_f64(raw: f64, min: f64, max: f64, default: f64) -> f64 {
+    if raw.is_finite() {
+        raw.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn seconds(raw: f64, default: f64) -> Duration {
+    Duration::try_from_secs_f64(raw)
+        .unwrap_or_else(|_| Duration::try_from_secs_f64(default).unwrap_or(Duration::from_secs(1)))
 }
 
 /// `NC_SETTINGS_PATH`：测试缝与便携模式的改道口。
@@ -267,6 +489,60 @@ mod tests {
         .sanitize();
         assert_eq!(config.dwell_seconds, crate::validator::TIMEOUT_RANGE.0);
         assert_eq!(config.visible_card_limit, 10);
+    }
+
+    #[test]
+    fn old_settings_file_keeps_new_defaults() {
+        let loaded: Config = serde_json::from_str(
+            r#"{"dwellSeconds": 8, "position": "bottomLeft", "visibleCardLimit": 3}"#,
+        )
+        .unwrap();
+        assert_eq!(loaded.dwell_seconds, 8.0);
+        assert_eq!(loaded.position, ToastPosition::BottomLeft);
+        assert_eq!(loaded.toast, ToastSettings::default());
+        assert_eq!(loaded.history_limit, 50);
+        assert_eq!(loaded.timing.action_hold_seconds, 300.0);
+        assert_eq!(loaded.theme.mode, ThemeAppearance::System);
+        assert!(loaded.theme.colors.popover.is_none());
+    }
+
+    #[test]
+    fn theme_and_toast_round_trip_and_clamp() {
+        let raw = r##"{
+            "historyLimit": 200,
+            "toast": {"width": 20, "bodyMaxLines": 0, "cornerInset": 4},
+            "timing": {"actionHoldSeconds": 12, "criticalIdleSeconds": 1e99},
+            "historyWindow": {"width": 500, "height": 10},
+            "theme": {
+                "mode": "dark",
+                "fontFamily": "  PingFang SC  ",
+                "fontSize": 15,
+                "radiusLg": 14,
+                "colors": {"popover": "#112233", "danger": "not-a-color"}
+            }
+        }"##;
+        let config = serde_json::from_str::<Config>(raw).unwrap().sanitize();
+        assert_eq!(config.history_limit, 200);
+        assert_eq!(config.toast.width, 160.0);
+        assert_eq!(config.toast.body_max_lines, 1);
+        assert_eq!(config.toast.corner_inset, 4.0);
+        assert_eq!(config.toast.margin, 8.0);
+        assert_eq!(config.timing.action_hold_seconds, 12.0);
+        assert_eq!(config.timing.critical_idle_seconds, 86_400.0);
+        assert_eq!(config.history_window.width, 500.0);
+        assert_eq!(config.history_window.height, 240.0);
+        assert_eq!(config.theme.mode, ThemeAppearance::Dark);
+        assert_eq!(config.theme.font_family.as_deref(), Some("PingFang SC"));
+        assert_eq!(config.theme.font_size, Some(15.0));
+        assert_eq!(config.theme.radius_lg, Some(14.0));
+        assert_eq!(config.theme.colors.popover.as_deref(), Some("#112233"));
+        assert_eq!(config.theme.colors.danger.as_deref(), Some("not-a-color"));
+        assert_eq!(config.toast.corner_clearance(14.0), 18.0);
+        assert_eq!(config.toast.corner_clearance(0.0), 4.0);
+
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.theme.mode, ThemeAppearance::Dark);
+        assert_eq!(back.toast.width, 160.0);
     }
 
     #[test]

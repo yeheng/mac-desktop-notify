@@ -25,7 +25,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::center::{Bridge, Command, StatusSnapshot};
-use crate::history::MAX_HISTORY_COUNT;
 use crate::hub::{Hub, poll};
 use crate::model::{CardPayload, NotificationAction, PushOutcome};
 use crate::validator;
@@ -450,12 +449,12 @@ pub fn route(
             let requested = query
                 .get("limit")
                 .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(20);
-            let limit = requested.clamp(1, MAX_HISTORY_COUNT as i64) as usize;
+                .unwrap_or(20)
+                .max(1) as usize;
             let Some((items, read_ids)) = bridge.history() else {
                 return validator::error(503, "通知中心不可用", None);
             };
-            let start = items.len().saturating_sub(limit);
+            let start = items.len().saturating_sub(requested);
             let read: std::collections::HashSet<uuid::Uuid> = read_ids.into_iter().collect();
             let dtos: Vec<Value> = items[start..]
                 .iter()

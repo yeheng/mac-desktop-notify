@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::{
     component::{
-        Theme, WindowExt,
+        Theme, ThemeMode, WindowExt,
         input::{InputEvent, InputState},
         notification::Notification,
     },
@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::ack_store::{self, AckStore, NotificationAck};
 use crate::card::{CommentEntry, action_button, toast_card_height, toast_copy};
-use crate::config::{Config, SystemNotificationMode};
+use crate::config::{Config, SystemNotificationMode, ThemeAppearance, ThemeSettings};
 use crate::dwell::{DwellPolicy, DwellTiming};
 use crate::history::NotificationLog;
 use crate::history_store::{HistoryLoadOutcome, NotificationHistoryStore};
@@ -46,16 +46,10 @@ pub struct ToastKind;
 /// 寿命时钟步长。倒计时精度对用户不可见（横幅不画进度条），250ms 足够。
 const TICK: Duration = Duration::from_millis(250);
 
-/// 横幅窗口几何（像素）。宽度 = 组件库卡片默认宽。高度按屏上 pending
-/// 卡片在展开时重算，最大是屏幕可见高度。没卡时缩成 2px（gpui 没有单窗口 hide）。
-/// 窗口保持透明：卡片是 `Notification` 自己的那一张，后面不再铺毛玻璃 panel。
-pub const TOAST_WIDTH: f32 = 382.0;
-pub const TOAST_MARGIN: f32 = 8.0;
+/// 横幅窗口几何的运行时值在 `settings.json` 的 `toast` 里。这里只留
+/// 没法配的两个：没卡时的隐藏线（gpui 没有单窗口 hide），以及 Sonner
+/// 栈间距。后者必须和组件库的 14px 一致，配成别的数窗口和卡片会对不齐。
 pub const TOAST_HIDDEN_H: f32 = 2.0;
-/// 组件库卡片自带下落阴影（约 10px 偏移 + 模糊）。窗口贴着卡片会把阴影裁掉。
-const TOAST_SHADOW_PAD: f32 = 16.0;
-/// `radius_lg` 是 8px。卡片贴着窗口上沿时，圆角正好在裁切线上，上沿会被切成直角。
-const TOAST_CORNER_INSET: f32 = 12.0;
 /// Sonner 栈展开时卡片之间的间距，与 `ToastMotion::sonner` 一致。
 const STACK_GAP: f32 = 14.0;
 
@@ -210,7 +204,7 @@ impl NotificationCenter {
         hub: Arc<Hub>,
         store: NotificationHistoryStore,
     ) -> Self {
-        let mut log = NotificationLog::default();
+        let mut log = NotificationLog::with_limit(config.history_limit);
         match store.load() {
             HistoryLoadOutcome::Loaded(items, read) => log.restore(items, read),
             // 读不动的档归档而不是覆盖——下一次保存从零开始，字节仍可手工救回。
@@ -222,6 +216,7 @@ impl NotificationCenter {
             HistoryLoadOutcome::NoHistory => {}
         }
         let unread = log.unread_count();
+        let timing = config.dwell_timing();
         let mut center = Self {
             config,
             log,
@@ -230,7 +225,7 @@ impl NotificationCenter {
             live: Vec::new(),
             stack_hovered: false,
             silenced_until: None,
-            timing: DwellTiming::default(),
+            timing,
             toast_window: None,
             toast_height: None,
             hub,
@@ -282,16 +277,20 @@ impl NotificationCenter {
     }
 
     /// 展开后要装下全部 pending 卡片的窗口高度。空栈是隐藏线；有卡时是
-    /// 卡片高度之和加间距和阴影垫，并且不超过屏幕可见高度。
-    fn fitted_toast_height(card_heights: &[f32], screen_height: f32) -> f32 {
+    /// 卡片高度之和加间距、上沿圆角留白和阴影垫，并且不超过屏幕可见高度。
+    fn fitted_toast_height(
+        card_heights: &[f32],
+        screen_height: f32,
+        toast: &crate::config::ToastSettings,
+        radius_lg: f32,
+    ) -> f32 {
         if card_heights.is_empty() {
             return TOAST_HIDDEN_H;
         }
         let count = card_heights.len();
-        let stack =
-            card_heights.iter().sum::<f32>() + STACK_GAP * count.saturating_sub(1) as f32;
+        let stack = card_heights.iter().sum::<f32>() + STACK_GAP * count.saturating_sub(1) as f32;
         let limit = screen_height.max(TOAST_HIDDEN_H);
-        (stack + TOAST_CORNER_INSET + TOAST_SHADOW_PAD).min(limit)
+        (stack + toast.corner_clearance(radius_lg) + toast.shadow_pad).min(limit)
     }
 
     fn pending_card_heights(&self) -> Vec<f32> {
@@ -303,7 +302,7 @@ impl NotificationCenter {
                     .as_ref()
                     .is_some_and(|draft| draft.card == card.item.id);
                 toast_card_height(
-                    &toast_copy(&card.item),
+                    &toast_copy(&card.item, self.config.toast.body_max_lines),
                     !card.item.actions.is_empty(),
                     commenting,
                 )
@@ -495,7 +494,7 @@ impl NotificationCenter {
         };
         let weak = cx.weak_entity();
         let id = item.id;
-        let copy = toast_copy(item);
+        let copy = toast_copy(item, self.config.toast.body_max_lines);
         // 寿命由 actor 时钟退役。组件库的 autohide 到期会走 on_close，
         // 那会被当成用户关闭并标已读。
         let mut note = Notification::new()
@@ -945,22 +944,33 @@ impl NotificationCenter {
             return;
         };
         let screen = window
-            .update(cx, |_, window, cx| toast_screen_limit(window, cx))
+            .update(cx, |_, window, cx| {
+                toast_screen_limit(window, cx, self.config.toast.margin)
+            })
             .unwrap_or(900.0);
+        let radius_lg = window
+            .update(cx, |_, _, cx| f32::from(Theme::global(cx).radius_lg))
+            .unwrap_or(8.0);
         let height = if self.live.is_empty() {
             TOAST_HIDDEN_H
         } else if self.config.position.is_bottom() {
             screen
         } else {
-            Self::fitted_toast_height(&self.pending_card_heights(), screen)
+            Self::fitted_toast_height(
+                &self.pending_card_heights(),
+                screen,
+                &self.config.toast,
+                radius_lg,
+            )
         };
         let height_changed = self.toast_height != Some(height);
         self.toast_height = Some(height);
+        let width = self.config.toast.width;
         let _ = window.update(cx, |_, window, _| {
             // 每次贴合都关一次：AppKit 不会因为我们没改背景就自己关掉阴影。
             crate::toast::disable_window_shadow(window);
             if height_changed {
-                window.resize(size(px(TOAST_WIDTH), px(height)));
+                window.resize(size(px(width), px(height)));
             }
         });
     }
@@ -1012,40 +1022,124 @@ impl NotificationCenter {
 
 impl EventEmitter<()> for NotificationCenter {}
 
-/// 横幅窗口允许的最大高度：屏幕可见区去掉上下边距。
-fn toast_screen_limit(window: &Window, cx: &App) -> f32 {
+fn toast_screen_limit(window: &Window, cx: &App, margin: f32) -> f32 {
     let height = window
         .display(cx)
         .or_else(|| cx.primary_display())
         .map(|display| f32::from(display.visible_bounds().size.height))
         .unwrap_or(900.0);
-    (height - TOAST_MARGIN * 2.0).max(TOAST_HIDDEN_H)
+    (height - margin * 2.0).max(TOAST_HIDDEN_H)
 }
-/// 把配置里的锚点与同显上限写进主题——组件库的 `NotificationList` 从主题
-/// 把配置里的锚点写进主题。张数不截：组件库的 `max_items` 设成不封顶，
-/// 否则默认只画 10 张，更早的 pending 不会出现在栈里。
+
+/// 系统外观变了，或者启动时：跟随系统的主题先同步，再把配置盖上去。
+/// 固定 light/dark 时不跟系统走，否则下一次外观通知会把自定义颜色冲掉。
+pub fn refresh_appearance(config: &Config, window: Option<&mut Window>, cx: &mut App) {
+    if config.theme.mode.follows_system() {
+        Theme::sync_system_appearance(window, cx);
+    }
+    apply_theme_settings(config, cx);
+}
+
+/// 把配置里的锚点、宽度和主题覆盖写进 gpui-kit。张数不截：`max_items`
+/// 设成不封顶，否则默认只画 10 张。颜色在切 mode 之后的另一次 update 里改，
+/// 同一次改会被该模式的注册主题盖掉。
 pub fn apply_theme_settings(config: &Config, cx: &mut App) {
-    use gpui_kit::component::Edges;
-    let placement = match config.position {
+    if let Some(mode) = forced_theme_mode(config.theme.mode) {
+        Theme::update(cx, |theme| theme.mode = mode);
+    }
+    Theme::update(cx, |theme| {
+        overlay_theme(&config.theme, theme);
+        let inset = config.toast.corner_clearance(f32::from(theme.radius_lg));
+        theme.notification.placement = toast_anchor(config.position);
+        theme.notification.margins = gpui_kit::component::Edges {
+            top: px(inset),
+            ..gpui_kit::component::Edges::all(px(0.))
+        };
+        theme.notification.width = px(config.toast.width);
+        theme.notification.max_items = usize::MAX;
+    });
+}
+
+fn forced_theme_mode(mode: ThemeAppearance) -> Option<ThemeMode> {
+    match mode {
+        ThemeAppearance::System => None,
+        ThemeAppearance::Light => Some(ThemeMode::Light),
+        ThemeAppearance::Dark => Some(ThemeMode::Dark),
+    }
+}
+
+fn toast_anchor(position: crate::config::ToastPosition) -> Anchor {
+    match position {
         crate::config::ToastPosition::TopRight => Anchor::TopRight,
         crate::config::ToastPosition::TopCenter => Anchor::TopCenter,
         crate::config::ToastPosition::TopLeft => Anchor::TopLeft,
         crate::config::ToastPosition::BottomRight => Anchor::BottomRight,
         crate::config::ToastPosition::BottomLeft => Anchor::BottomLeft,
         crate::config::ToastPosition::BottomCenter => Anchor::BottomCenter,
+    }
+}
+
+fn overlay_theme(settings: &ThemeSettings, theme: &mut Theme) {
+    if let Some(family) = settings.font_family.as_deref() {
+        theme.font_family = family.into();
+    }
+    if let Some(size) = settings.font_size {
+        theme.font_size = px(size);
+    }
+    if let Some(radius) = settings.radius {
+        theme.radius = px(radius);
+    }
+    if let Some(radius_lg) = settings.radius_lg {
+        theme.radius_lg = px(radius_lg);
+    }
+    paint(&mut theme.colors.background, &settings.colors.background);
+    paint(&mut theme.colors.foreground, &settings.colors.foreground);
+    paint(&mut theme.colors.primary, &settings.colors.primary);
+    paint(
+        &mut theme.colors.primary_foreground,
+        &settings.colors.primary_foreground,
+    );
+    paint(&mut theme.colors.popover, &settings.colors.popover);
+    paint(
+        &mut theme.colors.popover_foreground,
+        &settings.colors.popover_foreground,
+    );
+    paint(&mut theme.colors.muted, &settings.colors.muted);
+    paint(
+        &mut theme.colors.muted_foreground,
+        &settings.colors.muted_foreground,
+    );
+    paint(&mut theme.colors.border, &settings.colors.border);
+    paint(&mut theme.colors.danger, &settings.colors.danger);
+    paint(
+        &mut theme.colors.danger_foreground,
+        &settings.colors.danger_foreground,
+    );
+    paint(&mut theme.colors.info, &settings.colors.info);
+    paint(
+        &mut theme.colors.info_foreground,
+        &settings.colors.info_foreground,
+    );
+    paint(&mut theme.colors.success, &settings.colors.success);
+    paint(
+        &mut theme.colors.success_foreground,
+        &settings.colors.success_foreground,
+    );
+    paint(&mut theme.colors.warning, &settings.colors.warning);
+    paint(
+        &mut theme.colors.warning_foreground,
+        &settings.colors.warning_foreground,
+    );
+}
+
+fn paint(slot: &mut Hsla, raw: &Option<String>) {
+    let Some(raw) = raw.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return;
     };
-    // 窗口自己负责与屏幕边缘的距离。上沿留出圆角，否则卡片贴着窗口裁切线，
-    // 左上和右上会被切成直角。
-    Theme::update(cx, |theme| {
-        theme.notification.placement = placement;
-        theme.notification.margins = Edges {
-            top: px(TOAST_CORNER_INSET),
-            ..Edges::all(px(0.))
-        };
-        theme.notification.width = px(TOAST_WIDTH);
-        // 张数不在这里截。组件默认只画 10 张，再多的 pending 会从栈里消失。
-        theme.notification.max_items = usize::MAX;
-    });
+    match gpui_kit::component::try_parse_color(raw) {
+        Ok(color) => *slot = color,
+        Err(err) => eprintln!("[theme] 忽略无法解析的颜色 {raw}: {err}"),
+    }
 }
 
 #[cfg(test)]
@@ -1080,19 +1174,71 @@ mod tests {
     #[::core::prelude::v1::test]
     fn expanded_height_follows_pending_cards_and_caps_at_screen() {
         assert_eq!(
-            NotificationCenter::fitted_toast_height(&[], 900.0),
+            NotificationCenter::fitted_toast_height(
+                &[],
+                900.0,
+                &crate::config::ToastSettings::default(),
+                8.0
+            ),
             TOAST_HIDDEN_H
         );
         // 三张短卡的折叠高曾经是 98。展开后必须按全部 pending 重算，而不是停在那一档。
         let pending = [54.0, 54.0, 54.0];
-        let expanded = NotificationCenter::fitted_toast_height(&pending, 900.0);
+        let toast = crate::config::ToastSettings::default();
+        let expanded = NotificationCenter::fitted_toast_height(&pending, 900.0, &toast, 8.0);
         assert!(expanded > 98.0, "展开高度不能停在折叠档 98");
         assert_eq!(expanded, 54.0 * 3.0 + 14.0 * 2.0 + 12.0 + 16.0);
         assert_eq!(
-            NotificationCenter::fitted_toast_height(&pending, 120.0),
+            NotificationCenter::fitted_toast_height(&pending, 120.0, &toast, 8.0),
             120.0,
             "超过屏幕就封顶"
         );
+    }
+
+    #[gpui_kit::test]
+    fn settings_theme_overrides_written_fields_only(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let before = Theme::global(cx).foreground;
+            let danger_before = Theme::global(cx).danger;
+            let mut config = Config::default();
+            config.theme.colors.popover = Some("#112233".into());
+            config.theme.colors.danger = Some("not-a-color".into());
+            config.toast.width = 420.0;
+            apply_theme_settings(&config, cx);
+            let theme = Theme::global(cx);
+            assert_eq!(theme.foreground, before, "没写的颜色不能被缺省主题换掉");
+            assert_eq!(
+                theme.danger, danger_before,
+                "非法颜色必须忽略，不能把原色冲掉"
+            );
+            assert_eq!(
+                theme.popover,
+                gpui_kit::component::try_parse_color("#112233").unwrap()
+            );
+            assert_eq!(theme.notification.width, px(420.0));
+            assert_eq!(theme.notification.margins.top, px(12.0));
+
+            config.theme.mode = crate::config::ThemeAppearance::Dark;
+            config.theme.radius_lg = Some(20.0);
+            config.theme.colors.background = Some("#010203".into());
+            apply_theme_settings(&config, cx);
+            let theme = Theme::global(cx);
+            assert!(
+                theme.is_dark(),
+                "显式 dark 不能被注册主题的默认 mode 冲回 light"
+            );
+            assert_eq!(theme.radius_lg, px(20.0));
+            assert_eq!(
+                theme.background,
+                gpui_kit::component::try_parse_color("#010203").unwrap()
+            );
+            assert_eq!(
+                theme.notification.margins.top,
+                px(24.0),
+                "圆角变大后上沿留白要跟着抬，否则上圆角又被裁掉"
+            );
+        });
     }
 
     #[gpui_kit::test]
