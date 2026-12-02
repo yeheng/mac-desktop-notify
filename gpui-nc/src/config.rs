@@ -94,7 +94,7 @@ pub struct Config {
     pub age_out_criticals: bool,
     /// 卡片位置（默认右上）。
     pub position: ToastPosition,
-    /// 同时上屏的卡片上限；超出的最老非 critical 卡退役（unread）。
+    /// 同时上屏的卡片上限。已不再用来挤掉旧卡，只为旧 settings.json 还能解码。
     pub visible_card_limit: usize,
     /// `NC_HTTP=0` / `NC_HTTP_PORT`（0 = 自动分配）。
     pub http_enabled: bool,

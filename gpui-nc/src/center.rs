@@ -467,23 +467,9 @@ impl NotificationCenter {
         )
     }
 
-    /// 上屏：上限挤位、武装寿命规则、推到横幅窗口。
+    /// 上屏：武装寿命规则、推到横幅窗口。不按张数挤掉旧卡——到的都留着，
+    /// 直到超时、关闭或清除。窗口高度另有屏幕上限。
     fn present(&mut self, item: CardPayload, cx: &mut Context<Self>) {
-        // 上限：最老的非 critical 先退役（unread）——critical 总有位置。
-        while self.live.len() >= self.config.visible_card_limit {
-            match self
-                .live
-                .iter()
-                .position(|c| c.item.urgency != Urgency::Critical)
-            {
-                Some(index) => {
-                    let id = self.live[index].item.id;
-                    self.retire(id, false, cx);
-                }
-                None => break,
-            }
-        }
-
         let policy = self.resolve_policy(&item);
         let now = cx.background_executor().now();
         let has_actions = !item.actions.is_empty();
@@ -1036,7 +1022,8 @@ fn toast_screen_limit(window: &Window, cx: &App) -> f32 {
     (height - TOAST_MARGIN * 2.0).max(TOAST_HIDDEN_H)
 }
 /// 把配置里的锚点与同显上限写进主题——组件库的 `NotificationList` 从主题
-/// 读默认 placement / 边距 / max_items。
+/// 把配置里的锚点写进主题。张数不截：组件库的 `max_items` 设成不封顶，
+/// 否则默认只画 10 张，更早的 pending 不会出现在栈里。
 pub fn apply_theme_settings(config: &Config, cx: &mut App) {
     use gpui_kit::component::Edges;
     let placement = match config.position {
@@ -1056,7 +1043,8 @@ pub fn apply_theme_settings(config: &Config, cx: &mut App) {
             ..Edges::all(px(0.))
         };
         theme.notification.width = px(TOAST_WIDTH);
-        theme.notification.max_items = config.visible_card_limit.max(1);
+        // 张数不在这里截。组件默认只画 10 张，再多的 pending 会从栈里消失。
+        theme.notification.max_items = usize::MAX;
     });
 }
 
@@ -1154,7 +1142,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn visible_limit_retires_oldest_non_critical_unread(cx: &mut TestAppContext) {
+    fn fourth_card_stays_on_screen_and_in_history(cx: &mut TestAppContext) {
         let center = center(cx);
         center.update(cx, |center, cx| {
             let mut critical = item("crit");
@@ -1162,16 +1150,14 @@ mod tests {
             center.deliver(critical, cx);
             center.deliver(item("b"), cx);
             center.deliver(item("c"), cx);
-            assert_eq!(center.live().len(), 3);
             center.deliver(item("d"), cx);
-            assert_eq!(center.live().len(), 3);
+            assert_eq!(center.live().len(), 4, "不再按 3 张挤掉旧卡");
             let titles: Vec<&str> = center
                 .live()
                 .iter()
                 .map(|c| c.item.title.as_str())
                 .collect();
-            assert_eq!(titles, ["crit", "c", "d"]);
-            // 被挤走的 b 留在历史里且未读。
+            assert_eq!(titles, ["crit", "b", "c", "d"]);
             assert_eq!(center.history().len(), 4);
             assert_eq!(center.unread_count(), 4);
         });
