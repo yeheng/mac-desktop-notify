@@ -1,8 +1,7 @@
-//! 启动装配：gpui_kit 应用 → 主题 → actor → 三通道 API → 历史面板 → 横幅窗口。
+//! 启动装配：gpui_kit 应用 → 主题 → actor → 三通道 API → 横幅窗口 → 菜单栏托盘。
 //!
-//! 与 Tauri 版的 `lib.rs` 对位，但少了托盘 / 深链插件 / 单实例锁——gpui 原生
-//! 没有这些，取而代之的是 dock 点击重开面板（`on_reopen`）、`on_open_urls`
-//! 接 `notch-notify://`（需 bundle 声明）。
+//! 历史列表面板不在启动时打开。菜单栏「历史记录」才打开它。应用是菜单栏
+//! Accessory：不占 Dock，否则 Dock 点击又变成第二条打开历史的路。
 
 mod ack_store;
 mod api;
@@ -17,6 +16,7 @@ mod hub;
 mod model;
 mod timefmt;
 mod toast;
+mod tray;
 mod url_ingress;
 mod validator;
 
@@ -29,10 +29,11 @@ use config::Config;
 use history_view::HistoryView;
 use hub::Hub;
 use toast::{ToastRoot, toast_window_bounds};
+use tray::{StatusTray, TrayCommand};
 
 actions!(gpui_nc, [Quit]);
 
-/// dock 重开时找到 actor 与面板窗口的把手（`on_reopen` 的回调只有 `&mut App`）。
+/// 托盘和深链找到 actor 与历史面板窗口的把手。
 #[derive(Clone)]
 struct HistoryCenter {
     center: Entity<NotificationCenter>,
@@ -41,6 +42,8 @@ struct HistoryCenter {
 }
 
 impl Global for HistoryCenter {}
+
+impl Global for StatusTray {}
 
 fn primary_visible_bounds(cx: &App) -> Bounds<Pixels> {
     cx.primary_display()
@@ -52,6 +55,7 @@ fn primary_visible_bounds(cx: &App) -> Bounds<Pixels> {
 }
 
 /// 历史面板（主窗口）：有标题栏、可缩放，居中打开。
+/// 只由托盘「历史记录」调用，启动时不调用。
 fn history_window_options(bounds: Bounds<Pixels>, window_size: Size<Pixels>) -> WindowOptions {
     let origin = point(
         bounds.origin.x + (bounds.size.width - window_size.width) / 2.0,
@@ -93,8 +97,9 @@ fn toast_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     }
 }
 
-/// dock 点击 / 启动：已有面板就拉到前台，没有（或已关掉）再开一个。
+/// 打开或前置历史面板。Accessory 应用自己不会抢到前台，先 activate。
 fn open_history_window(cx: &mut App) {
+    cx.activate(true);
     let Some(mut slot) = cx.try_global::<HistoryCenter>().cloned() else {
         return;
     };
@@ -154,13 +159,13 @@ fn main() {
             }
         }
     });
-    app.on_reopen(open_history_window);
 
     app.run(move |cx| {
         *url_sink.borrow_mut() = Some(cx.to_async());
 
         gpui_kit::init(cx);
-        // 关掉面板不退进程：横幅与 API 继续活着，dock 点击重开面板。
+        // 菜单栏工具：窗口还能开，但不占 Dock。关掉历史面板也不退进程。
+        cx.set_activation_policy(ActivationPolicy::Accessory);
         cx.set_quit_mode(QuitMode::Explicit);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -194,7 +199,23 @@ fn main() {
             center.attach_toast_window(toast_handle, cx)
         });
 
-        open_history_window(cx);
+        // 历史面板不在这里开。托盘「历史记录」才开。
+        let (tray_tx, mut tray_rx) = futures::channel::mpsc::unbounded();
+        if let Some(tray) = StatusTray::install(tray_tx) {
+            cx.set_global(tray);
+        } else {
+            eprintln!("[tray] 菜单栏图标没装上，历史面板没有入口");
+        }
+        cx.spawn(async move |cx| {
+            use futures::StreamExt as _;
+            while let Some(command) = tray_rx.next().await {
+                cx.update(|cx| match command {
+                    TrayCommand::History => open_history_window(cx),
+                    TrayCommand::Quit => cx.quit(),
+                });
+            }
+        })
+        .detach();
     });
     api::cleanup_socket();
 }
