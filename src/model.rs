@@ -2,7 +2,8 @@
 //!
 //! 与 Swift `CardPayload.swift` / `HistoryItemDTO` 逐字段对应；wire 形状
 //! （HTTP/WS/history 文件）保持扁平且 Swift/Tauri 版兼容：动作是
-//! `{"label","url"|"script"|"callback","wantsComment","args"}`。
+//! `{"label","url"|"script"|"callback","wantsComment","args"}`，callback 动作
+//! 另可带 `"options"`（下拉列表：用户挑一项，挑选结果回传给发送方）。
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -86,11 +87,26 @@ impl PushOutcome {
 
 /// 卡片上的一个可点按钮。`wants_comment` 要求在点火前先要一行文字：
 /// Url 来自 ack URL 解析，其余来自 `input` 标志（Swift normalizedActions）。
+///
+/// `options` 是这个按钮的下拉列表：用户挑一项，挑选结果跟着动作一起回传
+/// 给发送方。只有 callback 动作带得动它——别的 kind 没有回传的通道。
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotificationAction {
     pub label: String,
     pub kind: ActionKind,
     pub wants_comment: bool,
+    pub options: Vec<ActionOption>,
+}
+
+/// 动作下拉列表里的一项。`value` 是回传给发送方的值，缺省与 `label` 相同。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionOption {
+    /// 显示给用户看的文字。
+    pub label: String,
+    /// 回传给发送方的值。
+    #[serde(default)]
+    pub value: String,
 }
 
 /// 动作的扁平 wire / history 形状。只有这个结构和两个转换 impl 知道 JSON 布局。
@@ -109,6 +125,38 @@ struct ActionWire {
     wants_comment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     args: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<Vec<ActionOptionWire>>,
+}
+
+/// 选项的 wire 形状：`value` 缺省时与 `label` 相同。
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ActionOptionWire {
+    #[serde(default)]
+    label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+}
+
+impl From<ActionOption> for ActionOptionWire {
+    fn from(option: ActionOption) -> Self {
+        Self {
+            label: option.label,
+            value: Some(option.value),
+        }
+    }
+}
+
+impl From<ActionOptionWire> for ActionOption {
+    fn from(wire: ActionOptionWire) -> Self {
+        let label = wire.label;
+        let value = wire
+            .value
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| label.clone());
+        Self { label, value }
+    }
 }
 
 impl From<&NotificationAction> for ActionWire {
@@ -125,6 +173,16 @@ impl From<&NotificationAction> for ActionWire {
                 wire.args = args.clone();
             }
             ActionKind::Callback { url } => wire.callback = Some(url.clone()),
+        }
+        if !action.options.is_empty() {
+            wire.options = Some(
+                action
+                    .options
+                    .iter()
+                    .cloned()
+                    .map(ActionOptionWire::from)
+                    .collect(),
+            );
         }
         wire
     }
@@ -151,10 +209,23 @@ impl TryFrom<ActionWire> for NotificationAction {
         } else {
             return Err(());
         };
+        // 选项只有 callback 带得回去：别的 kind 没有把选择送回去的通道，
+        // 留着它们只会让用户以为挑了有用。
+        let options = match &kind {
+            ActionKind::Callback { .. } => wire
+                .options
+                .unwrap_or_default()
+                .into_iter()
+                .map(ActionOption::from)
+                .filter(|option| !option.label.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok(NotificationAction {
             label: wire.label,
             kind,
             wants_comment: wire.wants_comment,
+            options,
         })
     }
 }
@@ -287,6 +358,7 @@ mod tests {
                         args: Some(serde_json::json!({"env": "prod"})),
                     },
                     wants_comment: true,
+                    options: Vec::new(),
                 },
                 NotificationAction {
                     label: "webhook".into(),
@@ -294,6 +366,18 @@ mod tests {
                         url: "https://c.example".into(),
                     },
                     wants_comment: false,
+                    options: Vec::new(),
+                },
+                NotificationAction {
+                    label: "deploy".into(),
+                    kind: ActionKind::Callback {
+                        url: "https://c.example/deploy".into(),
+                    },
+                    wants_comment: false,
+                    options: vec![ActionOption {
+                        label: "生产".into(),
+                        value: "prod".into(),
+                    }],
                 },
             ],
             group: Some("g".into()),
@@ -316,6 +400,7 @@ mod tests {
         assert_eq!(loaded[0].urgency, Urgency::Critical);
         assert!(loaded[0].read);
         assert_eq!(loaded[0].occurrences, 2);
+        assert_eq!(loaded[0].actions[2].options[0].value, "prod");
 
         // 宽容解码：缺字段的旧快照照常加载，kindless 按钮只丢自己。
         item.read = false;
@@ -325,6 +410,35 @@ mod tests {
         .unwrap();
         assert_eq!(loaded[0].actions.len(), 1);
         assert_eq!(loaded[0].actions[0].label, "live");
+    }
+
+    #[test]
+    fn options_survive_only_on_callback_actions() {
+        // callback 动作带得动选项：选择要送回去。
+        let loaded: Vec<CardPayload> = serde_json::from_slice(
+            r#"[{"title":"t","actions":[
+                {"label":"deploy","callback":"https://c.example","options":[
+                    {"label":"预发","value":"staging"},{"label":"生产"}
+                ]}
+            ]}]"#
+                .as_bytes(),
+        )
+        .unwrap();
+        let options = &loaded[0].actions[0].options;
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].label, "预发");
+        assert_eq!(options[0].value, "staging");
+        assert_eq!(options[1].label, "生产");
+        assert_eq!(options[1].value, "生产", "value 缺省与 label 相同");
+
+        // url 动作没有回传的通道，选项丢掉——留着只会骗用户。
+        let loaded: Vec<CardPayload> = serde_json::from_slice(
+            br#"[{"title":"t","actions":[
+                {"label":"open","url":"https://u.example","options":[{"label":"x"}]}
+            ]}]"#,
+        )
+        .unwrap();
+        assert!(loaded[0].actions[0].options.is_empty());
     }
 
     #[test]

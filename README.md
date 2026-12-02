@@ -36,6 +36,33 @@ cargo run            # 启动：菜单栏托盘 + 横幅窗口 + 三通道 API
 
 设置文件：`~/Library/Application Support/GpuiNc/settings.json`（`NC_SETTINGS_PATH` 可改道）。写入是「临时文件 + rename」原子落盘；`NC_SILENCED` 只播种运行时静默，永不持久化。启动优先级仍是**默认值 → `NC_*` 环境变量 → `settings.json`**。
 
+### 动作选项（callback 下拉）
+
+GPUI 版新增：动作可以带一列选项，让用户挑一项，**挑选结果跟着决策一起回传给发送方**。
+
+```json
+{
+  "title": "部署到哪个环境？",
+  "actions": [{
+    "label": "部署",
+    "callback": "https://example.com/deploy",
+    "options": [{ "label": "预发", "value": "staging" }, { "label": "生产" }]
+  }]
+}
+```
+
+- `value` 缺省与 `label` 相同；label ≤ 24 字、value ≤ 64 字、最多 8 项，坏项只丢自己。
+- **只有 `callback` 动作带得动选项**——别的 kind（`url` / `script`）没有把选择送回去的通道，选项会被丢掉。
+- 界面：横幅卡片上的动作按钮变成下拉（`content` 槽里的下拉按钮，菜单展开时横幅窗口会长高，免得菜单被裁掉）；历史面板里的同一个动作也是下拉。
+- 回调载荷多一个 `option`：
+
+  ```json
+  {"label": "部署", "notificationID": "<uuid>", "decidedAt": 1700000000.0, "option": {"label": "生产", "value": "prod"}}
+  ```
+
+  没挑过就没有 `option` 这个键——老发送方不受影响。
+- 动作同时要批注（`input: 1`）时：先挑一项，批注框打开并把挑中的那项显示在输入框旁边，发送时两者一起回传。
+
 ---
 
 ## 快速开始

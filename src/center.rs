@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ack_store::{self, AckStore, NotificationAck};
-use crate::card::{CommentEntry, action_button, toast_card_height, toast_copy};
+use crate::card::{CommentEntry, action_button, option_button, toast_card_height, toast_copy};
 use crate::config::{Config, SystemNotificationMode, ThemeAppearance, ThemeSettings};
 use crate::dwell::{DwellPolicy, DwellTiming};
 use crate::history::NotificationLog;
@@ -73,6 +73,8 @@ pub struct LiveCard {
 struct CommentDraft {
     card: Uuid,
     action: usize,
+    /// 用户在下拉列表里挑的那一项。随批注一起送出去。
+    option: Option<ActionOption>,
     input: Entity<InputState>,
 }
 
@@ -209,6 +211,8 @@ pub struct NotificationCenter {
     /// 横幅窗口（Root 包着 `ToastRoot`，所以这里只拿 Any 句柄）。
     toast_window: Option<AnyWindowHandle>,
     toast_height: Option<f32>,
+    /// 哪张卡的下拉菜单正开着。开着时横幅窗口要长高，菜单才不会被裁掉。
+    option_menu_open: Option<Uuid>,
     hub: Arc<Hub>,
     last_unread: Option<usize>,
     ticking: bool,
@@ -255,6 +259,7 @@ impl NotificationCenter {
             timing,
             toast_window: None,
             toast_height: None,
+            option_menu_open: None,
             hub,
             last_unread: Some(unread),
             ticking: false,
@@ -425,10 +430,18 @@ impl NotificationCenter {
                     .comment
                     .as_ref()
                     .is_some_and(|draft| draft.card == card.item.id);
+                let options = card
+                    .item
+                    .actions
+                    .first()
+                    .is_some_and(|action| !action.options.is_empty());
+                // 带选项的动作不占右侧的 action 槽——它变成 content 槽里的下拉。
+                let has_action = !options && !card.item.actions.is_empty();
                 toast_card_height(
                     &toast_copy(&card.item, self.config.toast.body_max_lines),
-                    !card.item.actions.is_empty(),
+                    has_action,
                     commenting,
+                    options,
                 )
             })
             .collect()
@@ -439,6 +452,14 @@ impl NotificationCenter {
             .as_ref()
             .filter(|draft| draft.card == card)
             .map(|draft| draft.input.clone())
+    }
+
+    /// 批注草稿里带着的那一项（用户在下拉列表里挑的）。
+    pub fn comment_option_for(&self, card: Uuid) -> Option<&ActionOption> {
+        self.comment
+            .as_ref()
+            .filter(|draft| draft.card == card)
+            .and_then(|draft| draft.option.as_ref())
     }
 
     fn history_snapshot(&self) -> HistorySnapshot {
@@ -629,32 +650,52 @@ impl NotificationCenter {
         if let Some(message) = copy.message {
             note = note.message(message);
         }
-        if let Some(action) = item.actions.first() {
+        let first = item.actions.first();
+        let options = first
+            .map(|action| action.options.clone())
+            .unwrap_or_default();
+        // 带选项的动作不占右侧的 action 槽（组件那里只收普通按钮）：
+        // 它变成 content 槽里的下拉，用户挑一项才执行。
+        if options.is_empty()
+            && let Some(action) = first
+        {
             let label = action.label.clone();
             let center = weak.clone();
             note = note.action(move |_, _, _| action_button(&center, id, 0, &label));
         }
         // 组件没有批注槽。只有第一个动作要求批注时，才用它公开的 content
-        // 槽放输入行；没有草稿时是空元素，不画卡片正文。
-        if item
-            .actions
-            .first()
-            .is_some_and(|action| action.wants_comment)
-        {
+        // 槽放输入行；带选项的动作也用它放下拉。批注草稿开着时，content
+        // 槽让位给输入行——选项已经跟着草稿走了。
+        let wants_comment = first.is_some_and(|action| action.wants_comment);
+        if wants_comment || !options.is_empty() {
             let center = weak.clone();
+            let label = first.map(|action| action.label.clone()).unwrap_or_default();
             note = note.content(move |_, _, cx| {
-                let draft = center
-                    .upgrade()
-                    .and_then(|entity| entity.read(cx).comment_input_for(id));
-                match draft {
-                    Some(input) => CommentEntry {
+                let Some(actor) = center.upgrade() else {
+                    return div().into_any_element();
+                };
+                if let Some(input) = actor.read(cx).comment_input_for(id) {
+                    let option = actor.read(cx).comment_option_for(id).cloned();
+                    return CommentEntry {
                         card: id,
                         input,
+                        option,
                         center: center.clone(),
                     }
-                    .into_any_element(),
-                    None => div().into_any_element(),
+                    .into_any_element();
                 }
+                if options.is_empty() {
+                    return div().into_any_element();
+                }
+                // 底部锚点的横幅贴屏幕下沿，菜单往上开；顶部锚点的往下开，
+                // 窗口会因此长高（见 option_menu_extra_height）。
+                let bottom = actor.read(cx).config.position.is_bottom();
+                let anchor = if bottom {
+                    Anchor::BottomRight
+                } else {
+                    Anchor::TopRight
+                };
+                option_button(&center, id, 0, &label, &options, anchor)
             });
         }
         let note = note
@@ -691,9 +732,17 @@ impl NotificationCenter {
         let Some(window) = self.toast_window else {
             return;
         };
-        let _ = window.update(cx, |_, window, cx| {
+        let removed = window.update(cx, |_, window, cx| {
             window.remove_notification1::<ToastKind>(ElementId::Uuid(id), cx)
         });
+        if removed.is_err() {
+            // 事件回调里窗口正被 update 占用：推到本帧之后再摘这张卡。
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    window.remove_notification1::<ToastKind>(ElementId::Uuid(id), cx)
+                });
+            });
+        }
     }
 
     /// 组件库关闭了这张 toast（关闭按钮 / 中键 / 本体点击后的 dismiss）：
@@ -777,9 +826,29 @@ impl NotificationCenter {
             .and_then(|item| item.actions.get(action).cloned())
             .is_some_and(|a| a.wants_comment);
         if wants_comment {
-            self.begin_comment(card, action, window, cx);
+            self.begin_comment(card, action, window, cx, None);
         } else {
-            self.perform_action(card, action, None, cx);
+            self.perform_action(card, action, None, None, cx);
+        }
+    }
+
+    /// 用户在下拉列表里挑了一项。要批注的动作先开批注框，选项跟着草稿走。
+    pub fn select_option(
+        &mut self,
+        card: Uuid,
+        action: usize,
+        option: ActionOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wants_comment = self
+            .find_item(card)
+            .and_then(|item| item.actions.get(action).cloned())
+            .is_some_and(|a| a.wants_comment);
+        if wants_comment {
+            self.begin_comment(card, action, window, cx, Some(option));
+        } else {
+            self.perform_action(card, action, None, Some(option), cx);
         }
     }
 
@@ -797,6 +866,7 @@ impl NotificationCenter {
         card: Uuid,
         action: usize,
         comment: Option<String>,
+        option: Option<ActionOption>,
         cx: &mut Context<Self>,
     ) {
         let Some((item, action)) = self
@@ -814,7 +884,7 @@ impl NotificationCenter {
                 None => cx.open_url(url),
             },
             ActionKind::Callback { url } => {
-                self.send_callback(url.clone(), &action, item.id, comment, cx)
+                self.send_callback(url.clone(), &action, item.id, comment, option, cx)
             }
             ActionKind::Script { name, .. } => {
                 // 没有脚本引擎：按钮的失败必须出声（决策 #4 的精神）。
@@ -889,16 +959,10 @@ impl NotificationCenter {
         action: &NotificationAction,
         notification_id: Uuid,
         comment: Option<String>,
+        option: Option<ActionOption>,
         cx: &mut Context<Self>,
     ) {
-        let mut body = json!({
-            "label": action.label,
-            "notificationID": notification_id.to_string(),
-            "decidedAt": ack_store::now_epoch(),
-        });
-        if let Some(comment) = comment {
-            body["comment"] = Value::String(comment);
-        }
+        let body = callback_body(action, notification_id, comment, option.as_ref());
         let client = cx.http_client();
         let target = url.clone();
         let label = action.label.clone();
@@ -930,6 +994,7 @@ impl NotificationCenter {
         action: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
+        option: Option<ActionOption>,
     ) {
         self.take_comment();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("写一句批注…"));
@@ -944,6 +1009,7 @@ impl NotificationCenter {
         self.comment = Some(CommentDraft {
             card,
             action,
+            option,
             input,
         });
         self._subscriptions.push(subscription);
@@ -958,7 +1024,7 @@ impl NotificationCenter {
         };
         let comment = draft.input.read(cx).value().to_string();
         let _ = window;
-        self.perform_action(card, draft.action, Some(comment), cx);
+        self.perform_action(card, draft.action, Some(comment), draft.option, cx);
         self.fit_toast_window(cx);
         cx.refresh_windows();
     }
@@ -1060,6 +1126,41 @@ impl NotificationCenter {
 
     // ── 横幅窗口几何 ────────────────────────────────────────────────────
 
+    /// 下拉菜单展开/收起。展开时横幅窗口要长高一点，否则菜单被窗口裁掉。
+    pub fn set_option_menu_open(&mut self, card: Uuid, open: bool, cx: &mut Context<Self>) {
+        let next = open.then_some(card);
+        if self.option_menu_open == next {
+            return;
+        }
+        self.option_menu_open = next;
+        self.fit_toast_window(cx);
+    }
+
+    /// 菜单展开时要额外的高度。菜单画在横幅窗口里，窗口不够高就被裁掉。
+    ///
+    /// 底部锚点的横幅窗口本来就是整屏高，菜单往上开就行，不用加高。
+    fn option_menu_extra_height(&self) -> f32 {
+        if self.config.position.is_bottom() {
+            return 0.0;
+        }
+        let Some(card) = self.option_menu_open else {
+            return 0.0;
+        };
+        let count = self
+            .live
+            .iter()
+            .find(|c| c.item.id == card)
+            .and_then(|c| c.item.actions.first())
+            .map(|action| action.options.len())
+            .unwrap_or(0);
+        if count == 0 {
+            return 0.0;
+        }
+        count as f32 * crate::card::MENU_ITEM_HEIGHT
+            + crate::card::MENU_PADDING
+            + crate::card::MENU_MARGIN
+    }
+
     /// 没卡 = 隐藏线。有卡 = 全部 pending 卡片展开后的高度，并且不超过屏幕
     /// 可见高度。底部锚点例外：gpui 不能移动窗口，缩高会让栈底上浮，所以
     /// 底部窗口保持屏幕高，卡片由组件贴在窗口底部。
@@ -1080,23 +1181,35 @@ impl NotificationCenter {
         } else if self.config.position.is_bottom() {
             screen
         } else {
-            Self::fitted_toast_height(
+            // 菜单开着就长高一点：菜单画在窗口里，窗口不够高会被裁掉。
+            let extra = self.option_menu_extra_height();
+            let fitted = Self::fitted_toast_height(
                 &self.pending_card_heights(),
                 screen,
                 &self.config.toast,
                 radius_lg,
-            )
+            );
+            (fitted + extra).min(screen)
         };
         let height_changed = self.toast_height != Some(height);
-        self.toast_height = Some(height);
         let width = self.config.toast.width;
-        let _ = window.update(cx, |_, window, _| {
+        let updated = window.update(cx, |_, window, _| {
             // 每次贴合都关一次：AppKit 不会因为我们没改背景就自己关掉阴影。
             crate::toast::disable_window_shadow(window);
             if height_changed {
                 window.resize(size(px(width), px(height)));
             }
         });
+        if updated.is_ok() {
+            self.toast_height = Some(height);
+        } else {
+            // 事件回调里窗口正被 update 占用，直接贴合只会得到「window not found」。
+            // 推到本帧之后：窗口回到 map 里再算高度、再 resize。
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |center, cx| center.fit_toast_window(cx));
+            });
+        }
     }
 
     // ── 出口 ────────────────────────────────────────────────────────────
@@ -1153,6 +1266,28 @@ fn toast_screen_limit(window: &Window, cx: &App, margin: f32) -> f32 {
         .map(|display| f32::from(display.visible_bounds().size.height))
         .unwrap_or(900.0);
     (height - margin * 2.0).max(TOAST_HIDDEN_H)
+}
+
+/// callback 的请求体。用户在下拉列表里挑的那一项跟着决策一起送回去——
+/// 发送方要知道自己被批准的是哪一项。没挑过就没有 `option` 这个键。
+pub fn callback_body(
+    action: &NotificationAction,
+    notification_id: Uuid,
+    comment: Option<String>,
+    option: Option<&ActionOption>,
+) -> Value {
+    let mut body = json!({
+        "label": action.label,
+        "notificationID": notification_id.to_string(),
+        "decidedAt": ack_store::now_epoch(),
+    });
+    if let Some(comment) = comment {
+        body["comment"] = Value::String(comment);
+    }
+    if let Some(option) = option {
+        body["option"] = json!({"label": option.label, "value": option.value});
+    }
+    body
 }
 
 /// 系统外观变了，或者启动时：跟随系统的主题先同步，再把配置盖上去。
@@ -1541,6 +1676,7 @@ mod tests {
                     url: "https://x.example".into(),
                 },
                 wants_comment: false,
+                options: Vec::new(),
             }];
             center.deliver(with_action, cx);
             assert!(center.live[0].hold_until.is_some(), "有动作就挂起");
@@ -1657,5 +1793,204 @@ mod tests {
             );
             assert!(!center.take_history_window_resize(), "标记只取一次");
         });
+    }
+
+    /// callback 的请求体：挑过的那一项跟着决策回去，没挑过就没有这个键。
+    #[::core::prelude::v1::test]
+    fn callback_body_carries_the_chosen_option() {
+        let action = NotificationAction {
+            label: "部署".into(),
+            kind: ActionKind::Callback {
+                url: "https://c.example/deploy".into(),
+            },
+            wants_comment: false,
+            options: Vec::new(),
+        };
+        let id = Uuid::new_v4();
+        let plain = callback_body(&action, id, None, None);
+        assert_eq!(plain["label"], "部署");
+        assert!(plain.get("option").is_none(), "没挑过就没有 option");
+
+        let option = ActionOption {
+            label: "生产".into(),
+            value: "prod".into(),
+        };
+        let chosen = callback_body(&action, id, Some("走灰度".into()), Some(&option));
+        assert_eq!(chosen["option"]["label"], "生产");
+        assert_eq!(chosen["option"]["value"], "prod");
+        assert_eq!(chosen["comment"], "走灰度");
+        assert_eq!(chosen["notificationID"], id.to_string());
+    }
+
+    /// 用户在下拉列表里挑一项：要批注的动作先开批注框，选项跟着草稿走。
+    #[gpui_kit::test]
+    fn selecting_an_option_keeps_it_with_the_comment_draft(cx: &mut TestAppContext) {
+        struct Blank;
+
+        impl Render for Blank {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let (center, _) = center_with_path(cx);
+        let mut card_item = item("选一个");
+        card_item.actions = vec![NotificationAction {
+            label: "部署".into(),
+            kind: ActionKind::Callback {
+                url: "https://c.example/deploy".into(),
+            },
+            wants_comment: true,
+            options: vec![ActionOption {
+                label: "生产".into(),
+                value: "prod".into(),
+            }],
+        }];
+        let card = card_item.id;
+        center.update(cx, |center, cx| center.deliver(card_item, cx));
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_window, cx| {
+                cx.new(|_cx| Blank)
+            })
+            .expect("open window")
+        });
+        cx.update_window(handle, |_, window, cx| {
+            let option = ActionOption {
+                label: "生产".into(),
+                value: "prod".into(),
+            };
+            center.update(cx, |center, cx| {
+                center.select_option(card, 0, option, window, cx);
+            });
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| {
+            let chosen = center
+                .comment_option_for(card)
+                .expect("选项要跟着批注草稿走");
+            assert_eq!(chosen.value, "prod");
+            assert!(center.comment_input_for(card).is_some(), "批注框开着");
+        });
+    }
+
+    /// 横幅卡片里的下拉：菜单要真能打开，而且不能被横幅窗口裁掉。
+    #[gpui_kit::test]
+    fn toast_option_menu_opens_inside_the_window(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let (center, _) = center_with_path(cx);
+        let mut card_item = item("选一个");
+        card_item.actions = vec![NotificationAction {
+            label: "部署".into(),
+            kind: ActionKind::Callback {
+                url: "https://c.example/deploy".into(),
+            },
+            wants_comment: false,
+            options: vec![
+                ActionOption {
+                    label: "预发".into(),
+                    value: "staging".into(),
+                },
+                ActionOption {
+                    label: "生产".into(),
+                    value: "prod".into(),
+                },
+            ],
+        }];
+        center.update(cx, |center, cx| center.deliver(card_item, cx));
+
+        let weak = center.downgrade();
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(
+                crate::toast::toast_window_options(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(382.), px(2.)),
+                }),
+                cx,
+                move |window, cx| cx.new(|cx| crate::toast::ToastRoot::new(weak, window, cx)),
+            )
+            .expect("open toast window")
+        });
+        center.update(cx, |center, cx| center.attach_toast_window(handle, cx));
+
+        // 横幅卡片入场动画期间是隐藏的：把时钟推过入场时长。
+        cx.background_executor
+            .advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+
+        let card_height = cx
+            .update_window(handle, |_, window, cx| {
+                // 平台窗口改了尺寸要通知一次，窗口才知道自己的可视区变了。
+                window.bounds_changed(cx);
+                window.render_frame(cx);
+                window.viewport_size().height
+            })
+            .expect("window closed");
+        cx.update_window(handle, |_, window, cx| {
+            // 平台窗口改了尺寸要通知一次，窗口才知道自己的可视区变了。
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            window.click(ElementId::NamedInteger("option".into(), 0), cx);
+        })
+        .expect("window closed");
+
+        // 菜单展开后的贴合是延后做的（事件回调里窗口正被占用），所以另起一轮。
+        cx.update_window(handle, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            let items = window.find_all_by_label("生产");
+            assert_eq!(items.len(), 1, "菜单要打开");
+            assert!(
+                window.viewport_size().height > card_height,
+                "菜单展开时横幅窗口要长高，否则菜单被窗口裁掉：{} → {}",
+                card_height,
+                window.viewport_size().height
+            );
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| {
+            assert_eq!(center.live().len(), 1, "开菜单不该把卡片点掉");
+        });
+    }
+
+    /// 历史面板里带选项的动作渲染成下拉，菜单要能打开。
+    #[gpui_kit::test]
+    fn history_option_action_renders_a_dropdown(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let (center, _) = center_with_path(cx);
+        let mut card_item = item("选一个");
+        card_item.actions = vec![NotificationAction {
+            label: "部署".into(),
+            kind: ActionKind::Callback {
+                url: "https://c.example/deploy".into(),
+            },
+            wants_comment: false,
+            options: vec![ActionOption {
+                label: "预发".into(),
+                value: "staging".into(),
+            }],
+        }];
+        center.update(cx, |center, cx| center.deliver(card_item, cx));
+
+        let for_window = center.clone();
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| crate::history_view::HistoryView::new(for_window.clone(), window, cx))
+            })
+            .expect("open history window")
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(ElementId::NamedInteger("option".into(), 0), cx);
+            window.render_frame(cx);
+            let items = window.find_all_by_label("预发");
+            assert_eq!(items.len(), 1, "下拉要打开");
+        })
+        .expect("window closed");
     }
 }

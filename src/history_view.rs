@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use uuid::Uuid;
 
-use crate::card::{action_hint, plain_text};
+use crate::card::{action_hint, option_button, plain_text};
 use crate::center::{Command, NotificationCenter, refresh_appearance};
 use crate::model::CardPayload;
 use crate::timefmt::{format_timestamp, now_epoch};
@@ -283,20 +283,33 @@ impl RenderOnce for HistoryRow {
                         this.child(h_flex().flex_wrap().gap_2().mt_1().children(
                             self.item.actions.iter().enumerate().map(|(index, action)| {
                                 let center = self.center.clone();
-                                Button::new(ElementId::NamedInteger(
-                                    "history-action".into(),
-                                    index as u64,
-                                ))
-                                .label(action.label.clone())
-                                .small()
-                                .outline()
-                                .tooltip(action_hint(&action.kind))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    center.update(cx, |center, cx| {
-                                        center.action_clicked(id, index, window, cx)
-                                    });
-                                })
+                                if action.options.is_empty() {
+                                    Button::new(ElementId::NamedInteger(
+                                        "history-action".into(),
+                                        index as u64,
+                                    ))
+                                    .label(action.label.clone())
+                                    .small()
+                                    .outline()
+                                    .tooltip(action_hint(action))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        center.update(cx, |center, cx| {
+                                            center.action_clicked(id, index, window, cx)
+                                        });
+                                    })
+                                    .into_any_element()
+                                } else {
+                                    // 带选项的动作是下拉：挑一项才执行。
+                                    option_button(
+                                        &center.downgrade(),
+                                        id,
+                                        index,
+                                        &action.label,
+                                        &action.options,
+                                        Anchor::TopRight,
+                                    )
+                                }
                             }),
                         ))
                     })

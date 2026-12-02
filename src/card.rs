@@ -7,18 +7,22 @@
 
 use gpui_kit::{
     component::{
-        Sizable as _,
+        ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         notification::NotificationType,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 use uuid::Uuid;
 
 use crate::center::NotificationCenter;
-use crate::model::{ActionKind, CardPayload, StatusLine, Urgency};
+use crate::model::{
+    ActionKind, ActionOption, CardPayload, NotificationAction, StatusLine, Urgency,
+};
 
 /// `Notification` 外壳：`py_3p5`（28px）+ `border_1`（2px）。
 const CARD_CHROME: f32 = 30.0;
@@ -28,6 +32,14 @@ const LINE_HEIGHT: f32 = 20.0;
 const ACTION_MIN_HEIGHT: f32 = 62.0;
 /// 批注输入行。只在草稿打开时加上。
 const COMMENT_ROW: f32 = 40.0;
+/// 下拉选项行。选项按钮走 content 槽，卡片因此高一行。
+pub const OPTION_ROW: f32 = 36.0;
+/// 菜单项的行高（组件库 popup-menu 的实测值）。
+pub const MENU_ITEM_HEIGHT: f32 = 26.0;
+/// 菜单的上下内边距。
+pub const MENU_PADDING: f32 = 10.0;
+/// 菜单与卡片之间的余量。
+pub const MENU_MARGIN: f32 = 24.0;
 /// 有类型图标时，一行大约排得下的字。估少一点，窗口略高，避免裁字。
 const CHARS_WITH_ACTION: usize = 14;
 const CHARS_WITHOUT_ACTION: usize = 18;
@@ -126,7 +138,12 @@ pub fn toast_copy(item: &CardPayload, body_max_lines: usize) -> ToastCopy {
 }
 
 /// 组件库卡片的估算高度。没有自绘内容可以实测，窗口按这个贴合。
-pub fn toast_card_height(copy: &ToastCopy, has_action: bool, commenting: bool) -> f32 {
+pub fn toast_card_height(
+    copy: &ToastCopy,
+    has_action: bool,
+    commenting: bool,
+    has_options: bool,
+) -> f32 {
     let width = if has_action {
         CHARS_WITH_ACTION
     } else {
@@ -142,6 +159,9 @@ pub fn toast_card_height(copy: &ToastCopy, has_action: bool, commenting: bool) -
     }
     if commenting {
         height += COMMENT_ROW;
+    }
+    if has_options {
+        height += OPTION_ROW;
     }
     height
 }
@@ -213,24 +233,84 @@ pub fn action_button(
         })
 }
 
+/// 带下拉列表的动作按钮：点开是一列选项，挑一项就把选择送回发送方。
+///
+/// 组件的 action 槽只收 `Button`，装不下带菜单的按钮——所以这个走 content 槽，
+/// 横幅窗口也因此多出一行（见 [`OPTION_ROW`]）。
+pub fn option_button(
+    center: &WeakEntity<NotificationCenter>,
+    card: Uuid,
+    index: usize,
+    label: &str,
+    options: &[ActionOption],
+    anchor: Anchor,
+) -> AnyElement {
+    let center = center.clone();
+    let items: Vec<ActionOption> = options.to_vec();
+    let id = card;
+    let menu_center = center.clone();
+    Button::new(ElementId::NamedInteger("option".into(), index as u64))
+        .label(label.to_owned())
+        .small()
+        .outline()
+        .dropdown_caret(true)
+        // 卡片本体的 on_click 是「点了就读/关闭」：按钮是另一个意图，
+        // 不能让它冒泡成一次 tap（否则菜单刚开就被卡片关掉）。
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .dropdown_menu_with_anchor(anchor, move |menu, _, _| {
+            items.iter().fold(menu, |menu, option| {
+                let center = menu_center.clone();
+                let option = option.clone();
+                menu.item(PopupMenuItem::new(option.label.clone()).on_click(
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = center.update(cx, |center, cx| {
+                            center.select_option(id, index, option.clone(), window, cx)
+                        });
+                    },
+                ))
+            })
+        })
+        .on_open_change(move |open, _, cx| {
+            let _ = center.update(cx, |center, cx| center.set_option_menu_open(id, *open, cx));
+        })
+        .into_any_element()
+}
+
 /// 批注输入。只在组件的 `content` 槽里出现，不替代卡片本身。
+///
+/// `option` 是用户在下拉列表里挑的那一项——写批注时也看得见挑了什么。
 #[derive(IntoElement)]
 pub struct CommentEntry {
     pub card: Uuid,
     pub input: Entity<InputState>,
+    pub option: Option<ActionOption>,
     pub center: WeakEntity<NotificationCenter>,
 }
 
 impl RenderOnce for CommentEntry {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.card;
         let center = self.center.clone();
         let cancel_center = self.center.clone();
+        let theme = cx.theme().clone();
         h_flex()
             .w_full()
             .gap_2()
             .items_center()
             .mt_1()
+            .when_some(self.option.clone(), |this, option| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(theme.primary)
+                        .text_color(theme.primary_foreground)
+                        .text_xs()
+                        .child(option.label),
+                )
+            })
             .child(div().flex_1().child(Input::new(&self.input)))
             .child(
                 Button::new("comment-send")
@@ -257,8 +337,11 @@ impl RenderOnce for CommentEntry {
 }
 
 /// 一条动作的简短说明（tooltip / 历史面板辅助文本用）。
-pub fn action_hint(kind: &ActionKind) -> &'static str {
-    match kind {
+pub fn action_hint(action: &NotificationAction) -> &'static str {
+    if !action.options.is_empty() {
+        return "挑一项后回调发送方";
+    }
+    match &action.kind {
         ActionKind::Url { .. } => "打开链接",
         ActionKind::Script { .. } => "运行脚本",
         ActionKind::Callback { .. } => "回调发送方",
@@ -293,6 +376,7 @@ mod tests {
                 url: "https://x.example".into(),
             },
             wants_comment: false,
+            options: Vec::new(),
         }
     }
 
@@ -355,11 +439,19 @@ mod tests {
             message: Some("one\ntwo".into()),
             kind: NotificationType::Info,
         };
-        assert!(toast_card_height(&tall, false, false) > toast_card_height(&short, false, false));
-        assert!(toast_card_height(&short, true, false) >= ACTION_MIN_HEIGHT);
         assert!(
-            toast_card_height(&short, true, true)
-                >= toast_card_height(&short, true, false) + COMMENT_ROW
+            toast_card_height(&tall, false, false, false)
+                > toast_card_height(&short, false, false, false)
+        );
+        assert!(toast_card_height(&short, true, false, false) >= ACTION_MIN_HEIGHT);
+        assert!(
+            toast_card_height(&short, true, true, false)
+                >= toast_card_height(&short, true, false, false) + COMMENT_ROW
+        );
+        assert!(
+            toast_card_height(&short, false, false, true)
+                >= toast_card_height(&short, false, false, false) + OPTION_ROW,
+            "带选项的卡片要多一行"
         );
     }
 }

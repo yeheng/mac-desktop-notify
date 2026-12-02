@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::model::{
-    ActionKind, CardPayload, NotificationAction, StatusLine, Urgency, now_secs, truncate,
-    valid_script, valid_url,
+    ActionKind, ActionOption, CardPayload, NotificationAction, StatusLine, Urgency, now_secs,
+    truncate, valid_script, valid_url,
 };
 use crate::url_ingress::parse_ack;
 
@@ -19,6 +19,12 @@ pub const MAX_TITLE_LENGTH: usize = 200;
 pub const TIMEOUT_RANGE: (f64, f64) = (1.0, 60.0);
 pub const MAX_ACTIONS: usize = 3;
 pub const MAX_ACTION_LABEL_LENGTH: usize = 24;
+/// 动作下拉列表最多几项。
+pub const MAX_ACTION_OPTIONS: usize = 8;
+/// 选项显示文字的上限（与动作 label 同量级）。
+pub const MAX_OPTION_LABEL_LENGTH: usize = 24;
+/// 选项回传值的上限。
+pub const MAX_OPTION_VALUE_LENGTH: usize = 64;
 pub const MAX_GROUP_LENGTH: usize = 64;
 pub const MAX_TAGS: usize = 8;
 pub const MAX_TAG_LENGTH: usize = 24;
@@ -101,13 +107,43 @@ pub fn norm_actions(raw: &[Value]) -> Vec<NotificationAction> {
                 ActionKind::Url { url } => parse_ack(url).is_some_and(|(_, _, wants)| wants),
                 _ => input_flag(a),
             };
+            // 选项只有 callback 带得回去：别的 kind 没有把选择送回去的通道。
+            let options = match &kind {
+                ActionKind::Callback { .. } => norm_options(a.get("options")),
+                _ => Vec::new(),
+            };
             Some(NotificationAction {
                 label,
                 kind,
                 wants_comment,
+                options,
             })
         })
         .take(MAX_ACTIONS)
+        .collect()
+}
+
+/// 动作的下拉列表。label 非空才算一项；`value` 缺省与 label 相同。
+/// 坏项只丢自己，列表整体为空就当没有选项。
+pub fn norm_options(raw: Option<&Value>) -> Vec<ActionOption> {
+    let Some(Value::Array(items)) = raw else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let label = truncate(item["label"].as_str()?.trim(), MAX_OPTION_LABEL_LENGTH);
+            if label.is_empty() {
+                return None;
+            }
+            let value = item["value"]
+                .as_str()
+                .map(|v| truncate(v.trim(), MAX_OPTION_VALUE_LENGTH))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| label.clone());
+            Some(ActionOption { label, value })
+        })
+        .take(MAX_ACTION_OPTIONS)
         .collect()
 }
 
@@ -382,6 +418,59 @@ mod tests {
         ]}))
         .unwrap();
         assert!(item.actions[0].wants_comment);
+    }
+
+    #[test]
+    fn action_options_normalize_and_stay_on_callback() {
+        let item = validate_json(json!({"title":"x","actions":[
+            {"label":"deploy","callback":"https://c.example","options":[
+                {"label":"  预发  ","value":" staging "},
+                {"label":"生产"},
+                {"label":"  "},
+                {"value":"no-label"}
+            ]},
+            {"label":"open","url":"https://u.example","options":[{"label":"x"}]}
+        ]}))
+        .unwrap();
+        let options = &item.actions[0].options;
+        assert_eq!(options.len(), 2, "空 label 与没 label 的项都丢掉");
+        assert_eq!(options[0].label, "预发");
+        assert_eq!(options[0].value, "staging");
+        assert_eq!(options[1].value, "生产", "value 缺省与 label 相同");
+        assert!(
+            item.actions[1].options.is_empty(),
+            "url 动作带不回选择，选项丢掉"
+        );
+    }
+
+    #[test]
+    fn action_options_are_capped_and_truncated() {
+        let many: Vec<Value> = (0..12)
+            .map(|i| json!({"label": format!("o{i}"), "value": "v"}))
+            .collect();
+        let item = validate_json(json!({
+            "title":"x",
+            "actions":[{"label":"a","callback":"https://c.example","options":many}]
+        }))
+        .unwrap();
+        assert_eq!(item.actions[0].options.len(), MAX_ACTION_OPTIONS);
+
+        let long = "x".repeat(100);
+        let item = validate_json(json!({
+            "title":"x",
+            "actions":[{"label":"a","callback":"https://c.example","options":[
+                {"label": long, "value": long}
+            ]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            item.actions[0].options[0].label.len(),
+            MAX_OPTION_LABEL_LENGTH
+        );
+        assert_eq!(
+            item.actions[0].options[0].value.len(),
+            MAX_OPTION_VALUE_LENGTH
+        );
     }
 
     #[test]
