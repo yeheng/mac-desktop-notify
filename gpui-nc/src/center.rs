@@ -46,19 +46,17 @@ pub struct ToastKind;
 /// 寿命时钟步长。倒计时精度对用户不可见（横幅不画进度条），250ms 足够。
 const TICK: Duration = Duration::from_millis(250);
 
-/// 横幅窗口几何（像素）。宽度 = 组件库卡片默认宽。高度贴合卡片栈。
+/// 横幅窗口几何（像素）。宽度 = 组件库卡片默认宽。高度按屏上 pending
+/// 卡片在展开时重算，最大是屏幕可见高度。没卡时缩成 2px（gpui 没有单窗口 hide）。
 /// 窗口保持透明：卡片是 `Notification` 自己的那一张，后面不再铺毛玻璃 panel。
-/// 没卡时缩成 2px（gpui 没有单窗口 hide）。
 pub const TOAST_WIDTH: f32 = 382.0;
 pub const TOAST_MARGIN: f32 = 8.0;
 pub const TOAST_HIDDEN_H: f32 = 2.0;
-/// 底部锚点没法按内容缩放（gpui 不能编程移动窗口，缩高会让栈底上浮），
-/// 常驻这个高度。
-pub const TOAST_EXPANDED_H: f32 = 640.0;
 /// 组件库卡片自带下落阴影（约 10px 偏移 + 模糊）。窗口贴着卡片会把阴影裁掉。
 const TOAST_SHADOW_PAD: f32 = 16.0;
-/// Sonner 栈的层叠参数，与 `gpui_base::toast::ToastMotion::sonner` 保持一致。
-const STACK_PEEK: f32 = 14.0;
+/// `radius_lg` 是 8px。卡片贴着窗口上沿时，圆角正好在裁切线上，上沿会被切成直角。
+const TOAST_CORNER_INSET: f32 = 12.0;
+/// Sonner 栈展开时卡片之间的间距，与 `ToastMotion::sonner` 一致。
 const STACK_GAP: f32 = 14.0;
 
 /// 一张活卡：消息 + 寿命簿记（Swift `Presentation`）。
@@ -283,11 +281,21 @@ impl NotificationCenter {
         self.stack_hovered
     }
 
-    /// 卡片栈的高度（折叠, 展开）。高度按组件库 `Notification` 的文案估算，
-    /// 几何与 `ToastStack` 一致：折叠时每张比前一张低 `peek`，展开时留 `gap`。
-    fn stack_height(&self) -> (f32, f32) {
-        let heights: Vec<f32> = self
-            .live
+    /// 展开后要装下全部 pending 卡片的窗口高度。空栈是隐藏线；有卡时是
+    /// 卡片高度之和加间距和阴影垫，并且不超过屏幕可见高度。
+    fn fitted_toast_height(card_heights: &[f32], screen_height: f32) -> f32 {
+        if card_heights.is_empty() {
+            return TOAST_HIDDEN_H;
+        }
+        let count = card_heights.len();
+        let stack =
+            card_heights.iter().sum::<f32>() + STACK_GAP * count.saturating_sub(1) as f32;
+        let limit = screen_height.max(TOAST_HIDDEN_H);
+        (stack + TOAST_CORNER_INSET + TOAST_SHADOW_PAD).min(limit)
+    }
+
+    fn pending_card_heights(&self) -> Vec<f32> {
+        self.live
             .iter()
             .map(|card| {
                 let commenting = self
@@ -300,16 +308,7 @@ impl NotificationCenter {
                     commenting,
                 )
             })
-            .collect();
-        let count = heights.len();
-        let collapsed = heights
-            .iter()
-            .enumerate()
-            .map(|(index, height)| height + STACK_PEEK * (count - 1 - index) as f32)
-            .fold(0.0, f32::max);
-        let expanded: f32 =
-            heights.iter().sum::<f32>() + STACK_GAP * count.saturating_sub(1) as f32;
-        (collapsed, expanded)
+            .collect()
     }
 
     pub fn comment_input_for(&self, card: Uuid) -> Option<Entity<InputState>> {
@@ -952,24 +951,22 @@ impl NotificationCenter {
 
     // ── 横幅窗口几何 ────────────────────────────────────────────────────
 
-    /// 没卡 = 隐藏线；有卡 = 折叠高，鼠标在窗口内 = 展开高。底部锚点例外：
-    /// gpui 不能编程移动窗口，缩高会让栈底上浮，所以底部锚点常驻展开高。
+    /// 没卡 = 隐藏线。有卡 = 全部 pending 卡片展开后的高度，并且不超过屏幕
+    /// 可见高度。底部锚点例外：gpui 不能移动窗口，缩高会让栈底上浮，所以
+    /// 底部窗口保持屏幕高，卡片由组件贴在窗口底部。
     fn fit_toast_window(&mut self, cx: &mut Context<Self>) {
         let Some(window) = self.toast_window else {
             return;
         };
+        let screen = window
+            .update(cx, |_, window, cx| toast_screen_limit(window, cx))
+            .unwrap_or(900.0);
         let height = if self.live.is_empty() {
             TOAST_HIDDEN_H
         } else if self.config.position.is_bottom() {
-            TOAST_EXPANDED_H
+            screen
         } else {
-            let (collapsed, expanded) = self.stack_height();
-            let stack = if self.stack_hovered {
-                expanded
-            } else {
-                collapsed
-            };
-            stack.ceil() + TOAST_SHADOW_PAD
+            Self::fitted_toast_height(&self.pending_card_heights(), screen)
         };
         let height_changed = self.toast_height != Some(height);
         self.toast_height = Some(height);
@@ -1029,6 +1026,15 @@ impl NotificationCenter {
 
 impl EventEmitter<()> for NotificationCenter {}
 
+/// 横幅窗口允许的最大高度：屏幕可见区去掉上下边距。
+fn toast_screen_limit(window: &Window, cx: &App) -> f32 {
+    let height = window
+        .display(cx)
+        .or_else(|| cx.primary_display())
+        .map(|display| f32::from(display.visible_bounds().size.height))
+        .unwrap_or(900.0);
+    (height - TOAST_MARGIN * 2.0).max(TOAST_HIDDEN_H)
+}
 /// 把配置里的锚点与同显上限写进主题——组件库的 `NotificationList` 从主题
 /// 读默认 placement / 边距 / max_items。
 pub fn apply_theme_settings(config: &Config, cx: &mut App) {
@@ -1041,10 +1047,14 @@ pub fn apply_theme_settings(config: &Config, cx: &mut App) {
         crate::config::ToastPosition::BottomLeft => Anchor::BottomLeft,
         crate::config::ToastPosition::BottomCenter => Anchor::BottomCenter,
     };
-    // 窗口自己负责与屏幕边缘的距离；默认的 titlebar 高度偏移对透明横幅是错的。
+    // 窗口自己负责与屏幕边缘的距离。上沿留出圆角，否则卡片贴着窗口裁切线，
+    // 左上和右上会被切成直角。
     Theme::update(cx, |theme| {
         theme.notification.placement = placement;
-        theme.notification.margins = Edges::all(px(0.));
+        theme.notification.margins = Edges {
+            top: px(TOAST_CORNER_INSET),
+            ..Edges::all(px(0.))
+        };
         theme.notification.width = px(TOAST_WIDTH);
         theme.notification.max_items = config.visible_card_limit.max(1);
     });
@@ -1077,6 +1087,24 @@ mod tests {
 
     fn item(title: &str) -> CardPayload {
         CardPayload::minimal(title)
+    }
+
+    #[::core::prelude::v1::test]
+    fn expanded_height_follows_pending_cards_and_caps_at_screen() {
+        assert_eq!(
+            NotificationCenter::fitted_toast_height(&[], 900.0),
+            TOAST_HIDDEN_H
+        );
+        // 三张短卡的折叠高曾经是 98。展开后必须按全部 pending 重算，而不是停在那一档。
+        let pending = [54.0, 54.0, 54.0];
+        let expanded = NotificationCenter::fitted_toast_height(&pending, 900.0);
+        assert!(expanded > 98.0, "展开高度不能停在折叠档 98");
+        assert_eq!(expanded, 54.0 * 3.0 + 14.0 * 2.0 + 12.0 + 16.0);
+        assert_eq!(
+            NotificationCenter::fitted_toast_height(&pending, 120.0),
+            120.0,
+            "超过屏幕就封顶"
+        );
     }
 
     #[gpui_kit::test]
