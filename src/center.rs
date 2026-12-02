@@ -14,6 +14,7 @@
 //! 3. 没有脚本引擎：`script` 字段保证 wire 兼容，按钮点了会推一条诊断通知。
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -38,6 +39,7 @@ use crate::history::NotificationLog;
 use crate::history_store::{HistoryLoadOutcome, NotificationHistoryStore};
 use crate::hub::Hub;
 use crate::model::*;
+use crate::toast::{ToastRoot, primary_visible_bounds, toast_window_bounds, toast_window_options};
 use crate::url_ingress::parse_ack;
 
 /// 横幅 toast 的 `NotificationId` 类型标签；与 `ElementId::Uuid` 组合成唯一键。
@@ -112,6 +114,18 @@ pub struct StatusSnapshot {
     pub silenced_until: Option<f64>,
 }
 
+/// 设置文件落盘的状态。设置面板用它显示「已保存 / 保存失败」。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ConfigSaveState {
+    /// 还没改过设置，或改动还在防抖窗口里。
+    #[default]
+    Idle,
+    /// 已写回 `settings.json`。
+    Saved,
+    /// 写盘失败，附带原因。
+    Failed(String),
+}
+
 /// 后台线程手里的桥（Send + Sync + Clone）。
 ///
 /// `futures::channel::mpsc::unbounded` 把请求送进主线程的前台任务；
@@ -181,6 +195,12 @@ pub struct NotificationCenter {
     pub config: Config,
     log: NotificationLog,
     store: NotificationHistoryStore,
+    /// 设置文件路径。设置面板改完配置写回这里。
+    settings_path: PathBuf,
+    /// 上次同步给历史面板的尺寸。配置没变就不覆盖用户手动拖出的窗口。
+    history_window_size: Option<(f32, f32)>,
+    /// 历史面板尺寸待重新贴合（配置里的尺寸变了）。
+    history_window_dirty: bool,
     ack_store: AckStore,
     live: Vec<LiveCard>,
     stack_hovered: bool,
@@ -194,6 +214,8 @@ pub struct NotificationCenter {
     ticking: bool,
     comment: Option<CommentDraft>,
     save_pending: bool,
+    config_save_pending: bool,
+    config_save_state: ConfigSaveState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -203,6 +225,7 @@ impl NotificationCenter {
         config: Config,
         hub: Arc<Hub>,
         store: NotificationHistoryStore,
+        settings_path: PathBuf,
     ) -> Self {
         let mut log = NotificationLog::with_limit(config.history_limit);
         match store.load() {
@@ -217,10 +240,14 @@ impl NotificationCenter {
         }
         let unread = log.unread_count();
         let timing = config.dwell_timing();
+        let history_window_size = Some((config.history_window.width, config.history_window.height));
         let mut center = Self {
             config,
             log,
             store,
+            settings_path,
+            history_window_size,
+            history_window_dirty: false,
             ack_store: AckStore::new(AckStore::default_dir()),
             live: Vec::new(),
             stack_hovered: false,
@@ -233,6 +260,8 @@ impl NotificationCenter {
             ticking: false,
             comment: None,
             save_pending: false,
+            config_save_pending: false,
+            config_save_state: ConfigSaveState::Idle,
             _subscriptions: Vec::new(),
         };
         center.broadcast_unread();
@@ -274,6 +303,101 @@ impl NotificationCenter {
 
     pub fn stack_hovered(&self) -> bool {
         self.stack_hovered
+    }
+
+    /// 设置文件的落盘状态（面板用来显示「已保存 / 保存失败」）。
+    pub fn config_save_state(&self) -> &ConfigSaveState {
+        &self.config_save_state
+    }
+
+    /// 设置文件路径（面板底栏显示的就是它）。
+    pub fn settings_path(&self) -> &Path {
+        &self.settings_path
+    }
+
+    /// 换一份配置：能立刻生效的当场生效，落盘的防抖后写回设置文件。
+    ///
+    /// 越界值在这里被 `sanitize` 收回合法区间——设置面板是唯一写入口，
+    /// 但配置文件是手写的，不能信任。
+    pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
+        let config = config.sanitize();
+        let previous = std::mem::replace(&mut self.config, config);
+        self.timing = self.config.dwell_timing();
+        // 主题：先跟系统（或切到固定明暗），再把配置盖上去。
+        refresh_appearance(&self.config, None, cx);
+        if previous.position != self.config.position {
+            // gpui 不能编程移动窗口：位置变了只能关掉旧的开个新的。
+            self.rebuild_toast_window(cx);
+        } else {
+            self.fit_toast_window(cx);
+        }
+        // 历史面板的尺寸只有真的变了才重新贴合：改别的设置不该抹掉用户拖出来的窗口大小。
+        let size = (
+            self.config.history_window.width,
+            self.config.history_window.height,
+        );
+        if self.history_window_size != Some(size) {
+            self.history_window_size = Some(size);
+            self.history_window_dirty = true;
+        }
+        self.schedule_config_save(cx);
+        cx.notify();
+    }
+
+    /// 取走「历史面板要重新贴合尺寸」的标记。窗口层据此 resize 一次。
+    pub fn take_history_window_resize(&mut self) -> bool {
+        std::mem::take(&mut self.history_window_dirty)
+    }
+
+    /// 位置变了：关掉旧横幅窗口，按新位置开一个新的，卡片重新推一遍。
+    fn rebuild_toast_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(window) = self.toast_window.take() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+        let bounds = toast_window_bounds(
+            self.config.position,
+            primary_visible_bounds(cx),
+            &self.config.toast,
+        );
+        let weak = cx.weak_entity();
+        let (handle, _) =
+            gpui_kit::open_window(toast_window_options(bounds), cx, move |window, cx| {
+                cx.new(|cx| ToastRoot::new(weak, window, cx))
+            })
+            .expect("failed to open toast window");
+        self.toast_window = Some(handle);
+        // 新窗口是空的：屏上的卡要重新推一遍。
+        for card in self.live.clone() {
+            self.push_toast(&card.item, cx);
+        }
+        self.fit_toast_window(cx);
+    }
+
+    /// 防抖落盘：连着改几个设置只写一次文件。
+    fn schedule_config_save(&mut self, cx: &mut Context<Self>) {
+        if self.config_save_pending {
+            return;
+        }
+        self.config_save_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |center, cx| center.persist_config_now(cx));
+        })
+        .detach();
+    }
+
+    fn persist_config_now(&mut self, cx: &mut Context<Self>) {
+        self.config_save_pending = false;
+        self.config_save_state = match self.config.save_to(&self.settings_path) {
+            Ok(()) => ConfigSaveState::Saved,
+            Err(e) => {
+                eprintln!("[config] 设置写盘失败：{e}");
+                ConfigSaveState::Failed(e.to_string())
+            }
+        };
+        cx.notify();
     }
 
     /// 展开后要装下全部 pending 卡片的窗口高度。空栈是隐藏线；有卡时是
@@ -1153,18 +1277,35 @@ mod tests {
 
     /// 每个测试一份临时历史文件——绝不碰 `~/Library/Application Support/GpuiNc/`。
     fn center(cx: &mut TestAppContext) -> Entity<NotificationCenter> {
+        center_with_path(cx).0
+    }
+
+    /// 同上，但把设置文件路径也交出来：落盘测试要检查它。
+    fn center_with_path(cx: &mut TestAppContext) -> (Entity<NotificationCenter>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("gpui-nc-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        cx.update(|cx| {
-            cx.set_global(Theme::default());
+        let settings_path = dir.join("settings.json");
+        let entity = cx.update(|cx| {
+            // 主题要按组件库的注册主题来：`Theme::default()` 的深色主题是个
+            // 空壳，切到 dark 时会被注册主题的 mode 冲回 light。
+            gpui_kit::init(cx);
             let config = Config {
                 http_enabled: false,
                 socket_enabled: false,
                 ..Config::default()
             };
             let store = NotificationHistoryStore::new(dir.join("history.json"));
-            cx.new(|cx| NotificationCenter::new(cx, config, Arc::new(Hub::new()), store))
-        })
+            cx.new(|cx| {
+                NotificationCenter::new(
+                    cx,
+                    config,
+                    Arc::new(Hub::new()),
+                    store,
+                    settings_path.clone(),
+                )
+            })
+        });
+        (entity, settings_path)
     }
 
     fn item(title: &str) -> CardPayload {
@@ -1455,6 +1596,66 @@ mod tests {
             center.handle_command(Command::Tap(second.id), cx);
             assert!(center.read_ids().contains(&second.id), "tap 标已读");
             assert_eq!(center.live().len(), 1, "tap 不退役（关闭由组件库完成）");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn set_config_applies_at_once_and_persists_after_debounce(cx: &mut TestAppContext) {
+        let (center, settings_path) = center_with_path(cx);
+        center.update(cx, |center, cx| {
+            let mut config = center.config.clone();
+            config.dwell_seconds = 12.0;
+            config.theme.mode = crate::config::ThemeAppearance::Dark;
+            center.set_config(config, cx);
+            assert_eq!(center.config.dwell_seconds, 12.0, "配置当场生效");
+            assert_eq!(center.timing.dwell, Duration::from_secs(12), "计时跟着换");
+            assert!(Theme::global(cx).is_dark(), "主题当场切换，不用重启");
+        });
+        // 防抖 300ms 之后才落盘。
+        cx.background_executor
+            .advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(center.config_save_state(), &ConfigSaveState::Saved);
+        });
+        let bytes = std::fs::read(&settings_path).unwrap();
+        let saved: Config = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved.dwell_seconds, 12.0);
+        assert_eq!(saved.theme.mode, crate::config::ThemeAppearance::Dark);
+    }
+
+    #[gpui_kit::test]
+    fn set_config_pulls_out_of_range_values(cx: &mut TestAppContext) {
+        let (center, _) = center_with_path(cx);
+        center.update(cx, |center, cx| {
+            let mut config = center.config.clone();
+            config.toast.width = 20.0;
+            config.dwell_seconds = 9999.0;
+            center.set_config(config, cx);
+            assert_eq!(center.config.toast.width, 160.0, "越界值被收回");
+            assert_eq!(center.config.dwell_seconds, 60.0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn history_window_resize_is_pending_only_when_its_size_changed(cx: &mut TestAppContext) {
+        let (center, _) = center_with_path(cx);
+        center.update(cx, |center, cx| {
+            let mut config = center.config.clone();
+            config.dwell_seconds = 9.0;
+            center.set_config(config, cx);
+            assert!(
+                !center.take_history_window_resize(),
+                "改别的设置不该动历史面板的窗口大小"
+            );
+            let mut config = center.config.clone();
+            config.history_window.width = 500.0;
+            center.set_config(config, cx);
+            assert!(
+                center.take_history_window_resize(),
+                "尺寸变了要重新贴合一次"
+            );
+            assert!(!center.take_history_window_resize(), "标记只取一次");
         });
     }
 }

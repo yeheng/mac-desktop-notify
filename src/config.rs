@@ -40,6 +40,18 @@ impl ToastPosition {
         })
     }
 
+    /// wire 名：设置面板的下拉项、文件里的取值都用它。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TopRight => "topRight",
+            Self::TopCenter => "topCenter",
+            Self::TopLeft => "topLeft",
+            Self::BottomRight => "bottomRight",
+            Self::BottomLeft => "bottomLeft",
+            Self::BottomCenter => "bottomCenter",
+        }
+    }
+
     /// 屏幕上的归一化位置：右上 = (1, 0)。
     pub fn normalized(self) -> (f32, f32) {
         match self {
@@ -81,6 +93,15 @@ impl SystemNotificationMode {
             "always" => Self::Always,
             _ => return None,
         })
+    }
+
+    /// wire 名：设置面板的下拉项、文件里的取值都用它。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::WhenHidden => "whenHidden",
+            Self::Always => "always",
+        }
     }
 }
 
@@ -167,6 +188,24 @@ pub enum ThemeAppearance {
 }
 
 impl ThemeAppearance {
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw.trim().to_ascii_lowercase().as_str() {
+            "system" => Self::System,
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => return None,
+        })
+    }
+
+    /// wire 名：设置面板的下拉项、文件里的取值都用它。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
     pub fn follows_system(self) -> bool {
         self == Self::System
     }
@@ -286,11 +325,15 @@ fn env_flag(name: &str) -> Option<bool> {
 impl Config {
     /// 默认值 → 环境变量 → 文件。读不动的设置文件归档而不是覆盖。
     pub fn load() -> Self {
+        Self::load_from(&settings_path())
+    }
+
+    /// 同 [`Config::load`]，但文件路径由调用方给（测试与便携模式）。
+    pub fn load_from(path: &std::path::Path) -> Self {
         let mut config = Self::default();
         config.apply_env();
-        let path = settings_path();
         if path.exists() {
-            match std::fs::read(&path) {
+            match std::fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
                     Ok(loaded) => config.apply_file(loaded),
                     Err(e) => eprintln!("[config] 设置文件解析失败，忽略：{e}"),
@@ -350,6 +393,19 @@ impl Config {
             critical_idle: seconds(self.timing.critical_idle_seconds, 300.0),
             critical_snooze: seconds(self.timing.critical_snooze_seconds, 300.0),
         }
+    }
+
+    /// 写到指定路径。原子写（tmp + rename）：崩溃不留半档。
+    /// `silenced` 是运行时状态，`serde` 跳过它，永不落盘。
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // 缩进写：这个文件是要给人手改的。
+        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, path)
     }
 
     /// 把越界值收回合法区间：设置文件是手写的，不能信任。
@@ -574,5 +630,75 @@ mod tests {
         let loaded: Config = serde_json::from_slice(&bytes).unwrap();
         assert!(!loaded.silenced);
         assert_eq!(loaded.dwell_seconds, 12.0);
+    }
+
+    #[test]
+    fn save_round_trips_through_the_file() {
+        let dir = std::env::temp_dir().join(format!("nc-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        let mut config = Config {
+            silenced: true,
+            dwell_seconds: 12.0,
+            position: ToastPosition::BottomLeft,
+            ..Config::default()
+        };
+        config.system_notification_mode = SystemNotificationMode::WhenHidden;
+        config.theme.mode = ThemeAppearance::Dark;
+        config.theme.font_size = Some(15.0);
+        config.theme.colors.popover = Some("#112233".into());
+        config.save_to(&path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let loaded: Config = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.dwell_seconds, 12.0);
+        assert_eq!(loaded.position, ToastPosition::BottomLeft);
+        assert_eq!(
+            loaded.system_notification_mode,
+            SystemNotificationMode::WhenHidden
+        );
+        assert_eq!(loaded.theme.mode, ThemeAppearance::Dark);
+        assert_eq!(loaded.theme.font_size, Some(15.0));
+        assert_eq!(loaded.theme.colors.popover.as_deref(), Some("#112233"));
+        assert!(!loaded.silenced, "运行时静默不落盘");
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "临时文件不能留在盘上"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn enum_wire_names_round_trip() {
+        for position in [
+            ToastPosition::TopRight,
+            ToastPosition::TopCenter,
+            ToastPosition::TopLeft,
+            ToastPosition::BottomRight,
+            ToastPosition::BottomLeft,
+            ToastPosition::BottomCenter,
+        ] {
+            assert_eq!(ToastPosition::parse(position.as_str()), Some(position));
+        }
+        for mode in [
+            SystemNotificationMode::Off,
+            SystemNotificationMode::WhenHidden,
+            SystemNotificationMode::Always,
+        ] {
+            assert_eq!(SystemNotificationMode::parse(mode.as_str()), Some(mode));
+        }
+        for appearance in [
+            ThemeAppearance::System,
+            ThemeAppearance::Light,
+            ThemeAppearance::Dark,
+        ] {
+            assert_eq!(
+                ThemeAppearance::parse(appearance.as_str()),
+                Some(appearance)
+            );
+        }
+        assert_eq!(ThemeAppearance::parse("neon"), None);
+        assert_eq!(SystemNotificationMode::parse("sometimes"), None);
     }
 }

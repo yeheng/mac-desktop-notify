@@ -14,6 +14,7 @@ mod history_store;
 mod history_view;
 mod hub;
 mod model;
+mod settings_view;
 mod timefmt;
 mod toast;
 mod tray;
@@ -28,31 +29,24 @@ use center::{Bridge, NotificationCenter, refresh_appearance};
 use config::Config;
 use history_view::HistoryView;
 use hub::Hub;
-use toast::{ToastRoot, toast_window_bounds};
+use settings_view::SettingsView;
+use toast::{ToastRoot, primary_visible_bounds, toast_window_bounds, toast_window_options};
 use tray::{StatusTray, TrayCommand};
 
 actions!(gpui_nc, [Quit]);
 
-/// 托盘和深链找到 actor 与历史面板窗口的把手。
+/// 托盘和深链找到 actor 与面板窗口的把手。
 #[derive(Clone)]
-struct HistoryCenter {
+struct AppWindows {
     center: Entity<NotificationCenter>,
     /// 面板窗口关掉后句柄就失效了——`update` 会报 Err，那时再开新的。
     history_window: Option<AnyWindowHandle>,
+    settings_window: Option<AnyWindowHandle>,
 }
 
-impl Global for HistoryCenter {}
+impl Global for AppWindows {}
 
 impl Global for StatusTray {}
-
-fn primary_visible_bounds(cx: &App) -> Bounds<Pixels> {
-    cx.primary_display()
-        .map(|display| display.visible_bounds())
-        .unwrap_or_else(|| Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(1280.), px(800.)),
-        })
-}
 
 /// 历史面板（主窗口）：有标题栏、可缩放，居中打开。
 /// 只由托盘「历史记录」调用，启动时不调用。
@@ -79,20 +73,27 @@ fn history_window_options(bounds: Bounds<Pixels>, window_size: Size<Pixels>) -> 
     }
 }
 
-/// 横幅窗口：透明的 PopUp 面板——macOS 上是 `NonactivatingPanel` +
-/// `NSPopUpWindowLevel`，点它不抢当前应用焦点，全屏空间也可见。
-fn toast_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+/// 设置面板：普通窗口，可缩放。尺寸固定，不进配置——它自己就是设置的入口。
+fn settings_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    let window_size = size(px(760.), px(620.));
+    let origin = point(
+        bounds.origin.x + (bounds.size.width - window_size.width) / 2.0,
+        bounds.origin.y + (bounds.size.height - window_size.height) / 2.0,
+    );
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        // 不给 titlebar：gpui 默认的 Titled|FullSizeContentView 不带任何红绿灯。
-        titlebar: None,
-        focus: false,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin,
+            size: window_size,
+        })),
+        titlebar: Some(TitlebarOptions {
+            title: Some("设置".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        kind: WindowKind::Normal,
+        is_resizable: true,
+        is_minimizable: true,
+        focus: true,
         ..Default::default()
     }
 }
@@ -100,7 +101,7 @@ fn toast_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
 /// 打开或前置历史面板。Accessory 应用自己不会抢到前台，先 activate。
 fn open_history_window(cx: &mut App) {
     cx.activate(true);
-    let Some(mut slot) = cx.try_global::<HistoryCenter>().cloned() else {
+    let Some(mut slot) = cx.try_global::<AppWindows>().cloned() else {
         return;
     };
     if let Some(handle) = slot.history_window
@@ -125,10 +126,54 @@ fn open_history_window(cx: &mut App) {
     cx.set_global(slot);
 }
 
+/// 打开或前置设置面板。
+pub fn open_settings_window(cx: &mut App) {
+    cx.activate(true);
+    let Some(mut slot) = cx.try_global::<AppWindows>().cloned() else {
+        return;
+    };
+    if let Some(handle) = slot.settings_window
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        return;
+    }
+    let center = slot.center.clone();
+    let (handle, _) = gpui_kit::open_window(
+        settings_window_options(primary_visible_bounds(cx)),
+        cx,
+        move |window, cx| cx.new(|cx| SettingsView::new(center, window, cx)),
+    )
+    .expect("failed to open settings window");
+    slot.settings_window = Some(handle);
+    cx.set_global(slot);
+}
+
+/// 配置改完之后，把窗口层的设置同步到已经开着的窗口（目前只有历史面板的尺寸）。
+pub fn sync_window_config(cx: &mut App) {
+    let Some(slot) = cx.try_global::<AppWindows>().cloned() else {
+        return;
+    };
+    let Some(handle) = slot.history_window else {
+        return;
+    };
+    // 只有配置里的尺寸真的变了才覆盖窗口：改别的设置不该抹掉用户拖出来的窗口大小。
+    let resized = slot
+        .center
+        .update(cx, |center, _| center.take_history_window_resize());
+    if !resized {
+        return;
+    }
+    let config = slot.center.read(cx).config.history_window.clone();
+    let window_size = size(px(config.width), px(config.height));
+    let _ = handle.update(cx, |_, window, _| window.resize(window_size));
+}
+
 /// `notch-notify://` 深链的处理：只有 bundle 声明了 CFBundleURLTypes 才会被派发。
 fn handle_open_urls(cx: &mut App, urls: Vec<String>) {
     let Some(center) = cx
-        .try_global::<HistoryCenter>()
+        .try_global::<AppWindows>()
         .map(|slot| slot.center.clone())
     else {
         return;
@@ -164,6 +209,8 @@ fn main() {
         *url_sink.borrow_mut() = Some(cx.to_async());
 
         gpui_kit::init(cx);
+        // 组件库自带的文案（设置面板的搜索框等）跟着应用语言走中文。
+        gpui_kit::component::set_locale("zh-CN");
         // 菜单栏工具：窗口还能开，但不占 Dock。关掉历史面板也不退进程。
         cx.set_activation_policy(ActivationPolicy::Accessory);
         cx.set_quit_mode(QuitMode::Explicit);
@@ -176,10 +223,19 @@ fn main() {
         // 单 actor、单通道：API 线程、横幅、面板、时钟都从这里进。
         let hub = Arc::new(Hub::new());
         let store = history_store::NotificationHistoryStore::new(config::history_path());
-        let center = cx.new(|cx| NotificationCenter::new(cx, config.clone(), hub.clone(), store));
-        cx.set_global(HistoryCenter {
+        let center = cx.new(|cx| {
+            NotificationCenter::new(
+                cx,
+                config.clone(),
+                hub.clone(),
+                store,
+                config::settings_path(),
+            )
+        });
+        cx.set_global(AppWindows {
             center: center.clone(),
             history_window: None,
+            settings_window: None,
         });
         let (bridge, requests) = Bridge::channel();
         center::pump(cx, &center, requests);
@@ -211,6 +267,7 @@ fn main() {
             while let Some(command) = tray_rx.next().await {
                 cx.update(|cx| match command {
                     TrayCommand::History => open_history_window(cx),
+                    TrayCommand::Settings => open_settings_window(cx),
                     TrayCommand::Quit => cx.quit(),
                 });
             }

@@ -9,10 +9,12 @@ use futures::channel::mpsc::UnboundedSender;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
     History,
+    Settings,
     Quit,
 }
 
 pub const HISTORY_ID: &str = "history";
+pub const SETTINGS_ID: &str = "settings";
 pub const QUIT_ID: &str = "quit";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub enum TrayEntry {
 
 pub const TRAY_MENU: &[TrayEntry] = &[
     TrayEntry::Item("历史记录", HISTORY_ID, TrayCommand::History),
+    TrayEntry::Item("设置", SETTINGS_ID, TrayCommand::Settings),
     TrayEntry::Separator,
     TrayEntry::Item("退出", QUIT_ID, TrayCommand::Quit),
 ];
@@ -137,11 +140,19 @@ mod tests {
     #[test]
     fn history_is_opened_only_by_its_menu_item() {
         assert_eq!(command_for_menu_id(HISTORY_ID), Some(TrayCommand::History));
+        assert_eq!(
+            command_for_menu_id(SETTINGS_ID),
+            Some(TrayCommand::Settings)
+        );
         assert_eq!(command_for_menu_id(QUIT_ID), Some(TrayCommand::Quit));
         assert_eq!(command_for_menu_id("other"), None);
         assert!(TRAY_MENU.iter().any(|entry| matches!(
             entry,
             TrayEntry::Item("历史记录", HISTORY_ID, TrayCommand::History)
+        )));
+        assert!(TRAY_MENU.iter().any(|entry| matches!(
+            entry,
+            TrayEntry::Item("设置", SETTINGS_ID, TrayCommand::Settings)
         )));
     }
 

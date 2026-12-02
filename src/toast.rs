@@ -81,6 +81,35 @@ impl Render for ToastRoot {
     }
 }
 
+/// 主屏可见区：菜单栏和 Dock 不算在内。
+pub fn primary_visible_bounds(cx: &App) -> Bounds<Pixels> {
+    cx.primary_display()
+        .map(|display| display.visible_bounds())
+        .unwrap_or_else(|| Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1280.), px(800.)),
+        })
+}
+
+/// 横幅窗口选项：透明的 PopUp 面板——macOS 上是 `NonactivatingPanel` +
+/// `NSPopUpWindowLevel`，点它不抢当前应用焦点，全屏空间也可见。
+///
+/// 不给 titlebar：gpui 默认的 Titled|FullSizeContentView 不带任何红绿灯。
+pub fn toast_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    }
+}
+
 /// 横幅窗口的初始几何：贴主屏可见区（去掉菜单栏/Dock）的锚点角落，留 8px。
 ///
 /// gpui 不能编程移动窗口，高度只能从原点往下长。顶部锚点从隐藏线起步，

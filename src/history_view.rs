@@ -115,6 +115,14 @@ impl HistoryView {
                     }),
             )
             .child(
+                Button::new("open-settings")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Settings)
+                    .tooltip("设置")
+                    .on_click(|_, _, cx| crate::open_settings_window(cx)),
+            )
+            .child(
                 Button::new("mark-all-read")
                     .small()
                     .ghost()
