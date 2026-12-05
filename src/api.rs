@@ -15,11 +15,11 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -473,7 +473,6 @@ pub fn route(
             let read: std::collections::HashSet<uuid::Uuid> = read_ids.into_iter().collect();
             let unread_count = items.iter().filter(|i| !read.contains(&i.id)).count();
             let silenced = bridge.status().is_some_and(|s| s.silenced);
-            let flags = flags();
             (
                 200,
                 json!({
@@ -482,10 +481,7 @@ pub fn route(
                     "silenced": silenced,
                     // v4 删了待显示队列，但字段保留恒 0（不破坏既有客户端）。
                     "pendingCount": 0,
-                    "listening": {
-                        "unixSocket": flags.socket.load(Ordering::SeqCst),
-                        "http": flags.http.load(Ordering::SeqCst),
-                    },
+                    "listening": listening_snapshot(),
                 }),
             )
         }
@@ -602,17 +598,27 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
 
 trait RawStream: Read + Write + Send + 'static {
     fn set_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
+    /// 半关闭写端：应答先到，客户端不必等我们把请求体读完。
+    fn shutdown_write(&self) -> std::io::Result<()>;
 }
 
 impl RawStream for TcpStream {
     fn set_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         self.set_read_timeout(d)
     }
+
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
 }
 
 impl RawStream for UnixStream {
     fn set_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         self.set_read_timeout(d)
+    }
+
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        self.shutdown(Shutdown::Write)
     }
 }
 
@@ -685,6 +691,38 @@ fn ws_session<S: RawStream>(mut stream: S, key: &str, bridge: Arc<dyn ApiBridge>
 
 const READ_DEADLINE: Duration = Duration::from_secs(30);
 
+/// 提前应答（413 / Host 403）之后排空请求体的总时限。到点就关连接：
+/// 慢客户端或超大体量读不完，那种情况仍然会 RST——但不会把线程拖住。
+const DRAIN_DEADLINE: Duration = Duration::from_secs(1);
+
+/// 请求体里还没从 socket 读走的字节数：解析头部时顺带读进来的那部分
+/// （`rest`）已经在内存里，不算。
+fn unread_body(head: &HttpHead, already_read: &[u8]) -> u64 {
+    (head.content_length as u64).saturating_sub(already_read.len() as u64)
+}
+
+/// 提前应答之后把请求体读完再关连接。接收缓冲里留着未读数据时 `close()`
+/// 发的是 RST 而不是 FIN：客户端读不到已经写出去的应答，只看到
+/// Connection reset。写端先半关闭，应答立刻可达；然后读到够数或到时限为止。
+fn finish_early<S: RawStream>(mut stream: S, unread: u64) {
+    let _ = stream.shutdown_write();
+    let deadline = Instant::now() + DRAIN_DEADLINE;
+    let mut left = unread;
+    let mut sink = [0u8; 16 * 1024];
+    while left > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let _ = stream.set_timeout(Some(deadline - now));
+        let want = sink.len().min(left.min(usize::MAX as u64) as usize);
+        match stream.read(&mut sink[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => left = left.saturating_sub(n as u64),
+        }
+    }
+}
+
 /// 同时在线的连接数上限。每个连接一个 OS 线程，不设上限 = 一段本地脚本
 /// 就能把进程的线程数撑爆。
 const MAX_CONNECTIONS: usize = 64;
@@ -730,11 +768,13 @@ fn handle_connection<S: RawStream>(mut stream: S, bridge: Arc<dyn ApiBridge>, hu
     if !is_local_host(head.headers.get("host").map(String::as_str)) {
         let body = r#"{"error":"非本机 Host 请求被拒绝"}"#.as_bytes();
         let _ = stream.write_all(&response(403, reason_for(403), body));
+        finish_early(stream, unread_body(&head, &body_buf));
         return;
     }
     if head.content_length > MAX_BODY_LENGTH {
         let body = r#"{"error":"请求体过大"}"#.as_bytes();
         let _ = stream.write_all(&response(413, reason_for(413), body));
+        finish_early(stream, unread_body(&head, &body_buf));
         return;
     }
 
@@ -809,6 +849,8 @@ pub struct Flags {
 static FLAGS: std::sync::OnceLock<Arc<Flags>> = std::sync::OnceLock::new();
 static SOCKET_OWNED: AtomicBool = AtomicBool::new(false);
 static SOCKET_PATH: Mutex<Option<String>> = Mutex::new(None);
+/// 实际绑上的 TCP 端口。配置里写 0 时由系统分配——不记下来谁也查不到。
+static HTTP_PORT: Mutex<Option<u16>> = Mutex::new(None);
 
 pub fn flags() -> Arc<Flags> {
     FLAGS
@@ -865,16 +907,70 @@ fn socket_is_live(path: &str) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
+/// 该路径上是否已有活着的监听者：另一个实例，或 Swift/Tauri 版。
+/// 文件不存在、或只是崩溃留下的 stale 文件，都算没人。
+pub fn socket_path_is_taken(path: &str) -> bool {
+    std::path::Path::new(path).exists() && socket_is_live(path)
+}
+
+/// 共享 socket（客户端契约路径）是否已被占用。启动前探测用：被占了就别开了。
+pub fn shared_socket_is_taken() -> bool {
+    socket_path_is_taken(&resolve_socket_path(&default_socket_path()).0)
+}
+
+/// 实际绑上的 Unix socket 路径（没绑上就是 `None`）。
+pub fn bound_socket_path() -> Option<String> {
+    SOCKET_PATH.lock().unwrap().clone()
+}
+
+/// 实际绑上的 TCP 端口（没绑上就是 `None`）。
+pub fn bound_http_port() -> Option<u16> {
+    *HTTP_PORT.lock().unwrap()
+}
+
+/// 监听器现状的快照，给 `/v1/status` 与设置页用。既有字段（`http` /
+/// `unixSocket`）不动，其余是新增：绑不上的原因、实际路径与端口都摆出来，
+/// 免得「没监听」和「监听在别处」看起来一样。
+pub fn listening_snapshot() -> Value {
+    let f = flags();
+    json!({
+        "http": f.http.load(Ordering::SeqCst),
+        "unixSocket": f.socket.load(Ordering::SeqCst),
+        "httpPort": bound_http_port(),
+        "socketPath": bound_socket_path(),
+        "httpError": f.http_error.lock().unwrap().clone(),
+        "socketError": f.socket_error.lock().unwrap().clone(),
+        "socketNotice": f.socket_notice.lock().unwrap().clone(),
+    })
+}
+
+/// 监听器没按配置就位的原因（没有就空）。启动时据此推诊断通知：
+/// 端口被占、socket 被让给别人、路径改道——都是「客户端会打错门」的事，
+/// 必须出声。
+pub fn listener_problems() -> Vec<String> {
+    let f = flags();
+    [
+        f.http_error.lock().unwrap().clone(),
+        f.socket_error.lock().unwrap().clone(),
+        f.socket_notice.lock().unwrap().clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// 绑定 TCP 监听。返回**实际**端口（传入 0 = 让系统分配）——测试需要它。
 pub fn start_tcp(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, port: u16) -> Option<u16> {
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
         Err(e) => {
             *flags().http_error.lock().unwrap() = Some(format!("端口 {port} 无法监听：{e}"));
+            *HTTP_PORT.lock().unwrap() = None;
             return None;
         }
     };
     let bound = listener.local_addr().ok().map(|a| a.port());
+    *HTTP_PORT.lock().unwrap() = bound;
     flags().http.store(true, Ordering::SeqCst);
     *flags().http_error.lock().unwrap() = None;
     std::thread::spawn(move || {
@@ -892,6 +988,8 @@ pub fn start_tcp(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, port: u16) -> Option
 pub fn start_unix(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, preferred: &str) -> Option<String> {
     let (path, notice) = resolve_socket_path(preferred);
     *flags().socket_notice.lock().unwrap() = notice;
+    // 每次尝试都从「没绑上」开始：失败后快照里不许留着上一次成功的路径。
+    *SOCKET_PATH.lock().unwrap() = None;
     if std::path::Path::new(&path).exists() {
         // 文件在 ≠ 死了：先探测，活着就是另一个实例的——绝不拔线。
         if socket_is_live(&path) {
@@ -1319,6 +1417,63 @@ mod tests {
         assert!(!valid_ws_key(""));
         assert!(!valid_ws_key("not base64!!"));
     }
+
+    #[::core::prelude::v1::test]
+    fn socket_path_is_taken_only_by_a_live_listener() {
+        // `sun_path` 只有 103 字节：macOS 的 temp_dir 加上 UUID 就超了，用 /tmp 短名。
+        let path = format!("/tmp/nc-taken-{}.sock", uuid::Uuid::new_v4().simple());
+
+        // 没有文件：没人。
+        assert!(!socket_path_is_taken(&path));
+
+        // 崩溃留下的 stale socket 文件：std 的 UnixListener 析构不 unlink，
+        // 文件还在但没人听——连接被拒，仍然算没人（启动时会清掉它）。
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(
+            std::path::Path::new(&path).exists(),
+            "stale socket 文件应当还在"
+        );
+        assert!(!socket_path_is_taken(&path), "stale 文件不算被占");
+
+        // 真的有人在听：算被占——第二个实例据此退出。
+        std::fs::remove_file(&path).unwrap();
+        let _listener = UnixListener::bind(&path).unwrap();
+        assert!(socket_path_is_taken(&path));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[::core::prelude::v1::test]
+    fn listening_snapshot_always_carries_reasons_and_actual_paths() {
+        // 全局 flags 被并行的监听测试共享，所以只断言形状：键必须在，类型必须对。
+        let v = listening_snapshot();
+        for key in [
+            "http",
+            "unixSocket",
+            "httpPort",
+            "socketPath",
+            "httpError",
+            "socketError",
+            "socketNotice",
+        ] {
+            assert!(v.get(key).is_some(), "listening 缺 {key}");
+        }
+        assert!(v["http"].is_boolean());
+        assert!(v["unixSocket"].is_boolean());
+        for key in [
+            "httpPort",
+            "socketPath",
+            "httpError",
+            "socketError",
+            "socketNotice",
+        ] {
+            assert!(
+                v[key].is_null() || v[key].is_number() || v[key].is_string(),
+                "{key} 的类型不对：{}",
+                v[key]
+            );
+        }
+    }
 }
 
 // ── 集成测试：真实 socket ───────────────────────────────────────────────
@@ -1534,6 +1689,60 @@ mod wire_tests {
         let (status, _, body) = http(port, &push_request(&big));
         assert_eq!(status, 413);
         assert!(body.contains("过大"), "413 要说清原因：{body}");
+    }
+
+    /// 超限体量大到服务端一次读不完：它读完头部就应答 413 并关连接，接收缓冲里
+    /// 必然还留着未读数据——`close()` 这时发 RST 而不是 FIN，客户端读不到已经
+    /// 写出去的应答，只看到 Connection reset。这条不靠 sleep 赌时序，所以是
+    /// 稳定复现；原来的 413 测试只是碰巧没踩到这条路径。
+    #[::core::prelude::v1::test]
+    fn http_oversized_body_gets_a_clean_413_while_still_uploading() {
+        let (port, _) = tcp_server();
+        // 512 KiB：远超 32 KiB 上限，又在服务端的排空时限内（见 DRAIN_DEADLINE）。
+        let big = "x".repeat(512 * 1024);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("连接 TCP");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+
+        let head = format!(
+            "POST /v1/push HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            big.len()
+        );
+        stream.write_all(head.as_bytes()).expect("写头部");
+        stream.write_all(big.as_bytes()).expect("写体");
+        stream.flush().expect("flush");
+
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .expect("413 必须是可读的完整应答，不能是 Connection reset");
+        let text = String::from_utf8_lossy(&buf).to_string();
+        assert!(text.starts_with("HTTP/1.1 413"), "应答不完整：{text}");
+        assert!(text.contains("过大"), "413 要说清原因：{text}");
+    }
+
+    /// Host 闸也是提前应答：带大体的非本机请求同样要拿到完整的 403，
+    /// 而不是 Connection reset。
+    #[::core::prelude::v1::test]
+    fn http_non_local_host_with_a_large_body_gets_a_clean_403() {
+        let (port, _) = tcp_server();
+        let big = "x".repeat(512 * 1024);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("连接 TCP");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+
+        let head = format!(
+            "POST /v1/push HTTP/1.1\r\nHost: evil.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            big.len()
+        );
+        stream.write_all(head.as_bytes()).expect("写头部");
+        stream.write_all(big.as_bytes()).expect("写体");
+        stream.flush().expect("flush");
+
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .expect("403 必须是可读的完整应答，不能是 Connection reset");
+        let text = String::from_utf8_lossy(&buf).to_string();
+        assert!(text.starts_with("HTTP/1.1 403"), "应答不完整：{text}");
     }
 
     #[::core::prelude::v1::test]

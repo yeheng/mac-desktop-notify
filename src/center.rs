@@ -220,6 +220,9 @@ pub struct NotificationCenter {
     save_pending: bool,
     config_save_pending: bool,
     config_save_state: ConfigSaveState,
+    /// 镜像到系统通知中心的次数。测试专用，生产构建里不存在。
+    #[cfg(test)]
+    mirrored: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -267,6 +270,8 @@ impl NotificationCenter {
             save_pending: false,
             config_save_pending: false,
             config_save_state: ConfigSaveState::Idle,
+            #[cfg(test)]
+            mirrored: 0,
             _subscriptions: Vec::new(),
         };
         center.broadcast_unread();
@@ -318,6 +323,12 @@ impl NotificationCenter {
     /// 设置文件路径（面板底栏显示的就是它）。
     pub fn settings_path(&self) -> &Path {
         &self.settings_path
+    }
+
+    /// 镜像到系统通知中心的次数（测试专用）。
+    #[cfg(test)]
+    pub fn mirrored_count(&self) -> usize {
+        self.mirrored
     }
 
     /// 换一份配置：能立刻生效的当场生效，落盘的防抖后写回设置文件。
@@ -537,8 +548,9 @@ impl NotificationCenter {
     // ── 投递 / 上屏 / 退役 ──────────────────────────────────────────────
 
     fn deliver(&mut self, item: CardPayload, cx: &mut Context<Self>) -> PushOutcome {
+        // 没有脚本引擎：带 `script` 的推送永远等不到回填，落地前就改成失败卡。
+        let mut item = script_unavailable(item);
         // 分组顶替：同组旧消息（屏上与历史）先走，×N 累计继承。
-        let mut item = item;
         if let Some(key) = item.grouping_key().map(str::to_string) {
             let occurrences = self
                 .live
@@ -565,7 +577,7 @@ impl NotificationCenter {
         let withheld = self.is_silenced(cx.background_executor().now());
         // 系统通知中心镜像：卡片不上屏（或 always 档）时补发一条——卡片管呈现，
         // 系统通知管兜底。
-        if self.should_mirror_to_system(withheld) {
+        if self.should_mirror_to_system(&item, withheld) {
             self.mirror_to_system(&item, cx);
         }
         if withheld {
@@ -578,7 +590,12 @@ impl NotificationCenter {
         PushOutcome::Displayed
     }
 
-    fn should_mirror_to_system(&self, withheld: bool) -> bool {
+    /// 该不该镜像到系统通知中心。发送方的 `native` 是**每条覆盖**，压过应用设置：
+    /// `true` = 必镜像（哪怕卡片已经上屏），`false` = 绝不镜像；只有缺省才看档位。
+    fn should_mirror_to_system(&self, item: &CardPayload, withheld: bool) -> bool {
+        if let Some(native) = item.native {
+            return native;
+        }
         match self.config.system_notification_mode {
             SystemNotificationMode::Off => false,
             SystemNotificationMode::WhenHidden => withheld,
@@ -586,7 +603,13 @@ impl NotificationCenter {
         }
     }
 
-    fn mirror_to_system(&self, item: &CardPayload, cx: &mut App) {
+    fn mirror_to_system(&mut self, item: &CardPayload, cx: &mut App) {
+        // 测试平台把系统通知记在 platform 里，从这里够不着；留个计数让投递
+        // 路径的镜像行为可断言。生产构建里这个字段不存在。
+        #[cfg(test)]
+        {
+            self.mirrored += 1;
+        }
         let title = if item.title.is_empty() {
             "通知".to_owned()
         } else {
@@ -1259,6 +1282,25 @@ impl NotificationCenter {
 
 impl EventEmitter<()> for NotificationCenter {}
 
+/// 本版本没有脚本引擎（见模块头的差异 #3）：带 `script` 的推送不会被回填，
+/// 「⏳ 脚本生成中」这个占位标题也就永远等不到下文。落地前改成失败卡，
+/// 措辞与按钮路径一致。发送方的 group / tags / actions / 时限原样保留——
+/// 那些不依赖脚本，照常可用；发送方自己写的正文也不丢。
+fn script_unavailable(mut item: CardPayload) -> CardPayload {
+    let Some(name) = item.script.take() else {
+        return item;
+    };
+    let mut body =
+        format!("推送要求运行脚本 `{name}`，但本版本没有脚本引擎（Tauri 版用 bun 子进程）。");
+    if !item.body_markdown.trim().is_empty() {
+        body.push_str("\n\n");
+        body.push_str(&item.body_markdown);
+    }
+    item.title = "脚本未执行".to_owned();
+    item.body_markdown = body;
+    item
+}
+
 fn toast_screen_limit(window: &Window, cx: &App, margin: f32) -> f32 {
     let height = window
         .display(cx)
@@ -1543,6 +1585,75 @@ mod tests {
             assert!(until > now_secs() + 29.0 * 60.0);
             center.set_silence(None, cx);
             assert!(!center.is_silenced(now));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn native_field_overrides_the_mirror_setting(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            // 档位 Off：缺省不镜像，显式 true 必须镜像。
+            center.config.system_notification_mode = SystemNotificationMode::Off;
+            let mut explicit = item("explicit");
+            explicit.native = Some(true);
+            center.deliver(explicit, cx);
+            assert_eq!(
+                center.mirrored_count(),
+                1,
+                "native=true 在 Off 档也必须镜像"
+            );
+
+            let mut never = item("never");
+            never.native = Some(false);
+            center.deliver(never, cx);
+            assert_eq!(center.mirrored_count(), 1, "native=false 不能镜像");
+
+            center.deliver(item("default"), cx);
+            assert_eq!(center.mirrored_count(), 1, "缺省跟随设置：Off 档不镜像");
+
+            // 档位 Always：缺省镜像，显式 false 不镜像。
+            center.config.system_notification_mode = SystemNotificationMode::Always;
+            center.deliver(item("default-always"), cx);
+            assert_eq!(center.mirrored_count(), 2, "缺省跟随设置：Always 档镜像");
+
+            let mut never = item("never-always");
+            never.native = Some(false);
+            center.deliver(never, cx);
+            assert_eq!(center.mirrored_count(), 2, "native=false 压过 Always 档");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn script_push_lands_as_a_failure_card_not_a_pending_placeholder(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut scripted = item(&crate::validator::pending_title("deploy"));
+            scripted.script = Some("deploy".into());
+            scripted.body_markdown = "发送方自己写的正文".into();
+            scripted.group = Some("ci".into());
+            assert_eq!(center.deliver(scripted, cx), PushOutcome::Displayed);
+
+            let stored = &center.history()[0];
+            assert_eq!(stored.title, "脚本未执行", "占位标题不能留着骗人");
+            assert!(stored.body_markdown.contains("`deploy`"), "要说是哪个脚本");
+            assert!(
+                stored.body_markdown.contains("发送方自己写的正文"),
+                "发送方的正文不能丢"
+            );
+            assert!(stored.script.is_none(), "没跑过的脚本不能留在历史里");
+            assert_eq!(stored.group.as_deref(), Some("ci"), "分组照常生效");
+            assert!(
+                !center
+                    .history()
+                    .iter()
+                    .any(|c| c.title.contains("脚本生成中")),
+                "历史里不许再有永远填不上的占位卡"
+            );
+
+            // 没有 script 的推送一个字节都不该被改。
+            center.deliver(item("普通"), cx);
+            assert_eq!(center.history()[1].title, "普通");
+            assert_eq!(center.history()[1].body_markdown, "");
         });
     }
 

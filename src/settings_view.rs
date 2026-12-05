@@ -18,6 +18,7 @@ use gpui_kit::{
         },
         v_flex,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 
@@ -445,6 +446,7 @@ fn api_page(center: &Entity<NotificationCenter>) -> SettingPage {
             SettingGroup::new()
                 .title("本地接口")
                 .description("监听器在启动时绑定；改完这几项要重启应用才生效")
+                .item(SettingItem::render(|_, _, cx| listener_status(cx)))
                 .item(SettingItem::new(
                     "启用 HTTP",
                     switch_field(center, |c| c.http_enabled, |c, v| c.http_enabled = v),
@@ -491,6 +493,64 @@ fn api_page(center: &Entity<NotificationCenter>) -> SettingPage {
 }
 
 // ── 字段 ──────────────────────────────────────────────────────────────────
+
+/// 监听器的实际状态。监听在启动时就绑好了，运行期不会再变，所以直接读
+/// `api` 的全局快照：绑不上的原因、实际端口与 socket 路径都摆出来——
+/// 「没监听」和「监听在别处」不能看起来一样。
+fn listener_status(cx: &App) -> gpui_kit::Div {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let theme = cx.theme().clone();
+    let flags = crate::api::flags();
+    let http_ok = flags.http.load(SeqCst);
+    let socket_ok = flags.socket.load(SeqCst);
+    let http_error = flags.http_error.lock().unwrap().clone();
+    let socket_error = flags.socket_error.lock().unwrap().clone();
+    let socket_notice = flags.socket_notice.lock().unwrap().clone();
+    let port = crate::api::bound_http_port();
+    let socket_path = crate::api::bound_socket_path();
+
+    let line = |text: String, reason: Option<String>| {
+        // 没监听但也没有原因 = 配置里本来就关着：不该用报错色吓人。
+        let color = if reason.is_none() {
+            theme.muted_foreground
+        } else {
+            theme.danger
+        };
+        v_flex()
+            .gap_0p5()
+            .text_xs()
+            .text_color(color)
+            .child(text)
+            .when_some(reason, |this, reason| this.child(reason))
+    };
+
+    let http_text = match (http_ok, port) {
+        (true, Some(port)) => format!("HTTP：127.0.0.1:{port} 监听中"),
+        (true, None) => "HTTP：监听中".to_owned(),
+        (false, _) => "HTTP：未监听".to_owned(),
+    };
+    let socket_text = match (socket_ok, socket_path) {
+        (true, Some(path)) => format!("Unix socket：{path} 监听中"),
+        (true, None) => "Unix socket：监听中".to_owned(),
+        (false, _) => "Unix socket：未监听".to_owned(),
+    };
+
+    v_flex()
+        .w_full()
+        .gap_1()
+        .py_1()
+        .child(line(http_text, http_error))
+        .child(line(socket_text, socket_error))
+        .when_some(socket_notice, |this, notice| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(format!("注意：{notice}")),
+            )
+        })
+}
 
 /// 一次改动：改配置 → 交给 actor（当场生效 + 防抖落盘）→ 同步窗口尺寸。
 fn apply(center: &Entity<NotificationCenter>, edit: impl FnOnce(&mut Config), cx: &mut App) {

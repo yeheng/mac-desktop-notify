@@ -191,6 +191,18 @@ fn handle_open_urls(cx: &mut App, urls: Vec<String>) {
 }
 
 fn main() {
+    let config = Config::load();
+    // 共享 socket 是客户端契约路径：它活着就说明已经有一个通知中心在服务
+    // （本应用的另一个实例，或 Swift / Tauri 版）。再开一个只会得到一个
+    // 没有 API 的菜单栏僵尸——所以直接退出，不装托盘、不开窗口。
+    if config.socket_enabled && api::shared_socket_is_taken() {
+        eprintln!(
+            "[startup] {} 已被另一个通知中心占用，本实例不启动",
+            api::default_socket_path()
+        );
+        std::process::exit(0);
+    }
+
     // `on_open_urls` 的回调拿不到 App，先把 `run` 里拿到的 AsyncApp 存进去。
     let url_sink: std::rc::Rc<std::cell::RefCell<Option<AsyncApp>>> = Default::default();
     let app = gpui_kit::application()
@@ -217,7 +229,6 @@ fn main() {
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let config = Config::load();
         refresh_appearance(&config, None, cx);
 
         // 单 actor、单通道：API 线程、横幅、面板、时钟都从这里进。
@@ -241,6 +252,23 @@ fn main() {
         center::pump(cx, &center, requests);
         let bridge: Arc<dyn api::ApiBridge> = Arc::new(bridge);
         api::start(bridge, hub, &config);
+
+        // 监听器没按配置就位（端口被占、socket 让给了别人、路径被迫改道）——
+        // 客户端会打错门，必须出声。横幅窗口还没建，卡先活在 actor 里，
+        // 窗口 attach 时会补推。
+        let problems = api::listener_problems();
+        if !problems.is_empty() {
+            for problem in &problems {
+                eprintln!("[api] {problem}");
+            }
+            let card = model::CardPayload {
+                body_markdown: problems.join("\n\n"),
+                ..model::CardPayload::minimal("本地接口异常")
+            };
+            center.update(cx, |center, cx| {
+                center.handle_command(center::Command::Deliver(Box::new(card), None), cx)
+            });
+        }
 
         // 横幅窗口（先建：面板里的按钮可能立刻推卡）。
         let bounds =

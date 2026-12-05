@@ -16,11 +16,18 @@ Rust（Tauri 2）负责全部状态机与原生窗口手术，Vue 3 负责卡片
 
 ```bash
 cargo build          # 产物 target/debug/gpui-nc
-cargo test           # 94 个单测
+cargo test           # 106 个单测
 cargo run            # 启动：菜单栏托盘 + 横幅窗口 + 三通道 API
 ```
 
 托盘菜单只有三项：**历史记录**、**设置**、**退出**。应用是菜单栏 Accessory，不占 Dock。
+
+### 与 Tauri 版的协议差异
+
+- **没有脚本引擎**。`/v1/exec` 返回 `200` + `{"ok":false,"error":"bun 不可用…"}`；`script` 类动作被点击时推一条诊断通知；**带 `script` 的推送会被接受**（响应仍是 `displayed`），但落地即改成失败卡「脚本未执行」——不留「⏳ 脚本生成中」这种永远填不上的占位。发送方的 `group` / `tags` / `actions` / 时限与自带正文原样保留。
+- **`native` 是每条覆盖**：显式 `true` = 必镜像到系统通知中心（哪怕卡片已上屏），显式 `false` = 绝不镜像，缺省才跟随设置的档位。
+- **单实例**：启动前探测共享 socket（`MacDesktopNotify/api.sock`）。它已被占用（另一个实例，或 Swift / Tauri 版）时本实例直接退出，不装托盘、不开窗口。
+- **`/v1/status` 的 `listening`** 在既有 `http` / `unixSocket` 之外新增 `httpPort`、`socketPath`（实际绑上的端口与路径）、`httpError`、`socketError`、`socketNotice`（没按配置就位的原因；没有问题时为 `null`）。监听没就位时，启动后还会推一条「本地接口异常」卡片。
 
 ### 设置面板
 
