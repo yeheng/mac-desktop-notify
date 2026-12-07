@@ -54,6 +54,20 @@ fn civil_utc_days_from_civil(y: i32, m: i32, d: i32) -> i64 {
     era * 146097 + doe - 719468
 }
 
+/// 本地钟点 `HH:MM`。静默截止时间用它，不带日期。
+pub fn format_clock(epoch_secs: f64) -> String {
+    let (_, _, _, hour, minute) = civil_local(epoch_secs.floor() as i64);
+    format!("{hour:02}:{minute:02}")
+}
+
+/// 有截止时间就写钟点，否则只说还在静默。
+pub fn silence_label(until_epoch: Option<f64>) -> String {
+    match until_epoch {
+        Some(until) => format!("静默至 {}", format_clock(until)),
+        None => "静默中".into(),
+    }
+}
+
 pub fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -110,6 +124,18 @@ mod tests {
         );
         let last_year = format_timestamp((now - 400 * 86_400) as f64, now);
         assert!(last_year.starts_with("20"), "{last_year}");
+    }
+
+    #[test]
+    fn clock_matches_local_civil_time() {
+        let now = 1_700_000_000;
+        let (_, _, _, hour, minute) = civil_local(now);
+        assert_eq!(format_clock(now as f64), format!("{hour:02}:{minute:02}"));
+        assert_eq!(silence_label(None), "静默中");
+        assert_eq!(
+            silence_label(Some(now as f64)),
+            format!("静默至 {hour:02}:{minute:02}")
+        );
     }
 
     #[test]

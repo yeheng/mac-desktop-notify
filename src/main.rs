@@ -41,6 +41,8 @@ struct AppWindows {
     center: Entity<NotificationCenter>,
     /// 面板窗口关掉后句柄就失效了——`update` 会报 Err，那时再开新的。
     history_window: Option<AnyWindowHandle>,
+    /// 窗口根视图是 `Root`，不是 `HistoryView`。再次前置要靠这个实体取消清空确认。
+    history_view: Option<Entity<HistoryView>>,
     settings_window: Option<AnyWindowHandle>,
 }
 
@@ -104,25 +106,33 @@ fn open_history_window(cx: &mut App) {
     let Some(mut slot) = cx.try_global::<AppWindows>().cloned() else {
         return;
     };
-    if let Some(handle) = slot.history_window
-        && handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-    {
-        return;
+    if let Some(handle) = slot.history_window {
+        let view = slot.history_view.clone();
+        let activated = handle
+            .update(cx, |_, window, cx| {
+                if let Some(view) = view {
+                    view.update(cx, |view, cx| view.disarm_clear(cx));
+                }
+                window.activate_window();
+            })
+            .is_ok();
+        if activated {
+            return;
+        }
     }
     let center = slot.center.clone();
     let window_size = {
         let settings = slot.center.read(cx).config.history_window.clone();
         size(px(settings.width), px(settings.height))
     };
-    let (handle, _) = gpui_kit::open_window(
+    let (handle, view) = gpui_kit::open_window(
         history_window_options(primary_visible_bounds(cx), window_size),
         cx,
         move |window, cx| cx.new(|cx| HistoryView::new(center, window, cx)),
     )
     .expect("failed to open history window");
     slot.history_window = Some(handle);
+    slot.history_view = Some(view);
     cx.set_global(slot);
 }
 
@@ -246,6 +256,7 @@ fn main() {
         cx.set_global(AppWindows {
             center: center.clone(),
             history_window: None,
+            history_view: None,
             settings_window: None,
         });
         let (bridge, requests) = Bridge::channel();

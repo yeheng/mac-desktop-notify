@@ -93,6 +93,11 @@ impl NotificationLog {
         self.contains(id) && self.read_ids.insert(id)
     }
 
+    /// 在册且已读才改回未读。不在册的 id 不动。
+    pub fn mark_unread(&mut self, id: Uuid) -> bool {
+        self.contains(id) && self.read_ids.remove(&id)
+    }
+
     /// 全部标已读。
     pub fn mark_all_read(&mut self) {
         let ids: Vec<Uuid> = self.history.iter().map(|m| m.id).collect();
@@ -190,5 +195,19 @@ mod tests {
         log.read_ids.insert(Uuid::from_u64_pair(99, 0));
         log.prune_read_state();
         assert_eq!(log.unread_count(), 1);
+    }
+
+    #[test]
+    fn mark_unread_only_flips_cards_still_in_the_log() {
+        let mut log = NotificationLog::default();
+        log.record(item(1, None));
+        let id = Uuid::from_u64_pair(1, 0);
+        assert!(log.mark_read(id));
+        assert!(!log.mark_read(id), "已经是已读");
+        assert!(log.mark_unread(id));
+        assert_eq!(log.unread_count(), 1);
+        assert!(!log.mark_unread(id), "已经是未读");
+        assert!(!log.mark_unread(Uuid::from_u64_pair(9, 0)));
+        assert!(!log.mark_read(Uuid::from_u64_pair(9, 0)));
     }
 }

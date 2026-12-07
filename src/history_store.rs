@@ -121,7 +121,9 @@ mod tests {
 
         let mut log = NotificationLog::default();
         log.record(item(1));
-        log.record(item(2));
+        let mut withheld = item(2);
+        withheld.withheld = true;
+        log.record(withheld);
         log.read_ids_mut().insert(Uuid::from_u64_pair(1, 0));
         store.save(&log).unwrap();
 
@@ -129,6 +131,8 @@ mod tests {
             HistoryLoadOutcome::Loaded(items, read) => {
                 assert_eq!(items.len(), 2);
                 assert_eq!(items[0].body_markdown, "**b**");
+                assert!(!items[0].withheld);
+                assert!(items[1].withheld, "未上屏标记要随历史一起落盘");
                 assert!(read.contains(&Uuid::from_u64_pair(1, 0)));
             }
             _ => panic!("expected loaded"),

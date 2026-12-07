@@ -22,6 +22,8 @@ cargo run            # 启动：菜单栏托盘 + 横幅窗口 + 三通道 API
 
 托盘菜单只有三项：**历史记录**、**设置**、**退出**。应用是菜单栏 Accessory，不占 Dock。
 
+历史面板是通知日志，不是编辑器。有记录时可以搜索标题、正文、分组和标签，按全部 / 未读 / 未上屏过滤，勾选后批量标已读、标未读或删除。点一行仍是打开链接并标已读。删除一条正在屏上的通知会同时收掉横幅。清空全部仍要再确认一次。
+
 ### 与 Tauri 版的协议差异
 
 - **没有脚本引擎**。`/v1/exec` 返回 `200` + `{"ok":false,"error":"bun 不可用…"}`；`script` 类动作被点击时推一条诊断通知；**带 `script` 的推送会被接受**（响应仍是 `displayed`），但落地即改成失败卡「脚本未执行」——不留「⏳ 脚本生成中」这种永远填不上的占位。发送方的 `group` / `tags` / `actions` / 时限与自带正文原样保留。
@@ -103,14 +105,15 @@ pnpm tauri build
 | POST | `/v1/push` | 推送 JSON（见下） | `{"outcome":"displayed"\|"withheld","id":"<uuid>"}` |
 | POST | `/v1/clear` | 可选 `{"group":"ci"}` | `{"ok":true}` |
 | POST | `/v1/exec` | `{"script":"ci","input":{…},"timeoutMs":10000}` | `{"ok":true\|false,"result":?,"error":?,"logs":[…]}` |
-| POST | `/v1/silence` | 可选 `{"minutes":60}` | `{"ok":true,"silenced":true,"until":<epoch秒>}` |
+| POST | `/v1/silence` | 可选 `{"minutes":60}`；另可带 `group` 只静音一组 | `{"ok":true,"silenced":true,"until":<epoch秒>}`；带组时多一个 `group` |
 | DELETE | `/v1/silence` | — | `{"ok":true,"silenced":false}` |
 | GET | `/v1/history?limit=20` | — | `{"items":[…],"unreadCount":3}` |
-| GET | `/v1/status` | — | `{"unreadCount":3,"historyCount":50,"silenced":false,"pendingCount":0,"listening":{"unixSocket":true,"http":true}}` |
+| GET | `/v1/status` | — | `{"unreadCount":3,"historyCount":50,"silenced":false,"pendingCount":0,"groupSilence":[],"listening":{"unixSocket":true,"http":true}}` |
 
 错误形状统一 `{"error":"原因"}`，校验失败额外带 `{"field":"title"}`。状态码：`400` 非法请求、`403` 非本机 Host/Origin、`404` 未知路径、`405` 已知路径错方法、`413` 请求体超限（> 32 KiB）、`503` 连接数达上限。
 
-- **静默**：`minutes` 缺省 = 60；`≤ 0` = 解除静默；上限 1440 分钟。
+- **静默**：`minutes` 缺省 = 60；`≤ 0` = 解除静默；上限 1440 分钟。带 `group` 时同一套规则只作用于这一组，不改全局租约；trim 后为空是 `400`。`DELETE /v1/silence` 仍只解除全局。组租约不进设置文件，进程退出即消失。静默拦下的历史条目带 `withheld: true`。
+- **status** 的 `groupSilence` 是未到期的组租约，`[{group, until}]`，按组名排序。
 - **exec**：脚本失败也是 `200`，错误在载荷的 `error` 里。`timeoutMs` 缺省 10000，钳制到 100…10000。
 - **history**：`limit` 缺省 20，钳制到 1…50；返回**最新**若干条（后缀）。
 - **clear**：无体/空体 = 清全部；有体必须能解析——坏 JSON 报 `400`，**绝不**悄悄清全部。

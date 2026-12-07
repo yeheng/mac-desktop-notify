@@ -265,6 +265,7 @@ struct ClearDto {
 #[serde(rename_all = "camelCase")]
 struct SilenceDto {
     minutes: Option<i64>,
+    group: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -307,18 +308,67 @@ fn now_epoch() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// 静默管线（HTTP POST 与 WS silence 帧共用）。返回 (silenced, until)。
-fn apply_silence(bridge: &Arc<dyn ApiBridge>, minutes: Option<i64>) -> (bool, Option<f64>) {
-    match resolve_silence(minutes) {
+struct SilenceApplied {
+    silenced: bool,
+    until: Option<f64>,
+    /// 有组时这次请求只动这一组，`silenced` 说的是该组租约。
+    group: Option<String>,
+}
+
+/// 静默管线（HTTP POST 与 WS silence 帧共用）。
+/// 无 `group` 时是全局租约；有组时只动那一组。空白组是 400，不会悄悄变成全局。
+fn apply_silence(
+    bridge: &Arc<dyn ApiBridge>,
+    minutes: Option<i64>,
+    group: Option<&str>,
+) -> Result<SilenceApplied, (u16, Value)> {
+    if let Some(raw) = group {
+        let Some(key) = validator::norm_group(Some(raw)) else {
+            return Err(validator::error(400, "group 为空", Some("group")));
+        };
+        return Ok(match resolve_silence(minutes) {
+            SilenceRequest::Resume => {
+                bridge.send(Command::SilenceGroup {
+                    group: key.clone(),
+                    minutes: None,
+                });
+                SilenceApplied {
+                    silenced: false,
+                    until: None,
+                    group: Some(key),
+                }
+            }
+            SilenceRequest::Silence(minutes) => {
+                bridge.send(Command::SilenceGroup {
+                    group: key.clone(),
+                    minutes: Some(minutes as f64),
+                });
+                SilenceApplied {
+                    silenced: true,
+                    until: Some(now_epoch() + minutes as f64 * 60.0),
+                    group: Some(key),
+                }
+            }
+        });
+    }
+    Ok(match resolve_silence(minutes) {
         SilenceRequest::Resume => {
             bridge.send(Command::Silence(None));
-            (false, None)
+            SilenceApplied {
+                silenced: false,
+                until: None,
+                group: None,
+            }
         }
-        SilenceRequest::Silence(m) => {
-            bridge.send(Command::Silence(Some(m as f64)));
-            (true, Some(now_epoch() + m as f64 * 60.0))
+        SilenceRequest::Silence(minutes) => {
+            bridge.send(Command::Silence(Some(minutes as f64)));
+            SilenceApplied {
+                silenced: true,
+                until: Some(now_epoch() + minutes as f64 * 60.0),
+                group: None,
+            }
         }
-    }
+    })
 }
 
 /// 历史条目 wire 形状（Swift HistoryItemDTO）：body（不是 bodyMarkdown），
@@ -340,6 +390,7 @@ pub struct HistoryItemDto {
     pub read: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native: Option<bool>,
+    pub withheld: bool,
 }
 
 pub fn history_item_dto(item: &CardPayload, read: bool) -> HistoryItemDto {
@@ -355,6 +406,7 @@ pub fn history_item_dto(item: &CardPayload, read: bool) -> HistoryItemDto {
         tags: item.tags.clone(),
         read,
         native: item.native,
+        withheld: item.withheld,
     }
 }
 
@@ -427,17 +479,23 @@ pub fn route(
         }
         ("POST", "/v1/silence") => {
             // 无体/空体 = 一小时（菜单项同款默认）；有体必须解析。
-            let minutes = match body.filter(|b| !b.is_empty()) {
-                None => None,
+            let (minutes, group) = match body.filter(|b| !b.is_empty()) {
+                None => (None, None),
                 Some(raw) => match serde_json::from_slice::<SilenceDto>(raw) {
-                    Ok(dto) => dto.minutes,
+                    Ok(dto) => (dto.minutes, dto.group),
                     Err(_) => return validator::error(400, "请求体不是合法 JSON", None),
                 },
             };
-            let (silenced, until) = apply_silence(bridge, minutes);
-            let mut v = json!({"ok": true, "silenced": silenced});
-            if let Some(until) = until {
+            let applied = match apply_silence(bridge, minutes, group.as_deref()) {
+                Ok(applied) => applied,
+                Err(error) => return error,
+            };
+            let mut v = json!({"ok": true, "silenced": applied.silenced});
+            if let Some(until) = applied.until {
                 v["until"] = until.into();
+            }
+            if let Some(group) = applied.group {
+                v["group"] = group.into();
             }
             (200, v)
         }
@@ -472,7 +530,18 @@ pub fn route(
             };
             let read: std::collections::HashSet<uuid::Uuid> = read_ids.into_iter().collect();
             let unread_count = items.iter().filter(|i| !read.contains(&i.id)).count();
-            let silenced = bridge.status().is_some_and(|s| s.silenced);
+            let snapshot = bridge.status();
+            let silenced = snapshot.as_ref().is_some_and(|status| status.silenced);
+            let group_silence = snapshot
+                .as_ref()
+                .map(|status| {
+                    status
+                        .group_silence
+                        .iter()
+                        .map(|row| json!({"group": row.group, "until": row.until}))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             (
                 200,
                 json!({
@@ -481,6 +550,7 @@ pub fn route(
                     "silenced": silenced,
                     // v4 删了待显示队列，但字段保留恒 0（不破坏既有客户端）。
                     "pendingCount": 0,
+                    "groupSilence": group_silence,
                     "listening": listening_snapshot(),
                 }),
             )
@@ -569,13 +639,21 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
                 Err((_, e)) => ws_result_error(ref_id, e["error"].as_str().unwrap_or("非法推送")),
             }
         }
-        "silence" => {
-            let (silenced, until) = apply_silence(bridge, cmd.minutes);
-            let mut v = ws_result(ref_id, true);
-            // until 显式 null（Swift result .object 里 .null 不省略）。
-            v["result"] = json!({"silenced": silenced, "until": until});
-            v
-        }
+        "silence" => match apply_silence(bridge, cmd.minutes, cmd.group.as_deref()) {
+            Ok(applied) => {
+                let mut v = ws_result(ref_id, true);
+                // until 显式 null（Swift result .object 里 .null 不省略）。
+                let mut result = json!({"silenced": applied.silenced, "until": applied.until});
+                if let Some(group) = applied.group {
+                    result["group"] = group.into();
+                }
+                v["result"] = result;
+                v
+            }
+            Err((_, error)) => {
+                ws_result_error(ref_id, error["error"].as_str().unwrap_or("非法静默"))
+            }
+        },
         "clear" => {
             bridge.send(Command::Clear(validator::norm_group(cmd.group.as_deref())));
             ws_result(ref_id, true)
@@ -1063,6 +1141,7 @@ mod tests {
         items: Mutex<Vec<CardPayload>>,
         read: Mutex<HashSet<uuid::Uuid>>,
         events: Mutex<Vec<String>>,
+        group_silence: Mutex<Vec<crate::center::GroupSilence>>,
     }
 
     impl FakeBridge {
@@ -1083,6 +1162,13 @@ mod tests {
                 Command::Clear(Some(key)) => format!("clear-group:{key}"),
                 Command::Silence(None) => "resume".into(),
                 Command::Silence(Some(m)) => format!("silence:{m}"),
+                Command::SilenceGroup { group, minutes: None } => {
+                    format!("silence-group-resume:{group}")
+                }
+                Command::SilenceGroup {
+                    group,
+                    minutes: Some(minutes),
+                } => format!("silence-group:{group}:{minutes}"),
                 _ => "other".into(),
             };
             self.events.lock().unwrap().push(label);
@@ -1096,6 +1182,7 @@ mod tests {
                 history_count: count,
                 silenced: false,
                 silenced_until: None,
+                group_silence: self.group_silence.lock().unwrap().clone(),
             })
         }
 
@@ -1255,6 +1342,89 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn group_silence_is_a_separate_lease() {
+        let b = bridge();
+        let d = as_dyn(&b);
+        let (status, v) = route(
+            &d,
+            "POST",
+            "/v1/silence",
+            &HashMap::new(),
+            Some(br#"{"group":"ci","minutes":30}"#),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["silenced"], true);
+        assert_eq!(v["group"], "ci");
+        assert!(v["until"].as_f64().is_some());
+        assert_eq!(b.events(), vec!["silence-group:ci:30"]);
+
+        let (status, v) = route(
+            &d,
+            "POST",
+            "/v1/silence",
+            &HashMap::new(),
+            Some(br#"{"group":"  ","minutes":30}"#),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(v["field"], "group");
+        assert_eq!(b.events(), vec!["silence-group:ci:30"]);
+
+        let (status, v) = route(
+            &d,
+            "POST",
+            "/v1/silence",
+            &HashMap::new(),
+            Some(br#"{"group":"ci","minutes":0}"#),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(v["silenced"], false);
+        assert_eq!(v["group"], "ci");
+        assert!(v.get("until").is_none());
+        assert_eq!(
+            b.events(),
+            vec!["silence-group:ci:30", "silence-group-resume:ci"]
+        );
+
+        let (status, _) = route(
+            &d,
+            "POST",
+            "/v1/silence",
+            &HashMap::new(),
+            Some(br#"{"group":"ci","minutes":10000}"#),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(b.events().last().unwrap(), "silence-group:ci:1440");
+
+        let v = handle_ws_command(&d, r#"{"op":"silence","group":"mail"}"#);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["result"]["group"], "mail");
+        assert_eq!(v["result"]["silenced"], true);
+        assert_eq!(b.events().last().unwrap(), "silence-group:mail:60");
+
+        let v = handle_ws_command(&d, r#"{"op":"silence","group":""}"#);
+        assert_eq!(v["ok"], false);
+        assert_eq!(b.events().last().unwrap(), "silence-group:mail:60");
+    }
+
+    #[::core::prelude::v1::test]
+    fn status_reports_group_silence() {
+        let b = bridge();
+        b.group_silence
+            .lock()
+            .unwrap()
+            .push(crate::center::GroupSilence {
+                group: "ci".into(),
+                until: 10.0,
+            });
+        let d = as_dyn(&b);
+        let (status, v) = route(&d, "GET", "/v1/status", &HashMap::new(), None);
+        assert_eq!(status, 200);
+        assert_eq!(v["groupSilence"][0]["group"], "ci");
+        assert_eq!(v["groupSilence"][0]["until"], 10.0);
+    }
+
+    #[::core::prelude::v1::test]
     fn history_suffix_limit_and_wire_shape() {
         let b = bridge();
         let mut first_id = None;
@@ -1291,6 +1461,10 @@ mod tests {
         assert_eq!(v["urgency"], "critical");
         assert_eq!(v["native"], true);
         assert_eq!(v["read"], true);
+        assert_eq!(v["withheld"], false);
+        card.withheld = true;
+        let v = serde_json::to_value(history_item_dto(&card, false)).unwrap();
+        assert_eq!(v["withheld"], true);
     }
 
     #[::core::prelude::v1::test]
@@ -1301,6 +1475,7 @@ mod tests {
         let (status, v) = route(&d, "GET", "/v1/status", &HashMap::new(), None);
         assert_eq!(status, 200);
         assert_eq!(v["pendingCount"], 0);
+        assert_eq!(v["groupSilence"], json!([]));
         assert_eq!(v["historyCount"], 1);
         assert_eq!(v["unreadCount"], 1);
         assert!(v["listening"].is_object());
@@ -1510,6 +1685,13 @@ mod wire_tests {
                 Command::Clear(Some(key)) => format!("clear-group:{key}"),
                 Command::Silence(None) => "resume".into(),
                 Command::Silence(Some(m)) => format!("silence:{m}"),
+                Command::SilenceGroup { group, minutes: None } => {
+                    format!("silence-group-resume:{group}")
+                }
+                Command::SilenceGroup {
+                    group,
+                    minutes: Some(minutes),
+                } => format!("silence-group:{group}:{minutes}"),
                 _ => "other".into(),
             };
             self.events.lock().unwrap().push(label);
@@ -1521,6 +1703,7 @@ mod wire_tests {
                 history_count: self.items.lock().unwrap().len(),
                 silenced: false,
                 silenced_until: None,
+                group_silence: Vec::new(),
             })
         }
 

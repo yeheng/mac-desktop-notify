@@ -243,8 +243,9 @@ fn de_actions<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<NotificationAction
         .collect())
 }
 
-/// 一条消息。`read` 只服务于 history 持久化与 `/v1/history` 的 read 标志，
-/// 不是推送字段。
+/// 一条消息。`read` 与 `withheld` 都不是推送字段。
+/// `read` 只服务于历史；`withheld` 由中心在静默闸门之后写入，
+/// 发送方 JSON 里的同名字段会被入口清掉。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardPayload {
@@ -278,6 +279,9 @@ pub struct CardPayload {
     pub occurrences: usize,
     #[serde(default)]
     pub native: Option<bool>,
+    /// 静默闸门拦下、只入历史。旧快照缺这个字段时是 false。
+    #[serde(default)]
+    pub withheld: bool,
 }
 
 fn one() -> usize {
@@ -318,6 +322,7 @@ impl CardPayload {
             script: None,
             occurrences: 1,
             native: None,
+            withheld: false,
         }
     }
 }
@@ -392,6 +397,7 @@ mod tests {
             script: None,
             occurrences: 2,
             native: None,
+            withheld: true,
         };
         let bytes = serde_json::to_vec(&vec![item.clone()]).unwrap();
         let loaded: Vec<CardPayload> = serde_json::from_slice(&bytes).unwrap();
@@ -400,6 +406,7 @@ mod tests {
         assert_eq!(loaded[0].urgency, Urgency::Critical);
         assert!(loaded[0].read);
         assert_eq!(loaded[0].occurrences, 2);
+        assert!(loaded[0].withheld);
         assert_eq!(loaded[0].actions[2].options[0].value, "prod");
 
         // 宽容解码：缺字段的旧快照照常加载，kindless 按钮只丢自己。
@@ -410,6 +417,7 @@ mod tests {
         .unwrap();
         assert_eq!(loaded[0].actions.len(), 1);
         assert_eq!(loaded[0].actions[0].label, "live");
+        assert!(!loaded[0].withheld, "旧快照没有 withheld，不能变成未上屏");
     }
 
     #[test]

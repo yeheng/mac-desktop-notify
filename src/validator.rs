@@ -308,6 +308,7 @@ pub fn validate(body: &[u8]) -> Result<CardPayload, (u16, Value)> {
         script: push.script,
         occurrences: 1,
         native: norm_native(push.native.as_ref()),
+        withheld: false,
     })
 }
 
@@ -340,6 +341,12 @@ mod tests {
         assert_eq!(item.group.as_deref(), Some("build"));
         assert_eq!(item.tags, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(item.body_markdown, "###### Hi");
+    }
+
+    #[test]
+    fn withheld_on_the_push_body_is_ignored() {
+        let item = validate_json(json!({"title":"t","withheld":true})).unwrap();
+        assert!(!item.withheld);
     }
 
     #[test]

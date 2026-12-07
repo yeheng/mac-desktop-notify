@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use uuid::Uuid;
 
-use crate::center::NotificationCenter;
+use crate::center::{Command, NotificationCenter};
 use crate::model::{
     ActionKind, ActionOption, CardPayload, NotificationAction, StatusLine, Urgency,
 };
@@ -34,6 +34,8 @@ const ACTION_MIN_HEIGHT: f32 = 62.0;
 const COMMENT_ROW: f32 = 40.0;
 /// 下拉选项行。选项按钮走 content 槽，卡片因此高一行。
 pub const OPTION_ROW: f32 = 36.0;
+/// critical 的「稍后」。系统按钮，不占发送方的动作槽，卡片因此再高一行。
+const LATER_ROW: f32 = 36.0;
 /// 菜单项的行高（组件库 popup-menu 的实测值）。
 pub const MENU_ITEM_HEIGHT: f32 = 26.0;
 /// 菜单的上下内边距。
@@ -143,6 +145,7 @@ pub fn toast_card_height(
     has_action: bool,
     commenting: bool,
     has_options: bool,
+    later: bool,
 ) -> f32 {
     let width = if has_action {
         CHARS_WITH_ACTION
@@ -162,6 +165,9 @@ pub fn toast_card_height(
     }
     if has_options {
         height += OPTION_ROW;
+    }
+    if later {
+        height += LATER_ROW;
     }
     height
 }
@@ -207,6 +213,22 @@ fn island_line(island: &StatusLine) -> Option<String> {
     } else {
         Some(parts.join(" "))
     }
+}
+
+/// 阻塞中的 critical 才有的系统按钮。点了立刻结束阻塞，改跑稍后倒计时。
+/// 不进入发送方的 `actions`，也不冒泡成一次「点卡片」。
+pub fn later_button(center: &WeakEntity<NotificationCenter>, card: Uuid) -> Button {
+    let center = center.clone();
+    Button::new(ElementId::NamedInteger("later".into(), 0))
+        .label("稍后")
+        .small()
+        .ghost()
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = center.update(cx, |center, cx| {
+                center.handle_command(Command::Snooze(card), cx)
+            });
+        })
 }
 
 /// 动作按钮：点了先截断冒泡（卡片本体的 on_click 是「点了就读/关闭」），
@@ -440,18 +462,23 @@ mod tests {
             kind: NotificationType::Info,
         };
         assert!(
-            toast_card_height(&tall, false, false, false)
-                > toast_card_height(&short, false, false, false)
+            toast_card_height(&tall, false, false, false, false)
+                > toast_card_height(&short, false, false, false, false)
         );
-        assert!(toast_card_height(&short, true, false, false) >= ACTION_MIN_HEIGHT);
+        assert!(toast_card_height(&short, true, false, false, false) >= ACTION_MIN_HEIGHT);
         assert!(
-            toast_card_height(&short, true, true, false)
-                >= toast_card_height(&short, true, false, false) + COMMENT_ROW
+            toast_card_height(&short, true, true, false, false)
+                >= toast_card_height(&short, true, false, false, false) + COMMENT_ROW
         );
         assert!(
-            toast_card_height(&short, false, false, true)
-                >= toast_card_height(&short, false, false, false) + OPTION_ROW,
+            toast_card_height(&short, false, false, true, false)
+                >= toast_card_height(&short, false, false, false, false) + OPTION_ROW,
             "带选项的卡片要多一行"
+        );
+        assert!(
+            toast_card_height(&short, false, false, false, true)
+                >= toast_card_height(&short, false, false, false, false) + LATER_ROW,
+            "稍后按钮要多一行"
         );
     }
 }

@@ -13,7 +13,7 @@
 //!    「只标已读不关闭」的中间态；
 //! 3. 没有脚本引擎：`script` 字段保证 wire 兼容，按钮点了会推一条诊断通知。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -25,6 +25,7 @@ use gpui_kit::{
         Theme, ThemeMode, WindowExt,
         input::{InputEvent, InputState},
         notification::Notification,
+        v_flex,
     },
     *,
 };
@@ -32,7 +33,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ack_store::{self, AckStore, NotificationAck};
-use crate::card::{CommentEntry, action_button, option_button, toast_card_height, toast_copy};
+use crate::card::{
+    CommentEntry, action_button, later_button, option_button, toast_card_height, toast_copy,
+};
 use crate::config::{Config, SystemNotificationMode, ThemeAppearance, ThemeSettings};
 use crate::dwell::{DwellPolicy, DwellTiming};
 use crate::history::NotificationLog;
@@ -86,9 +89,22 @@ pub enum Command {
     Clear(Option<String>),
     /// 分钟数；`None` 或 ≤ 0 = 解除静默。
     Silence(Option<f64>),
+    /// 一组的静默租约。`minutes` 为 `None` 或 ≤ 0 时解除该组。空白组被忽略。
+    /// 不改全局租约，也不写入设置文件。
+    SilenceGroup {
+        group: String,
+        minutes: Option<f64>,
+    },
+    /// 立刻结束一张阻塞卡的占屏，改跑稍后倒计时。已经有倒计时的卡不动。
+    Snooze(Uuid),
     /// 点击一条消息（横幅本体 / 历史行）：有 clickUrl 打开，并标已读。
     Tap(Uuid),
-    RemoveHistory(Uuid),
+    /// 从历史删掉这些 id。还在屏上的横幅一并收掉，不标已读。
+    RemoveHistory(Vec<Uuid>),
+    /// 标已读，不打开链接，也不收横幅。
+    MarkRead(Vec<Uuid>),
+    /// 改回未读。不在册的 id 忽略。
+    MarkUnread(Vec<Uuid>),
     MarkAllRead,
     ClearHistory,
     ToggleSilence,
@@ -107,13 +123,22 @@ pub struct HistorySnapshot {
     pub read_ids: Vec<Uuid>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// 一组静默租约的对外形状。`until` 是 Unix 秒。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupSilence {
+    pub group: String,
+    pub until: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct StatusSnapshot {
     pub unread_count: usize,
     pub history_count: usize,
     pub silenced: bool,
     /// 静默到期的 Unix 秒（定时静默才有）。
     pub silenced_until: Option<f64>,
+    /// 仍未到期的按组租约，按组名排序。
+    pub group_silence: Vec<GroupSilence>,
 }
 
 /// 设置文件落盘的状态。设置面板用它显示「已保存 / 保存失败」。
@@ -207,6 +232,8 @@ pub struct NotificationCenter {
     live: Vec<LiveCard>,
     stack_hovered: bool,
     silenced_until: Option<Instant>,
+    /// 按组的静默租约。运行时状态，进程退出即消失，不进 settings.json。
+    group_silence: BTreeMap<String, Instant>,
     timing: DwellTiming,
     /// 横幅窗口（Root 包着 `ToastRoot`，所以这里只拿 Any 句柄）。
     toast_window: Option<AnyWindowHandle>,
@@ -259,6 +286,7 @@ impl NotificationCenter {
             live: Vec::new(),
             stack_hovered: false,
             silenced_until: None,
+            group_silence: BTreeMap::new(),
             timing,
             toast_window: None,
             toast_height: None,
@@ -303,6 +331,11 @@ impl NotificationCenter {
     /// 静默 = 环境播种的永久静默 或 未到期的定时静默。
     pub fn is_silenced(&self, now: Instant) -> bool {
         self.config.silenced || self.silenced_until.is_some_and(|t| t > now)
+    }
+
+    /// 这一组的租约还在。过期的条目留到时钟清掉，判定本身看时刻。
+    pub fn is_group_silenced(&self, key: &str, now: Instant) -> bool {
+        self.group_silence.get(key).is_some_and(|t| *t > now)
     }
 
     pub fn silenced_until_epoch(&self, now: Instant) -> Option<f64> {
@@ -448,11 +481,13 @@ impl NotificationCenter {
                     .is_some_and(|action| !action.options.is_empty());
                 // 带选项的动作不占右侧的 action 槽——它变成 content 槽里的下拉。
                 let has_action = !options && !card.item.actions.is_empty();
+                let later = card.item.urgency == Urgency::Critical;
                 toast_card_height(
                     &toast_copy(&card.item, self.config.toast.body_max_lines),
                     has_action,
                     commenting,
                     options,
+                    later,
                 )
             })
             .collect()
@@ -486,7 +521,19 @@ impl NotificationCenter {
             history_count: self.log.history().len(),
             silenced: self.is_silenced(now),
             silenced_until: self.silenced_until_epoch(now),
+            group_silence: self.group_silence_snapshot(now),
         }
+    }
+
+    fn group_silence_snapshot(&self, now: Instant) -> Vec<GroupSilence> {
+        self.group_silence
+            .iter()
+            .filter(|(_, until)| **until > now)
+            .map(|(group, until)| GroupSilence {
+                group: group.clone(),
+                until: now_secs() + until.saturating_duration_since(now).as_secs_f64(),
+            })
+            .collect()
     }
 
     // ── 入口 ────────────────────────────────────────────────────────────
@@ -514,6 +561,8 @@ impl NotificationCenter {
             Command::Clear(group) => self.clear(group, cx),
             Command::ClearHistory => self.clear(None, cx),
             Command::Silence(minutes) => self.set_silence(minutes, cx),
+            Command::SilenceGroup { group, minutes } => self.set_group_silence(group, minutes, cx),
+            Command::Snooze(id) => self.snooze(id, cx),
             Command::ToggleSilence => {
                 if self.is_silenced(cx.background_executor().now()) {
                     self.set_silence(None, cx);
@@ -522,11 +571,9 @@ impl NotificationCenter {
                 }
             }
             Command::Tap(id) => self.tap(id, cx),
-            Command::RemoveHistory(id) => {
-                if self.log.remove(id).is_some() {
-                    self.after_history_change(cx);
-                }
-            }
+            Command::RemoveHistory(ids) => self.remove_history(&ids, cx),
+            Command::MarkRead(ids) => self.set_read(&ids, true, cx),
+            Command::MarkUnread(ids) => self.set_read(&ids, false, cx),
             Command::MarkAllRead => {
                 self.log.mark_all_read();
                 self.after_history_change(cx);
@@ -550,6 +597,8 @@ impl NotificationCenter {
     fn deliver(&mut self, item: CardPayload, cx: &mut Context<Self>) -> PushOutcome {
         // 没有脚本引擎：带 `script` 的推送永远等不到回填，落地前就改成失败卡。
         let mut item = script_unavailable(item);
+        // 发送方带的 withheld 不作数。闸门判定之后才写。
+        item.withheld = false;
         // 分组顶替：同组旧消息（屏上与历史）先走，×N 累计继承。
         if let Some(key) = item.grouping_key().map(str::to_string) {
             let occurrences = self
@@ -572,9 +621,14 @@ impl NotificationCenter {
             item.occurrences = occurrences;
         }
 
+        let now = cx.background_executor().now();
+        let withheld = self.is_silenced(now)
+            || item
+                .grouping_key()
+                .is_some_and(|key| self.is_group_silenced(key, now));
+        item.withheld = withheld;
         self.log.record(item.clone());
 
-        let withheld = self.is_silenced(cx.background_executor().now());
         // 系统通知中心镜像：卡片不上屏（或 always 档）时补发一条——卡片管呈现，
         // 系统通知管兜底。
         if self.should_mirror_to_system(&item, withheld) {
@@ -690,35 +744,38 @@ impl NotificationCenter {
         // 槽放输入行；带选项的动作也用它放下拉。批注草稿开着时，content
         // 槽让位给输入行——选项已经跟着草稿走了。
         let wants_comment = first.is_some_and(|action| action.wants_comment);
-        if wants_comment || !options.is_empty() {
+        let later = item.urgency == Urgency::Critical;
+        if wants_comment || !options.is_empty() || later {
             let center = weak.clone();
             let label = first.map(|action| action.label.clone()).unwrap_or_default();
             note = note.content(move |_, _, cx| {
                 let Some(actor) = center.upgrade() else {
                     return div().into_any_element();
                 };
+                let mut column = v_flex().gap_1();
                 if let Some(input) = actor.read(cx).comment_input_for(id) {
                     let option = actor.read(cx).comment_option_for(id).cloned();
-                    return CommentEntry {
+                    column = column.child(CommentEntry {
                         card: id,
                         input,
                         option,
                         center: center.clone(),
-                    }
-                    .into_any_element();
+                    });
+                } else if !options.is_empty() {
+                    // 底部锚点的横幅贴屏幕下沿，菜单往上开；顶部锚点的往下开，
+                    // 窗口会因此长高（见 option_menu_extra_height）。
+                    let bottom = actor.read(cx).config.position.is_bottom();
+                    let anchor = if bottom {
+                        Anchor::BottomRight
+                    } else {
+                        Anchor::TopRight
+                    };
+                    column = column.child(option_button(&center, id, 0, &label, &options, anchor));
                 }
-                if options.is_empty() {
-                    return div().into_any_element();
+                if later {
+                    column = column.child(later_button(&center, id));
                 }
-                // 底部锚点的横幅贴屏幕下沿，菜单往上开；顶部锚点的往下开，
-                // 窗口会因此长高（见 option_menu_extra_height）。
-                let bottom = actor.read(cx).config.position.is_bottom();
-                let anchor = if bottom {
-                    Anchor::BottomRight
-                } else {
-                    Anchor::TopRight
-                };
-                option_button(&center, id, 0, &label, &options, anchor)
+                column.into_any_element()
             });
         }
         let note = note
@@ -776,6 +833,38 @@ impl NotificationCenter {
         }
     }
 
+    fn remove_history(&mut self, ids: &[Uuid], cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut removed = false;
+        for id in ids {
+            if self.is_live(*id) {
+                self.retire(*id, false, cx);
+            }
+            if self.log.remove(*id).is_some() {
+                removed = true;
+            }
+        }
+        if removed {
+            self.after_history_change(cx);
+        }
+    }
+
+    fn set_read(&mut self, ids: &[Uuid], read: bool, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for id in ids {
+            changed |= if read {
+                self.log.mark_read(*id)
+            } else {
+                self.log.mark_unread(*id)
+            };
+        }
+        if changed {
+            self.after_history_change(cx);
+        }
+    }
+
     fn clear(&mut self, group: Option<String>, cx: &mut Context<Self>) {
         match group {
             None => {
@@ -807,6 +896,39 @@ impl NotificationCenter {
             .map(|m| cx.background_executor().now() + Duration::from_secs_f64(m * 60.0));
         self.start_ticker(cx);
         self.broadcast_unread();
+        cx.notify();
+    }
+
+    fn set_group_silence(&mut self, group: String, minutes: Option<f64>, cx: &mut Context<Self>) {
+        let Some(key) = crate::validator::norm_group(Some(group.as_str())) else {
+            return;
+        };
+        match minutes {
+            Some(minutes) if minutes > 0.0 => {
+                let until =
+                    cx.background_executor().now() + Duration::from_secs_f64(minutes * 60.0);
+                self.group_silence.insert(key, until);
+            }
+            _ => {
+                self.group_silence.remove(&key);
+            }
+        }
+        self.start_ticker(cx);
+        cx.notify();
+    }
+
+    /// 立刻把一张阻塞卡降成稍后倒计时。普通卡已经有预算，这里不动它。
+    pub fn snooze(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let timing = self.timing;
+        let Some(card) = self.live.iter_mut().find(|card| card.item.id == id) else {
+            return;
+        };
+        if card.policy.budget.is_some() {
+            return;
+        }
+        demote_live(card, now, timing);
+        self.start_ticker(cx);
         cx.notify();
     }
 
@@ -1067,6 +1189,7 @@ impl NotificationCenter {
 
     fn needs_clock(&self) -> bool {
         self.silenced_until.is_some()
+            || !self.group_silence.is_empty()
             || self.live.iter().any(|card| {
                 card.remaining.is_some() || card.age_out_at.is_some() || card.hold_until.is_some()
             })
@@ -1095,8 +1218,14 @@ impl NotificationCenter {
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         // 时钟来自执行器：测试里是假钟，可以拨快；生产里就是 Instant::now()。
         let now = cx.background_executor().now();
+        let mut silence_changed = false;
         if self.silenced_until.is_some_and(|t| t <= now) {
             self.silenced_until = None;
+            silence_changed = true;
+        }
+        let before = self.group_silence.len();
+        self.group_silence.retain(|_, until| *until > now);
+        if silence_changed || self.group_silence.len() != before {
             self.broadcast_unread();
             cx.notify();
         }
@@ -1107,12 +1236,7 @@ impl NotificationCenter {
         for card in &mut self.live {
             // 1. critical 老化：阻塞卡有了倒计时，动作随之挂住它。
             if card.age_out_at.is_some_and(|at| at <= now) {
-                let has_actions = !card.item.actions.is_empty();
-                card.policy = card.policy.demoted_to_snooze(has_actions, self.timing);
-                card.remaining = card.policy.budget;
-                card.deadline = None;
-                card.hold_until = card.policy.hold_release_after.map(|d| now + d);
-                card.age_out_at = None;
+                demote_live(card, now, self.timing);
             }
             // 2. 没人理会的动作 hold 到期释放。
             if card.hold_until.is_some_and(|t| t <= now) {
@@ -1281,6 +1405,19 @@ impl NotificationCenter {
 }
 
 impl EventEmitter<()> for NotificationCenter {}
+
+/// 阻塞卡变成稍后倒计时：还在屏上，只是不再占死屏幕。
+fn demote_live(card: &mut LiveCard, now: Instant, timing: DwellTiming) {
+    let has_actions = !card.item.actions.is_empty();
+    card.policy = card.policy.demoted_to_snooze(has_actions, timing);
+    card.remaining = card.policy.budget;
+    card.deadline = None;
+    card.hold_until = card
+        .policy
+        .hold_release_after
+        .map(|duration| now + duration);
+    card.age_out_at = None;
+}
 
 /// 本版本没有脚本引擎（见模块头的差异 #3）：带 `script` 的推送不会被回填，
 /// 「⏳ 脚本生成中」这个占位标题也就永远等不到下文。落地前改成失败卡，
@@ -1581,6 +1718,7 @@ mod tests {
             assert_eq!(center.deliver(item("quiet"), cx), PushOutcome::Withheld);
             assert!(center.live().is_empty());
             assert_eq!(center.history().len(), 1);
+            assert!(center.history()[0].withheld, "静默拦下的卡片要标成未上屏");
             let until = center.silenced_until_epoch(now).unwrap();
             assert!(until > now_secs() + 29.0 * 60.0);
             center.set_silence(None, cx);
@@ -1671,6 +1809,176 @@ mod tests {
             assert_eq!(center.history().len(), 1);
             assert_eq!(center.history()[0].occurrences, 2);
             assert_eq!(center.history()[0].title, "second");
+            assert_eq!(
+                crate::history_view::replacement_label(center.history()[0].occurrences).as_deref(),
+                Some("已顶替 1 条")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn blank_group_keeps_both_cards(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut first = item("a");
+            first.group = Some("   ".into());
+            center.deliver(first, cx);
+            let mut second = item("b");
+            second.group = Some(String::new());
+            center.deliver(second, cx);
+            assert_eq!(center.history().len(), 2);
+            assert!(center.history().iter().all(|card| {
+                crate::history_view::replacement_label(card.occurrences).is_none()
+            }));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sender_cannot_mark_a_card_withheld(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut spoofed = item("spoof");
+            spoofed.withheld = true;
+            assert_eq!(center.deliver(spoofed, cx), PushOutcome::Displayed);
+            assert!(!center.history()[0].withheld);
+            assert_eq!(center.live().len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn group_silence_withholds_only_that_group(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            center.handle_command(
+                Command::SilenceGroup {
+                    group: "ci".into(),
+                    minutes: Some(30.0),
+                },
+                cx,
+            );
+            let mut build = item("build");
+            build.group = Some("ci".into());
+            assert_eq!(center.deliver(build, cx), PushOutcome::Withheld);
+            assert!(center.history()[0].withheld);
+            assert!(center.live().is_empty());
+
+            let mut mail = item("mail");
+            mail.group = Some("mail".into());
+            assert_eq!(center.deliver(mail, cx), PushOutcome::Displayed);
+            assert!(!center.history()[1].withheld);
+            assert_eq!(center.live().len(), 1);
+
+            let now = cx.background_executor().now();
+            let leases = center.status(now).group_silence;
+            assert_eq!(leases.len(), 1);
+            assert_eq!(leases[0].group, "ci");
+
+            center.handle_command(
+                Command::SilenceGroup {
+                    group: "ci".into(),
+                    minutes: Some(0.0),
+                },
+                cx,
+            );
+            let mut again = item("build-2");
+            again.group = Some("ci".into());
+            assert_eq!(center.deliver(again, cx), PushOutcome::Displayed);
+
+            center.handle_command(
+                Command::SilenceGroup {
+                    group: "   ".into(),
+                    minutes: Some(30.0),
+                },
+                cx,
+            );
+            assert!(
+                center
+                    .status(cx.background_executor().now())
+                    .group_silence
+                    .is_empty()
+            );
+
+            center.set_silence(Some(10.0), cx);
+            assert_eq!(center.deliver(item("any"), cx), PushOutcome::Withheld);
+            assert!(center.history().last().unwrap().withheld);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn snooze_demotes_a_blocking_card_and_leaves_history(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let id = center.update(cx, |center, cx| {
+            let mut crit = item("crit");
+            crit.urgency = Urgency::Critical;
+            center.deliver(crit, cx);
+            assert_eq!(center.live()[0].remaining, None, "critical 一开始阻塞");
+            let id = center.live()[0].item.id;
+            center.snooze(id, cx);
+            assert_eq!(center.live()[0].remaining, Some(Duration::from_secs(300)));
+            assert!(center.live()[0].age_out_at.is_none());
+            assert_eq!(center.history().len(), 1);
+            assert_eq!(center.history()[0].id, id);
+            center.snooze(id, cx);
+            assert_eq!(
+                center.live()[0].remaining,
+                Some(Duration::from_secs(300)),
+                "已经在倒计时的卡不再被稍后重置"
+            );
+            center.snooze(Uuid::new_v4(), cx);
+            id
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        center.update(cx, |center, cx| {
+            center.tick(cx);
+            assert_eq!(center.live().len(), 1, "10 秒走不完 5 分钟预算");
+            assert_eq!(center.live()[0].item.id, id);
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_secs(300));
+        cx.run_until_parked();
+        center.update(cx, |center, cx| {
+            center.tick(cx);
+            assert!(center.live().is_empty(), "稍后预算结束就离屏");
+            assert_eq!(center.history().len(), 1, "离屏不删历史");
+            assert_eq!(center.history()[0].id, id);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn snooze_does_not_fire_the_sender_action(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut crit = item("crit");
+            crit.urgency = Urgency::Critical;
+            crit.actions = vec![NotificationAction {
+                label: "ok".into(),
+                kind: ActionKind::Url {
+                    url: "https://x.example".into(),
+                },
+                wants_comment: false,
+                options: Vec::new(),
+            }];
+            center.deliver(crit, cx);
+            let id = center.live()[0].item.id;
+            center.snooze(id, cx);
+            assert!(center.live()[0].hold_until.is_some());
+            assert_eq!(center.history().len(), 1, "稍后不是一次动作");
+            assert_eq!(center.history()[0].title, "crit");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn snooze_leaves_a_normal_card_on_its_own_budget(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            center.deliver(item("plain"), cx);
+            let id = center.live()[0].item.id;
+            let remaining = center.live()[0].remaining;
+            center.snooze(id, cx);
+            assert_eq!(center.live()[0].remaining, remaining);
+            assert_eq!(center.history().len(), 1);
         });
     }
 
@@ -1844,6 +2152,39 @@ mod tests {
             assert!(center.read_ids().contains(&second.id), "tap 标已读");
             assert_eq!(center.live().len(), 1, "tap 不退役（关闭由组件库完成）");
         });
+    }
+
+    #[gpui_kit::test]
+    fn remove_history_retires_a_live_card(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            center.deliver(item("live"), cx);
+            let id = center.history()[0].id;
+            center.handle_command(Command::RemoveHistory(vec![id]), cx);
+            assert!(center.live().is_empty(), "删历史要把屏上的横幅一起收掉");
+            assert!(center.history().is_empty());
+            center.handle_command(Command::RemoveHistory(vec![id]), cx);
+            center.handle_command(Command::RemoveHistory(vec![]), cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mark_read_leaves_the_card_up_and_does_not_open_its_url(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut card = item("link");
+            card.click_url = Some("https://example.test/a".into());
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.handle_command(Command::MarkRead(vec![id, Uuid::new_v4()]), cx);
+            assert!(center.read_ids().contains(&id));
+            assert_eq!(center.live().len(), 1, "标已读不收横幅");
+            assert_eq!(center.history().len(), 1);
+            center.handle_command(Command::MarkUnread(vec![id]), cx);
+            assert!(!center.read_ids().contains(&id));
+            assert_eq!(center.unread_count(), 1);
+        });
+        assert!(cx.opened_url().is_none(), "标已读不打开链接");
     }
 
     #[gpui_kit::test]
@@ -2065,6 +2406,136 @@ mod tests {
         .expect("window closed");
         center.update(cx, |center, _| {
             assert_eq!(center.live().len(), 1, "开菜单不该把卡片点掉");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clear_history_confirms_and_mark_read_does_not(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (center, _) = center_with_path(cx);
+        center.update(cx, |center, cx| {
+            center.deliver(item("a"), cx);
+            center.deliver(item("b"), cx);
+        });
+        let for_window = center.clone();
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| crate::history_view::HistoryView::new(for_window.clone(), window, cx))
+            })
+            .expect("open history window")
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("mark-all-read", cx);
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| {
+            assert_eq!(center.unread_count(), 0, "全部已读是一击");
+            assert_eq!(center.history().len(), 2, "已读不删历史");
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("clear-history", cx);
+            window.render_frame(cx);
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| {
+            assert_eq!(center.history().len(), 2, "第一次点清除不清空");
+        });
+
+        // 窗口根视图是 Root。再次前置走 open_window 交回来的 HistoryView 实体。
+        view.update(cx, |view, cx| view.disarm_clear(cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("clear-history", cx);
+            window.render_frame(cx);
+            window.click("cancel-clear", cx);
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| {
+            assert_eq!(center.history().len(), 2, "取消不清空");
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("clear-history", cx);
+            window.render_frame(cx);
+            window.click("confirm-clear", cx);
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| {
+            assert!(center.history().is_empty(), "确认后才清空");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn history_list_filters_and_deletes_the_selection(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let center = center(cx);
+        let (keep, drop_id) = center.update(cx, |center, cx| {
+            center.deliver(item("留下"), cx);
+            let keep = center.history()[0].id;
+            center.deliver(item("删掉"), cx);
+            let drop_id = center.history()[1].id;
+            center.handle_command(Command::MarkRead(vec![keep]), cx);
+            (keep, drop_id)
+        });
+        let for_window = center.clone();
+        let handle = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| crate::history_view::HistoryView::new(for_window.clone(), window, cx))
+            })
+            .expect("open history window")
+            .0
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("filter-unread", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("select-{keep}")))
+                    .is_none(),
+                "已读行离开未读筛选"
+            );
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("select-{drop_id}")))
+                    .is_some(),
+                "未读行还在"
+            );
+            window.click(SharedString::from(format!("select-{drop_id}")), cx);
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| {
+            assert!(
+                !center.read_ids().contains(&drop_id),
+                "勾选不是打开，也不标已读"
+            );
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("delete-selected", cx);
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| {
+            assert_eq!(center.history().len(), 1);
+            assert_eq!(center.history()[0].id, keep);
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("filter-all", cx);
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("mark-unread-{keep}")), cx);
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| {
+            assert!(!center.read_ids().contains(&keep), "行内按钮把已读改回来");
         });
     }
 
