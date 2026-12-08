@@ -2,10 +2,13 @@
 //! 头部有未读数、静默开关、全部已读、清除全部。列表可以搜索、按状态筛选、
 //! 勾选后改已读或删除。点一行仍是打开链接并标已读。
 //! 数据全部镜像自 actor（`cx.observe` 中心实体 → 重绘）。
-//! 面板自己只记清空确认、搜索、筛选和勾选。
+//! 面板自己只记清空确认、搜索、筛选、勾选和键盘光标。
+//! 方向键移动光标，回车等于点当前行，Delete 删除勾选或当前行，
+//! Esc 先取消清空确认、再取消勾选。搜索框有焦点时这些键不接管。
 
 use std::collections::HashSet;
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -94,6 +97,11 @@ pub struct HistoryView {
     selected: HashSet<Uuid>,
     /// 第一次点「清除」只进入确认，再点才清空。
     clear_armed: bool,
+    /// 可见列表里的下标，0 是最新的一行。勾选是另一套，不跟光标走。
+    cursor: usize,
+    /// 列表容器的焦点。键只在它或它的子节点上才到得了这里。
+    list_focus: FocusHandle,
+    list_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,19 +112,25 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&center, |this, center, cx| {
-            let ids: HashSet<Uuid> = center
-                .read(cx)
-                .history()
-                .iter()
-                .map(|item| item.id)
-                .collect();
+            let history = center.read(cx).history().to_vec();
+            let read = center.read(cx).read_ids().clone();
+            let query = this.query.read(cx).value().to_string();
+            let len = visible_history(&history, &read, this.filter, &query).len();
+            let ids: HashSet<Uuid> = history.iter().map(|item| item.id).collect();
             this.selected.retain(|id| ids.contains(id));
+            let before = this.cursor;
+            this.clamp_cursor(len);
+            if this.cursor != before {
+                this.list_scroll.scroll_to_item(this.cursor);
+            }
             cx.notify();
         });
         let query =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索标题、正文、分组或标签"));
-        let query_events = cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
+        let query_events = cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.cursor = 0;
+                this.list_scroll.scroll_to_item(0);
                 cx.notify();
             }
         });
@@ -125,14 +139,31 @@ impl HistoryView {
             let config = appearance_center.read(cx).config.clone();
             refresh_appearance(&config, Some(window), cx);
         });
+        let list_focus = cx.focus_handle();
+        // 没人持有焦点时，键只发给窗口根，列表上的监听器收不到。
+        // 打开面板就把焦点放在列表上，搜索框自己被点中之后会把焦点拿走。
+        window.focus(&list_focus, cx);
         Self {
             center,
             query,
             filter: HistoryFilter::All,
             selected: HashSet::new(),
             clear_armed: false,
+            cursor: 0,
+            list_focus,
+            list_scroll: ScrollHandle::new(),
             _subscriptions: vec![observe, query_events, appearance],
         }
+    }
+
+    /// 再次前置面板：取消还没确认的清空，并把键盘交回列表。
+    /// 搜索框正在输入时不抢焦点。
+    pub fn on_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.disarm_clear(cx);
+        if self.query.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        window.focus(&self.list_focus, cx);
     }
 
     /// 再次前置面板时取消还没确认的清空。
@@ -154,7 +185,103 @@ impl HistoryView {
             return;
         }
         self.filter = filter;
+        self.cursor = 0;
+        self.list_scroll.scroll_to_item(0);
         cx.notify();
+    }
+
+    fn visible_now(&self, cx: &App) -> Vec<CardPayload> {
+        let query = self.query.read(cx).value().to_string();
+        let center = self.center.read(cx);
+        visible_history(center.history(), center.read_ids(), self.filter, &query)
+    }
+
+    fn clamp_cursor(&mut self, len: usize) {
+        if len == 0 {
+            self.cursor = 0;
+        } else if self.cursor >= len {
+            self.cursor = len - 1;
+        }
+    }
+
+    fn set_cursor(&mut self, cursor: usize, cx: &mut Context<Self>) {
+        self.cursor = cursor;
+        self.list_scroll.scroll_to_item(cursor);
+        cx.notify();
+    }
+
+    /// 搜索框有焦点时什么都不做，方向键留给输入。
+    /// 回车只在列表自己持有焦点时等于点当前行：焦点在按钮上时，回车是那个按钮。
+    fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        if self.query.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let visible = self.visible_now(cx);
+        self.clamp_cursor(visible.len());
+        match key {
+            "up" => {
+                cx.stop_propagation();
+                self.set_cursor(self.cursor.saturating_sub(1), cx);
+            }
+            "down" => {
+                cx.stop_propagation();
+                let next = if visible.is_empty() {
+                    0
+                } else {
+                    (self.cursor + 1).min(visible.len() - 1)
+                };
+                self.set_cursor(next, cx);
+            }
+            "home" => {
+                cx.stop_propagation();
+                self.set_cursor(0, cx);
+            }
+            "end" => {
+                cx.stop_propagation();
+                self.set_cursor(visible.len().saturating_sub(1), cx);
+            }
+            "enter" => {
+                if !self.list_focus.is_focused(window) {
+                    return;
+                }
+                let Some(item) = visible.get(self.cursor) else {
+                    return;
+                };
+                cx.stop_propagation();
+                self.send(cx, Command::Tap(item.id));
+            }
+            "backspace" | "delete" => {
+                let ids = if !self.selected.is_empty() {
+                    self.selected.iter().copied().collect::<Vec<_>>()
+                } else if let Some(item) = visible.get(self.cursor) {
+                    vec![item.id]
+                } else {
+                    return;
+                };
+                cx.stop_propagation();
+                self.send(cx, Command::RemoveHistory(ids));
+            }
+            "escape" => {
+                if self.clear_armed {
+                    cx.stop_propagation();
+                    self.disarm_clear(cx);
+                } else if !self.selected.is_empty() {
+                    cx.stop_propagation();
+                    self.selected.clear();
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_search(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.query.focus_handle(cx), cx);
     }
 
     fn toggle_visible(&mut self, visible: &[Uuid], cx: &mut Context<Self>) {
@@ -430,12 +557,15 @@ impl HistoryView {
 
 impl Render for HistoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.query.read(cx).value().to_string();
-        let center = self.center.read(cx);
-        let items: Vec<CardPayload> = center.history().to_vec();
-        let read: HashSet<Uuid> = center.read_ids().iter().copied().collect();
-        let live_ids: HashSet<Uuid> = center.live().iter().map(|c| c.item.id).collect();
-        let visible = visible_history(&items, &read, self.filter, &query);
+        let (items, read, live_ids) = {
+            let center = self.center.read(cx);
+            let items = center.history().to_vec();
+            let read: HashSet<Uuid> = center.read_ids().iter().copied().collect();
+            let live_ids: HashSet<Uuid> = center.live().iter().map(|c| c.item.id).collect();
+            (items, read, live_ids)
+        };
+        let visible = self.visible_now(cx);
+        self.clamp_cursor(visible.len());
         let now = now_epoch();
         let view = cx.entity();
         let muted_foreground = cx.theme().muted_foreground;
@@ -478,11 +608,13 @@ impl Render for HistoryView {
                     .id("history-list")
                     .flex_1()
                     .overflow_y_scroll()
-                    .children(visible.iter().map(|item| HistoryRow {
+                    .track_scroll(&self.list_scroll)
+                    .children(visible.iter().enumerate().map(|(index, item)| HistoryRow {
                         item: item.clone(),
                         read: read.contains(&item.id),
                         live: live_ids.contains(&item.id),
                         selected: self.selected.contains(&item.id),
+                        current: index == self.cursor,
                         now,
                         center: self.center.clone(),
                         view: view.clone(),
@@ -499,6 +631,11 @@ impl Render for HistoryView {
 
         let theme = cx.theme();
         v_flex()
+            .id("history-panel")
+            .track_focus(&self.list_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_list_key(event, window, cx);
+            }))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -514,6 +651,7 @@ struct HistoryRow {
     read: bool,
     live: bool,
     selected: bool,
+    current: bool,
     now: i64,
     center: Entity<NotificationCenter>,
     view: Entity<HistoryView>,
@@ -529,6 +667,7 @@ impl RenderOnce for HistoryRow {
 
         let view = self.view.clone();
         let selected = self.selected;
+        let current = self.current;
         h_flex()
             .id(ElementId::Uuid(id))
             .group("")
@@ -539,7 +678,28 @@ impl RenderOnce for HistoryRow {
             .py_3()
             .border_b_1()
             .border_color(theme.border.opacity(0.5))
+            .when(current, |this| this.bg(theme.primary.opacity(0.12)))
             .cursor_pointer()
+            .child({
+                if current {
+                    div()
+                        .w(px(3.))
+                        .h(px(16.))
+                        .mt_1()
+                        .rounded_full()
+                        .bg(theme.primary)
+                        .id(SharedString::from(format!("history-cursor-{id}")))
+                        .test_support()
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(3.))
+                        .h(px(16.))
+                        .mt_1()
+                        .rounded_full()
+                        .into_any_element()
+                }
+            })
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 center_row.update(cx, |center, cx| center.handle_command(Command::Tap(id), cx));

@@ -14,6 +14,7 @@ mod history_store;
 mod history_view;
 mod hub;
 mod model;
+mod script;
 mod settings_view;
 mod timefmt;
 mod toast;
@@ -111,7 +112,7 @@ fn open_history_window(cx: &mut App) {
         let activated = handle
             .update(cx, |_, window, cx| {
                 if let Some(view) = view {
-                    view.update(cx, |view, cx| view.disarm_clear(cx));
+                    view.update(cx, |view, cx| view.on_shown(window, cx));
                 }
                 window.activate_window();
             })
@@ -243,6 +244,7 @@ fn main() {
 
         // 单 actor、单通道：API 线程、横幅、面板、时钟都从这里进。
         let hub = Arc::new(Hub::new());
+        let scripts = Arc::new(script::ScriptEngine::new(script::scripts_dir()));
         let store = history_store::NotificationHistoryStore::new(config::history_path());
         let center = cx.new(|cx| {
             NotificationCenter::new(
@@ -251,6 +253,7 @@ fn main() {
                 hub.clone(),
                 store,
                 config::settings_path(),
+                scripts.clone(),
             )
         });
         cx.set_global(AppWindows {
@@ -259,7 +262,8 @@ fn main() {
             history_view: None,
             settings_window: None,
         });
-        let (bridge, requests) = Bridge::channel();
+        let (bridge, requests) = Bridge::channel(scripts);
+        center.update(cx, |center, _| center.attach_bridge(bridge.clone()));
         center::pump(cx, &center, requests);
         let bridge: Arc<dyn api::ApiBridge> = Arc::new(bridge);
         api::start(bridge, hub, &config);

@@ -15,6 +15,8 @@ unicode-segmentation = "1"
 futures = "0.3"
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }
+rquickjs = "0.9"
+ureq = "2.12"
 
 [dev-dependencies]
 tempfile = "3"
@@ -25,6 +27,10 @@ raw-window-handle = "0.6"
 
 [profile.release]
 debug = true
+
+# 层叠几何留在折叠堆里：悬停不再把整列展开。改动在 vendor/gpui-base/src/toast.rs。
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }
 
 [lints.clippy]
 dbg_macro = "deny"

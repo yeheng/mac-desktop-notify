@@ -34,7 +34,8 @@ const ACTION_MIN_HEIGHT: f32 = 62.0;
 const COMMENT_ROW: f32 = 40.0;
 /// 下拉选项行。选项按钮走 content 槽，卡片因此高一行。
 pub const OPTION_ROW: f32 = 36.0;
-/// critical 的「稍后」。系统按钮，不占发送方的动作槽，卡片因此再高一行。
+/// critical 的「稍后」，以及有分组时的「静音此组」。两个都是系统按钮，
+/// 并排占 content 槽里的同一行，不各高一次。
 const LATER_ROW: f32 = 36.0;
 /// 菜单项的行高（组件库 popup-menu 的实测值）。
 pub const MENU_ITEM_HEIGHT: f32 = 26.0;
@@ -146,6 +147,7 @@ pub fn toast_card_height(
     commenting: bool,
     has_options: bool,
     later: bool,
+    group_silence: bool,
 ) -> f32 {
     let width = if has_action {
         CHARS_WITH_ACTION
@@ -166,7 +168,8 @@ pub fn toast_card_height(
     if has_options {
         height += OPTION_ROW;
     }
-    if later {
+    // 「稍后」和「静音此组」并排，有其中一个就多这一行，两个都有也不再加。
+    if later || group_silence {
         height += LATER_ROW;
     }
     height
@@ -213,6 +216,39 @@ fn island_line(island: &StatusLine) -> Option<String> {
     } else {
         Some(parts.join(" "))
     }
+}
+
+/// 横幅上的分组静音。和历史行的按钮是同一条命令：60 分钟租约，再点解除。
+/// 不写入设置，也不把这张还在屏上的卡片收掉。
+pub fn group_silence_button(
+    center: &WeakEntity<NotificationCenter>,
+    card: Uuid,
+    group: &str,
+    silenced: bool,
+) -> Button {
+    let center = center.clone();
+    let group = group.to_owned();
+    let minutes = if silenced { None } else { Some(60.0) };
+    Button::new(SharedString::from(format!("toast-silence-{card}")))
+        .label(if silenced {
+            "解除此组"
+        } else {
+            "静音此组"
+        })
+        .small()
+        .ghost()
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = center.update(cx, |center, cx| {
+                center.handle_command(
+                    Command::SilenceGroup {
+                        group: group.clone(),
+                        minutes,
+                    },
+                    cx,
+                );
+            });
+        })
 }
 
 /// 阻塞中的 critical 才有的系统按钮。点了立刻结束阻塞，改跑稍后倒计时。
@@ -462,23 +498,33 @@ mod tests {
             kind: NotificationType::Info,
         };
         assert!(
-            toast_card_height(&tall, false, false, false, false)
-                > toast_card_height(&short, false, false, false, false)
+            toast_card_height(&tall, false, false, false, false, false)
+                > toast_card_height(&short, false, false, false, false, false)
         );
-        assert!(toast_card_height(&short, true, false, false, false) >= ACTION_MIN_HEIGHT);
+        assert!(toast_card_height(&short, true, false, false, false, false) >= ACTION_MIN_HEIGHT);
         assert!(
-            toast_card_height(&short, true, true, false, false)
-                >= toast_card_height(&short, true, false, false, false) + COMMENT_ROW
+            toast_card_height(&short, true, true, false, false, false)
+                >= toast_card_height(&short, true, false, false, false, false) + COMMENT_ROW
         );
         assert!(
-            toast_card_height(&short, false, false, true, false)
-                >= toast_card_height(&short, false, false, false, false) + OPTION_ROW,
+            toast_card_height(&short, false, false, true, false, false)
+                >= toast_card_height(&short, false, false, false, false, false) + OPTION_ROW,
             "带选项的卡片要多一行"
         );
         assert!(
-            toast_card_height(&short, false, false, false, true)
-                >= toast_card_height(&short, false, false, false, false) + LATER_ROW,
+            toast_card_height(&short, false, false, false, true, false)
+                >= toast_card_height(&short, false, false, false, false, false) + LATER_ROW,
             "稍后按钮要多一行"
+        );
+        assert!(
+            toast_card_height(&short, false, false, false, false, true)
+                >= toast_card_height(&short, false, false, false, false, false) + LATER_ROW,
+            "分组静音要多一行"
+        );
+        assert_eq!(
+            toast_card_height(&short, false, false, false, true, true),
+            toast_card_height(&short, false, false, false, true, false),
+            "稍后和静音并排，不再多一行"
         );
     }
 }

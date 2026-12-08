@@ -9,7 +9,7 @@
 //!    「离开」，栈就会在指针还在时缩回去。
 
 use gpui_kit::base::Root;
-use gpui_kit::{component::ActiveTheme as _, *};
+use gpui_kit::*;
 
 use crate::center::{NotificationCenter, TOAST_HIDDEN_H, refresh_appearance};
 use crate::config::{ToastPosition, ToastSettings};
@@ -49,17 +49,6 @@ impl Render for ToastRoot {
 
         let enter = self.center.clone();
         let exit = self.center.clone();
-        let theme = cx.theme().clone();
-        eprintln!(
-            "[toast] viewport={:?} visual={:?} fully_visible={:?} margins_top={:?} hover={:?}",
-            window.viewport_size(),
-            window.visual_viewport_bounds(),
-            window.fully_visible_bounds(),
-            theme.notification.margins.top,
-            self.center
-                .upgrade()
-                .is_some_and(|c| c.read(cx).stack_hovered())
-        );
 
         div().size_full().child(
             canvas(
@@ -113,8 +102,8 @@ pub fn toast_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
 /// 横幅窗口的初始几何：贴主屏可见区（去掉菜单栏/Dock）的锚点角落，留 8px。
 ///
 /// gpui 不能编程移动窗口，高度只能从原点往下长。顶部锚点从隐藏线起步，
-/// 之后按 pending 卡片展开高度往下加。底部锚点一开始就用屏幕可见高，
-/// 否则缩高会让栈底上浮。
+/// 之后按层叠堆露出的高度往下加（最多三层，一条 peek）。底部锚点一开始
+/// 就用屏幕可见高，否则缩高会让栈底上浮。
 pub fn toast_window_bounds(
     position: ToastPosition,
     visible: Bounds<Pixels>,

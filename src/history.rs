@@ -104,6 +104,18 @@ impl NotificationLog {
         self.read_ids.extend(ids);
     }
 
+    /// 按 id 换掉内容，位置和已读标记不动。id 对不上或已不在册则不动。
+    pub fn replace(&mut self, id: Uuid, item: CardPayload) -> bool {
+        if item.id != id {
+            return false;
+        }
+        let Some(slot) = self.history.iter_mut().find(|message| message.id == id) else {
+            return false;
+        };
+        *slot = item;
+        true
+    }
+
     /// 移除单条并返回它。
     pub fn remove(&mut self, id: Uuid) -> Option<CardPayload> {
         let idx = self.history.iter().position(|m| m.id == id)?;

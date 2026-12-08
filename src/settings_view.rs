@@ -7,16 +7,20 @@
 //!
 //! 没碰过的字段不进文件：`Option` 字段保持 `None`，主题覆盖仍由组件库的
 //! 默认值兜底；面板只显示生效值，不擅自把默认值写死进文件。
+//! 字体从本机字体列表里选，颜色用色盘选。两项都有「跟随默认」，选它等于写回 `None`。
 
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, h_flex,
+        ActiveTheme as _, Colorize as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect},
+        h_flex,
         setting::{
             NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
             SettingsState,
         },
-        v_flex,
+        try_parse_color, v_flex,
     },
     prelude::FluentBuilder as _,
     *,
@@ -31,6 +35,10 @@ pub struct SettingsView {
     center: Entity<NotificationCenter>,
     /// 组件库自己的面板状态：当前页与搜索词。放在外面，才能跨次渲染保留。
     state: Entity<SettingsState>,
+    /// 本机字体族，打开面板时列一次。当前配置里有、列表里没有的名字另行补上。
+    font_names: Vec<String>,
+    /// 与 [`COLOR_FIELDS`] 对齐。色盘状态放在视图上，翻页和重绘都不丢。
+    color_pickers: Vec<Entity<ColorPickerState>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -48,10 +56,38 @@ impl SettingsView {
             refresh_appearance(&config, Some(window), cx);
         });
         let state = cx.new(|cx| SettingsState::new(window, cx));
+        let font_names = cx.text_system().all_font_names();
+        let mut subscriptions = vec![observe, appearance];
+        let mut color_pickers = Vec::with_capacity(COLOR_FIELDS.len());
+        for field in COLOR_FIELDS {
+            let parsed = {
+                let raw = (field.get)(&center.read(cx).config.theme.colors);
+                raw.as_deref().and_then(|text| try_parse_color(text).ok())
+            };
+            let picker = cx.new(|cx| {
+                let picker = ColorPickerState::new(window, cx);
+                match parsed {
+                    Some(color) => picker.default_value(color),
+                    None => picker,
+                }
+            });
+            let writer = center.clone();
+            let get = field.get;
+            let set = field.set;
+            subscriptions.push(
+                cx.subscribe(&picker, move |_, _, event: &ColorPickerEvent, cx| {
+                    let ColorPickerEvent::Change(color) = event;
+                    assign_color(&writer, get, set, color.map(|color| color.to_hex()), cx);
+                }),
+            );
+            color_pickers.push(picker);
+        }
         Self {
             center,
             state,
-            _subscriptions: vec![observe, appearance],
+            font_names,
+            color_pickers,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -93,7 +129,12 @@ impl Render for SettingsView {
                         .page(general_page(&center))
                         .page(toast_page(&center))
                         .page(timing_page(&center))
-                        .page(appearance_page(&center))
+                        .page(appearance_page(
+                            &center,
+                            &self.font_names,
+                            &self.color_pickers,
+                            cx,
+                        ))
                         .page(api_page(&center)),
                 ),
             )
@@ -278,7 +319,13 @@ fn timing_page(center: &Entity<NotificationCenter>) -> SettingPage {
     )
 }
 
-fn appearance_page(center: &Entity<NotificationCenter>) -> SettingPage {
+fn appearance_page(
+    center: &Entity<NotificationCenter>,
+    font_names: &[String],
+    color_pickers: &[Entity<ColorPickerState>],
+    cx: &App,
+) -> SettingPage {
+    let current_font = center.read(cx).config.theme.font_family.clone();
     let mut page = SettingPage::new("外观").icon(IconName::Palette).group(
         SettingGroup::new()
             .title("主题")
@@ -295,7 +342,13 @@ fn appearance_page(center: &Entity<NotificationCenter>) -> SettingPage {
                     },
                 ),
             ))
-            .item(SettingItem::new("字体", font_family_field(center)))
+            .item(
+                SettingItem::new(
+                    "字体",
+                    font_family_field(center, font_names, current_font.as_deref()),
+                )
+                .description("从本机已安装的字体里选。跟随默认用组件库的字体"),
+            )
             .item(SettingItem::new(
                 "字号",
                 theme_number_field(
@@ -328,113 +381,13 @@ fn appearance_page(center: &Entity<NotificationCenter>) -> SettingPage {
             )),
     );
 
-    page = page.group(
-        SettingGroup::new()
-            .title("配色")
-            .description("留空表示沿用组件库默认；非法颜色不会写进文件")
-            .item(color_item(
-                center,
-                "背景色",
-                |c| c.background.clone(),
-                |c, v| c.background = v,
-            ))
-            .item(color_item(
-                center,
-                "前景色",
-                |c| c.foreground.clone(),
-                |c, v| c.foreground = v,
-            ))
-            .item(color_item(
-                center,
-                "主色",
-                |c| c.primary.clone(),
-                |c, v| c.primary = v,
-            ))
-            .item(color_item(
-                center,
-                "主色前景",
-                |c| c.primary_foreground.clone(),
-                |c, v| c.primary_foreground = v,
-            ))
-            .item(color_item(
-                center,
-                "浮层色",
-                |c| c.popover.clone(),
-                |c, v| c.popover = v,
-            ))
-            .item(color_item(
-                center,
-                "浮层前景",
-                |c| c.popover_foreground.clone(),
-                |c, v| c.popover_foreground = v,
-            ))
-            .item(color_item(
-                center,
-                "弱化色",
-                |c| c.muted.clone(),
-                |c, v| c.muted = v,
-            ))
-            .item(color_item(
-                center,
-                "弱化前景",
-                |c| c.muted_foreground.clone(),
-                |c, v| c.muted_foreground = v,
-            ))
-            .item(color_item(
-                center,
-                "边框色",
-                |c| c.border.clone(),
-                |c, v| c.border = v,
-            ))
-            .item(color_item(
-                center,
-                "危险色",
-                |c| c.danger.clone(),
-                |c, v| c.danger = v,
-            ))
-            .item(color_item(
-                center,
-                "危险前景",
-                |c| c.danger_foreground.clone(),
-                |c, v| c.danger_foreground = v,
-            ))
-            .item(color_item(
-                center,
-                "信息色",
-                |c| c.info.clone(),
-                |c, v| c.info = v,
-            ))
-            .item(color_item(
-                center,
-                "信息前景",
-                |c| c.info_foreground.clone(),
-                |c, v| c.info_foreground = v,
-            ))
-            .item(color_item(
-                center,
-                "成功色",
-                |c| c.success.clone(),
-                |c, v| c.success = v,
-            ))
-            .item(color_item(
-                center,
-                "成功前景",
-                |c| c.success_foreground.clone(),
-                |c, v| c.success_foreground = v,
-            ))
-            .item(color_item(
-                center,
-                "警告色",
-                |c| c.warning.clone(),
-                |c, v| c.warning = v,
-            ))
-            .item(color_item(
-                center,
-                "警告前景",
-                |c| c.warning_foreground.clone(),
-                |c, v| c.warning_foreground = v,
-            )),
-    );
+    let mut colors = SettingGroup::new()
+        .title("配色")
+        .description("不选则沿用组件库默认。每一项的「默认」只清掉这一项");
+    for (field, picker) in COLOR_FIELDS.iter().zip(color_pickers.iter()) {
+        colors = colors.item(color_item(center, field, picker));
+    }
+    page = page.group(colors);
 
     page
 }
@@ -632,10 +585,15 @@ fn theme_number_field(
     )
 }
 
-fn font_family_field(center: &Entity<NotificationCenter>) -> SettingField<SharedString> {
+fn font_family_field(
+    center: &Entity<NotificationCenter>,
+    font_names: &[String],
+    current: Option<&str>,
+) -> SettingField<SharedString> {
     let reader = center.clone();
     let writer = center.clone();
-    SettingField::input(
+    SettingField::scrollable_dropdown(
+        font_menu_options(font_names, current),
         move |cx: &App| {
             SharedString::from(
                 reader
@@ -648,51 +606,218 @@ fn font_family_field(center: &Entity<NotificationCenter>) -> SettingField<Shared
             )
         },
         move |value: SharedString, cx: &mut App| {
-            let text = value.trim().to_owned();
+            let family = font_family_from_choice(&value);
+            if writer.read(cx).config.theme.font_family == family {
+                return;
+            }
             apply(
                 &writer,
-                |config| {
-                    config.theme.font_family = if text.is_empty() {
-                        None
-                    } else {
-                        Some(text.clone())
-                    };
-                },
+                |config| config.theme.font_family = family.clone(),
                 cx,
             );
         },
     )
+    .default_value(SharedString::from(""))
 }
 
-/// 颜色项：留空 = 沿用组件库默认。非法颜色不进文件——主题层本来也会忽略它。
+/// 色盘一项。没选过是「跟随默认」；选中写 `#RRGGBB`（半透明带 alpha）。
+/// 恢复默认清掉覆盖，不把组件库当前色写进文件。
 fn color_item(
     center: &Entity<NotificationCenter>,
-    title: &str,
-    get: fn(&ThemeColors) -> Option<String>,
-    set: fn(&mut ThemeColors, Option<String>),
+    field: &ColorField,
+    picker: &Entity<ColorPickerState>,
 ) -> SettingItem {
-    let reader = center.clone();
-    let writer = center.clone();
+    let title = field.title;
+    let get = field.get;
+    let set = field.set;
+    let picker_render = picker.clone();
+    let picker_reset = picker.clone();
+    let center_dirty = center.clone();
+    let center_page_dirty = center.clone();
+    let center_page_reset = center.clone();
     SettingItem::new(
         title,
-        SettingField::input(
-            move |cx: &App| {
-                SharedString::from(get(&reader.read(cx).config.theme.colors).unwrap_or_default())
-            },
-            move |value: SharedString, cx: &mut App| {
-                let text = value.trim().to_owned();
-                if !text.is_empty() && gpui_kit::component::try_parse_color(&text).is_err() {
-                    return;
-                }
-                let slot = if text.is_empty() { None } else { Some(text) };
-                apply(
-                    &writer,
-                    |config| set(&mut config.theme.colors, slot.clone()),
-                    cx,
-                );
-            },
+        SettingField::render(move |_options, _window, cx| {
+            let dirty = get(&center_dirty.read(cx).config.theme.colors).is_some();
+            let picker_click = picker_render.clone();
+            let center_click = center_dirty.clone();
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    ColorSelect::new(&picker_render)
+                        .placeholder("跟随默认")
+                        .accessibility_label(title)
+                        .w(px(220.)),
+                )
+                .when(dirty, |row| {
+                    row.child(
+                        Button::new(SharedString::from(format!("color-reset-{title}")))
+                            .label("默认")
+                            .ghost()
+                            .xsmall()
+                            .on_click(move |_, window, cx| {
+                                reset_color(&picker_click, &center_click, get, set, window, cx);
+                            }),
+                    )
+                })
+        })
+        .on_reset(
+            move |cx| get(&center_page_dirty.read(cx).config.theme.colors).is_some(),
+            move |window, cx| reset_color(&picker_reset, &center_page_reset, get, set, window, cx),
         ),
     )
+}
+
+struct ColorField {
+    title: &'static str,
+    get: fn(&ThemeColors) -> Option<String>,
+    set: fn(&mut ThemeColors, Option<String>),
+}
+
+const COLOR_FIELDS: &[ColorField] = &[
+    ColorField {
+        title: "背景色",
+        get: |colors| colors.background.clone(),
+        set: |colors, value| colors.background = value,
+    },
+    ColorField {
+        title: "前景色",
+        get: |colors| colors.foreground.clone(),
+        set: |colors, value| colors.foreground = value,
+    },
+    ColorField {
+        title: "主色",
+        get: |colors| colors.primary.clone(),
+        set: |colors, value| colors.primary = value,
+    },
+    ColorField {
+        title: "主色前景",
+        get: |colors| colors.primary_foreground.clone(),
+        set: |colors, value| colors.primary_foreground = value,
+    },
+    ColorField {
+        title: "浮层色",
+        get: |colors| colors.popover.clone(),
+        set: |colors, value| colors.popover = value,
+    },
+    ColorField {
+        title: "浮层前景",
+        get: |colors| colors.popover_foreground.clone(),
+        set: |colors, value| colors.popover_foreground = value,
+    },
+    ColorField {
+        title: "弱化色",
+        get: |colors| colors.muted.clone(),
+        set: |colors, value| colors.muted = value,
+    },
+    ColorField {
+        title: "弱化前景",
+        get: |colors| colors.muted_foreground.clone(),
+        set: |colors, value| colors.muted_foreground = value,
+    },
+    ColorField {
+        title: "边框色",
+        get: |colors| colors.border.clone(),
+        set: |colors, value| colors.border = value,
+    },
+    ColorField {
+        title: "危险色",
+        get: |colors| colors.danger.clone(),
+        set: |colors, value| colors.danger = value,
+    },
+    ColorField {
+        title: "危险前景",
+        get: |colors| colors.danger_foreground.clone(),
+        set: |colors, value| colors.danger_foreground = value,
+    },
+    ColorField {
+        title: "信息色",
+        get: |colors| colors.info.clone(),
+        set: |colors, value| colors.info = value,
+    },
+    ColorField {
+        title: "信息前景",
+        get: |colors| colors.info_foreground.clone(),
+        set: |colors, value| colors.info_foreground = value,
+    },
+    ColorField {
+        title: "成功色",
+        get: |colors| colors.success.clone(),
+        set: |colors, value| colors.success = value,
+    },
+    ColorField {
+        title: "成功前景",
+        get: |colors| colors.success_foreground.clone(),
+        set: |colors, value| colors.success_foreground = value,
+    },
+    ColorField {
+        title: "警告色",
+        get: |colors| colors.warning.clone(),
+        set: |colors, value| colors.warning = value,
+    },
+    ColorField {
+        title: "警告前景",
+        get: |colors| colors.warning_foreground.clone(),
+        set: |colors, value| colors.warning_foreground = value,
+    },
+];
+
+/// 第一项是跟随默认。当前字体不在本机列表里时补进去，避免打开面板把已存的名字弄丢。
+fn font_menu_options(names: &[String], current: Option<&str>) -> Vec<(SharedString, SharedString)> {
+    let current = current.map(str::trim).filter(|name| !name.is_empty());
+    let mut merged: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if let Some(name) = current
+        && !merged.iter().any(|have| *have == name)
+    {
+        merged.push(name);
+        merged.sort_unstable();
+    }
+    let mut options = Vec::with_capacity(merged.len() + 1);
+    options.push((SharedString::from(""), SharedString::from("跟随默认")));
+    for name in merged {
+        let name = SharedString::from(name);
+        options.push((name.clone(), name));
+    }
+    options
+}
+
+fn font_family_from_choice(value: &str) -> Option<String> {
+    let text = value.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn assign_color(
+    center: &Entity<NotificationCenter>,
+    get: fn(&ThemeColors) -> Option<String>,
+    set: fn(&mut ThemeColors, Option<String>),
+    next: Option<String>,
+    cx: &mut App,
+) {
+    if get(&center.read(cx).config.theme.colors) == next {
+        return;
+    }
+    apply(center, |config| set(&mut config.theme.colors, next), cx);
+}
+
+fn reset_color(
+    picker: &Entity<ColorPickerState>,
+    center: &Entity<NotificationCenter>,
+    get: fn(&ThemeColors) -> Option<String>,
+    set: fn(&mut ThemeColors, Option<String>),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    picker.update(cx, |state, cx| state.clear_value(window, cx));
+    assign_color(center, get, set, None, cx);
 }
 
 // ── 选项与换算 ────────────────────────────────────────────────────────────
@@ -795,6 +920,7 @@ mod tests {
 
         cx.update(gpui_kit::init);
         let store = NotificationHistoryStore::new(dir.join("history.json"));
+        let scripts = std::sync::Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
         let center = cx.update(|cx| {
             cx.new(|cx| {
                 NotificationCenter::new(
@@ -803,6 +929,7 @@ mod tests {
                     std::sync::Arc::new(Hub::new()),
                     store,
                     settings_path.clone(),
+                    scripts,
                 )
             })
         });
@@ -846,6 +973,147 @@ mod tests {
 
         let saved = Config::load_from(&settings_path);
         assert!(saved.age_out_criticals, "改动要写回设置文件");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn font_menu_keeps_default_first_and_a_missing_current_name() {
+        assert_eq!(font_family_from_choice(""), None);
+        assert_eq!(font_family_from_choice("  "), None);
+        assert_eq!(
+            font_family_from_choice(" PingFang SC "),
+            Some("PingFang SC".into())
+        );
+
+        let names = vec!["Arial".into(), "PingFang SC".into()];
+        let options = font_menu_options(&names, None);
+        assert_eq!(options[0], ("".into(), "跟随默认".into()));
+        assert_eq!(options[1].0.as_ref(), "Arial");
+        assert_eq!(options[2].0.as_ref(), "PingFang SC");
+
+        let with_current = font_menu_options(&names, Some("PingFang SC"));
+        assert_eq!(with_current.len(), 3, "已在列表里的字体不重复");
+
+        let missing = font_menu_options(&names, Some(" NotARealFont "));
+        assert_eq!(missing[0].1.as_ref(), "跟随默认");
+        assert!(
+            missing
+                .iter()
+                .any(|(value, _)| value.as_ref() == "NotARealFont"),
+            "配置里的字体不在本机列表时也要能选到"
+        );
+    }
+
+    /// 外观页在 `SettingsView::render` 里的顺序。
+    const APPEARANCE_PAGE_IX: usize = 3;
+
+    #[gpui_kit::test]
+    fn font_is_chosen_from_a_menu_and_a_palette_color_is_stored(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::setting::SelectIndex;
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let dir = std::env::temp_dir().join(format!("nc-theme-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let seed = Config {
+            theme: ThemeSettings {
+                font_family: Some("NotARealFont".into()),
+                ..ThemeSettings::default()
+            },
+            ..Config::default()
+        };
+        seed.save_to(&settings_path).unwrap();
+        let config = Config::load_from(&settings_path);
+
+        cx.update(gpui_kit::init);
+        let store = crate::history_store::NotificationHistoryStore::new(dir.join("history.json"));
+        let scripts = std::sync::Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
+        let center = cx.update(|cx| {
+            cx.new(|cx| {
+                NotificationCenter::new(
+                    cx,
+                    config,
+                    std::sync::Arc::new(crate::hub::Hub::new()),
+                    store,
+                    settings_path,
+                    scripts,
+                )
+            })
+        });
+        let for_window = center.clone();
+        let (handle, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.), px(0.)),
+                            size: size(px(900.), px(700.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        cx.new(|cx| SettingsView::new(for_window.clone(), window, cx))
+                    },
+                )
+            })
+            .expect("open settings window");
+
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |settings, cx| {
+                settings.state.update(cx, |state, cx| {
+                    state.set_selected_index(
+                        SelectIndex {
+                            page_ix: APPEARANCE_PAGE_IX,
+                            group_ix: None,
+                        },
+                        cx,
+                    );
+                });
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find_by_label("字体: NotARealFont").label(),
+                Some("字体: NotARealFont"),
+                "字体是下拉选择，显示当前字体名，不是一个空输入框"
+            );
+
+            let picker = view.read(cx).color_pickers[COLOR_FIELDS
+                .iter()
+                .position(|field| field.title == "主色")
+                .unwrap()]
+            .clone();
+            picker.update(cx, |state, cx| {
+                state.select_color(hsla(0., 1., 0.5, 1.), window, cx);
+            });
+        })
+        .expect("settings window closed");
+
+        cx.update(|cx| {
+            assert_eq!(
+                center.read(cx).config.theme.colors.primary.as_deref(),
+                Some("#FF0000"),
+                "选中的颜色要写成色盘的十六进制"
+            );
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("color-reset-主色", cx);
+        })
+        .expect("settings window closed");
+
+        cx.update(|cx| {
+            assert!(
+                center.read(cx).config.theme.colors.primary.is_none(),
+                "恢复默认清掉覆盖，不把组件库的色写进文件"
+            );
+            assert_eq!(
+                center.read(cx).config.theme.font_family.as_deref(),
+                Some("NotARealFont"),
+                "清颜色不动字体"
+            );
+        });
         std::fs::remove_dir_all(dir).ok();
     }
 }

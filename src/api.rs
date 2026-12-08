@@ -38,6 +38,15 @@ pub trait ApiBridge: Send + Sync + 'static {
     fn status(&self) -> Option<StatusSnapshot>;
     /// 历史全量 + 已读 id 集（/v1/history 与 unreadCount 的数据源）。
     fn history(&self) -> Option<(Vec<CardPayload>, Vec<uuid::Uuid>)>;
+    /// 同步跑一个用户脚本。失败也是载荷里的 `ok: false`，不是 HTTP 错误。
+    fn exec_script(&self, script: &str, input: Option<Value>, timeout_ms: Option<i64>) -> Value {
+        let _ = (input, timeout_ms);
+        json!({
+            "ok": false,
+            "error": format!("找不到脚本 `{script}`"),
+            "logs": [],
+        })
+    }
 }
 
 impl ApiBridge for Bridge {
@@ -55,6 +64,14 @@ impl ApiBridge for Bridge {
 
     fn history(&self) -> Option<(Vec<CardPayload>, Vec<uuid::Uuid>)> {
         Bridge::history(self).map(|snapshot| (snapshot.items, snapshot.read_ids))
+    }
+
+    fn exec_script(&self, script: &str, input: Option<Value>, timeout_ms: Option<i64>) -> Value {
+        self.run_script(
+            script,
+            input.unwrap_or_else(|| json!({})),
+            crate::script::clamp_exec_timeout(timeout_ms),
+        )
     }
 }
 
@@ -272,9 +289,7 @@ struct SilenceDto {
 #[serde(rename_all = "camelCase")]
 struct ExecDto {
     script: String,
-    #[allow(dead_code)]
     input: Option<Value>,
-    #[allow(dead_code)]
     timeout_ms: Option<i64>,
 }
 
@@ -417,16 +432,6 @@ fn known_path(path: &str) -> bool {
     )
 }
 
-/// 本版本没有脚本引擎：exec 与 Tauri 版「bun 不可用」时同形——脚本失败也是
-/// 200，错误在载荷里，其余功能不受影响。
-pub fn exec_unavailable(script: &str) -> Value {
-    json!({
-        "ok": false,
-        "error": format!("bun 不可用：本版本没有脚本引擎，无法执行 `{script}`"),
-        "logs": [],
-    })
-}
-
 /// 一次请求 → 一次 JSON 应答。错误形状统一 `{"error", "field"?}`。
 pub fn route(
     bridge: &Arc<dyn ApiBridge>,
@@ -473,7 +478,10 @@ pub fn route(
                 return validator::error(400, "请求体不是合法 JSON", None);
             };
             match serde_json::from_slice::<ExecDto>(body) {
-                Ok(dto) => (200, exec_unavailable(&dto.script)),
+                Ok(dto) => (
+                    200,
+                    bridge.exec_script(&dto.script, dto.input, dto.timeout_ms),
+                ),
                 Err(_) => validator::error(400, "请求体不是合法 JSON", None),
             }
         }
@@ -662,10 +670,15 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
             let Some(script) = cmd.script.as_deref() else {
                 return ws_result_error(ref_id, "缺少 script");
             };
-            let outcome = exec_unavailable(script);
-            let mut v = ws_result(ref_id, false);
-            v["error"] = outcome["error"].clone();
-            v["logs"] = json!([]);
+            let outcome = bridge.exec_script(script, cmd.input.clone(), cmd.timeout_ms);
+            let mut v = ws_result(ref_id, outcome["ok"].as_bool().unwrap_or(false));
+            if let Some(error) = outcome.get("error") {
+                v["error"] = error.clone();
+            }
+            if let Some(result) = outcome.get("result") {
+                v["result"] = result.clone();
+            }
+            v["logs"] = outcome.get("logs").cloned().unwrap_or_else(|| json!([]));
             v
         }
         _ => ws_result_error(ref_id, "未知操作"),
@@ -1162,7 +1175,10 @@ mod tests {
                 Command::Clear(Some(key)) => format!("clear-group:{key}"),
                 Command::Silence(None) => "resume".into(),
                 Command::Silence(Some(m)) => format!("silence:{m}"),
-                Command::SilenceGroup { group, minutes: None } => {
+                Command::SilenceGroup {
+                    group,
+                    minutes: None,
+                } => {
                     format!("silence-group-resume:{group}")
                 }
                 Command::SilenceGroup {
@@ -1547,32 +1563,52 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn exec_reports_missing_engine_in_payload() {
-        // 本版本没有脚本引擎：脚本失败也是 200，错误在载荷里（与 Tauri 版
-        // 「bun 不可用」时同形）。
-        let b = bridge();
-        let d = as_dyn(&b);
+    fn exec_runs_the_script_and_returns_its_value() {
+        let dir = std::env::temp_dir().join(format!("gpui-nc-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("sum.js"),
+            "console.log(input.a); return input.a + input.b;",
+        )
+        .unwrap();
+        let scripts = std::sync::Arc::new(crate::script::ScriptEngine::new(dir));
+        let (bridge, _requests) = crate::center::Bridge::channel(scripts);
+        let d: Arc<dyn ApiBridge> = Arc::new(bridge);
         let (status, v) = route(
             &d,
             "POST",
             "/v1/exec",
             &HashMap::new(),
-            Some(r#"{"script":"deploy","input":{"a":1},"timeoutMs":100}"#.as_bytes()),
+            Some(r#"{"script":"sum","input":{"a":1,"b":2},"timeoutMs":50}"#.as_bytes()),
         );
         assert_eq!(status, 200);
-        assert_eq!(v["ok"], false);
-        assert!(v["error"].as_str().unwrap().contains("deploy"));
-        assert!(v["logs"].is_array());
-        // 坏 JSON / 无体是 400。
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["result"], 3);
+        assert_eq!(v["logs"], json!(["1"]));
+        // 坏 JSON / 无体是 400。脚本失败仍是 200。
         let (status, _) = route(&d, "POST", "/v1/exec", &HashMap::new(), Some(b"not json"));
         assert_eq!(status, 400);
         let (status, _) = route(&d, "POST", "/v1/exec", &HashMap::new(), None);
         assert_eq!(status, 400);
+        let (status, missing) = route(
+            &d,
+            "POST",
+            "/v1/exec",
+            &HashMap::new(),
+            Some(br#"{"script":"missing"}"#),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(missing["ok"], false);
+        assert!(missing["error"].as_str().unwrap().contains("missing"));
 
-        let v = handle_ws_command(&d, r#"{"op":"exec","ref":"e1","script":"deploy"}"#);
+        let v = handle_ws_command(
+            &d,
+            r#"{"op":"exec","ref":"e1","script":"sum","input":{"a":4,"b":5}}"#,
+        );
         assert_eq!(v["type"], "result");
         assert_eq!(v["ref"], "e1");
-        assert_eq!(v["ok"], false);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["result"], 9);
         assert!(v["logs"].is_array());
         let v = handle_ws_command(&d, r#"{"op":"exec","ref":"e2"}"#);
         assert_eq!(v["ok"], false);
@@ -1685,7 +1721,10 @@ mod wire_tests {
                 Command::Clear(Some(key)) => format!("clear-group:{key}"),
                 Command::Silence(None) => "resume".into(),
                 Command::Silence(Some(m)) => format!("silence:{m}"),
-                Command::SilenceGroup { group, minutes: None } => {
+                Command::SilenceGroup {
+                    group,
+                    minutes: None,
+                } => {
                     format!("silence-group-resume:{group}")
                 }
                 Command::SilenceGroup {

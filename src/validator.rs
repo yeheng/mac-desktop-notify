@@ -29,8 +29,8 @@ pub const MAX_GROUP_LENGTH: usize = 64;
 pub const MAX_TAGS: usize = 8;
 pub const MAX_TAG_LENGTH: usize = 24;
 
-/// 脚本推送在报告落地前的占位标题（Swift `⏳ 脚本生成中：<name>`）。
-/// 本版本没有脚本引擎回填，占位标题就是最终标题——但 wire 形状不变。
+/// 脚本推送在回填落地前的占位标题（Swift `⏳ 脚本生成中：<name>`）。
+/// 发送方没给 title 时先用它上屏，脚本返回的 title 再盖掉。
 pub const PENDING_PREFIX: &str = "⏳ 脚本生成中";
 
 pub fn pending_title(script: &str) -> String {
