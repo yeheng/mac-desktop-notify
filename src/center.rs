@@ -1,11 +1,11 @@
 //! NotificationCenter：GPUI 主线程上的单一 actor。
 //!
-//! 与 Tauri 版 `stack.rs` 的 actor 同构：所有入口——HTTP/WS/socket 的后台
-//! 线程、横幅上的按钮、历史面板、寿命时钟——都汇入这里串行处理。actor 内部
-//! **没有阻塞 IO**：窗口操作、系统通知、打开链接、回执落盘、webhook 全是它
-//! 调用的出口，测试时可以只测状态迁移。
+//! 所有入口——HTTP/WS/socket 的后台线程、横幅上的按钮、历史面板、寿命
+//! 时钟——都汇入这里串行处理。actor 内部**没有阻塞 IO**：窗口操作、系统
+//! 通知、打开链接、回执落盘、webhook 全是它调用的出口，测试时可以只测
+//! 状态迁移。
 //!
-//! 与 Tauri 版的三处刻意差异：
+//! 三条与早先实现不同的语义（都写在这里，免得当成 bug）：
 //! 1. 悬停暂停作用于**整叠**卡片（鼠标在横幅窗口内即暂停），不是单张。
 //!    悬停只暂停寿命，不把层叠拉开成一列：收起时后面的卡片只上移一条 peek；
 //! 2. 卡片本体被点击 = 已读 + 关闭（组件库的 `on_click` 语义），没有
@@ -59,6 +59,16 @@ const TICK: Duration = Duration::from_millis(250);
 pub const TOAST_HIDDEN_H: f32 = 2.0;
 /// 层叠时露出来的层数，与 `ToastMotion::sonner` 的 `collapsed_visible` 一致。
 const LAYERED_VISIBLE: usize = 3;
+/// 组件一帧要排版的卡数。折叠堆本来就只露 `LAYERED_VISIBLE` 张，
+/// 再多的卡只占着队尾。组件的 `max_items` 取「保留最后 N 条」，
+/// 所以 N = 可见层数时，画出来的那一堆与之前一模一样。
+///
+/// 之前这里是 `usize::MAX`：每一帧都要给**全部**在屏的卡建元素、排文本、
+/// 测高度，测完还要 `refresh_windows()` 重来一遍——推送一多就是平方级的
+/// 代价（实测 300 张时单次推送要 ~800ms，界面变成幻灯片）。历史与
+/// `live` 队列不受这个数限制：卡片照样留在历史里，只是超过可见层数的
+/// 那几张不占渲染预算。
+const VISIBLE_STACK: usize = LAYERED_VISIBLE;
 /// 层与层之间露出的一条，与 Sonner `collapsed_peek` 一致。
 const STACK_PEEK: f32 = 14.0;
 /// 收起后窗口先保持原高度。一格弹簧大约 500ms 落定，这里多留一点，
@@ -293,9 +303,11 @@ impl Bridge {
         rx.recv_timeout(ROUNDTRIP_TIMEOUT).ok()
     }
 
-    pub fn deliver(&self, item: CardPayload) -> PushOutcome {
+    /// 同步投递并等去向应答。`None` = 通知中心没应答（actor 卡住或
+    /// 正在退出）——与 `Withheld` 分开：后者是静默闸门拦下、确实只入了
+    /// 历史。分不清就会把“没送出去”说成“送出去了”。
+    pub fn deliver(&self, item: CardPayload) -> Option<PushOutcome> {
         self.roundtrip(|tx| Request::Command(Command::Deliver(Box::new(item), Some(tx))))
-            .unwrap_or(PushOutcome::Withheld)
     }
 
     pub fn history(&self) -> Option<HistorySnapshot> {
@@ -583,8 +595,14 @@ impl NotificationCenter {
         (stack + toast.corner_clearance(radius_lg) + toast.shadow_pad).min(limit)
     }
 
+    /// 只有顶部 `VISIBLE_STACK` 张参与窗口高度计算：更旧的卡完全藏住，
+    /// 算它们的高度是白算的 O(n)。
+    ///
+    /// 切片取的是**队尾**，`layered_stack_extent` 里的 rank = count-1-index
+    /// 在切片前后算出来是同一个值，可见堆的高度不受影响。
     fn pending_card_heights(&self) -> Vec<f32> {
-        self.live
+        let start = self.live.len().saturating_sub(VISIBLE_STACK);
+        self.live[start..]
             .iter()
             .map(|card| {
                 let commenting = self
@@ -855,7 +873,10 @@ impl NotificationCenter {
             let policy = self.resolve_policy(&item);
             let now = cx.background_executor().now();
             let has_actions = !item.actions.is_empty();
-            if let Some(card) = self.live.iter_mut().find(|card| card.item.id == id) {
+            let mut index = None;
+            if let Some(position) = self.live.iter().position(|card| card.item.id == id) {
+                index = Some(position);
+                let card = &mut self.live[position];
                 card.policy = policy;
                 card.remaining = policy.budget;
                 card.deadline = None;
@@ -867,7 +888,17 @@ impl NotificationCenter {
                 card.item = item.clone();
             }
             self.remove_toast(id, cx);
-            self.push_toast(&item, cx);
+            // 组件的 push 总是插到队尾（= 最新），单独重推一张会把旧卡
+            // 顶到堆顶。所以从它开始把后面的一段按时间顺序重推一遍，
+            // 顺序才回来。代价是这一段的入场动画重放一次。
+            //
+            // 已经不在可见堆里的卡不用重推：它本来就不在屏上，重推反而
+            // 让它冒到最上面（组件只画最新 `VISIBLE_STACK` 张）。
+            if let Some(index) = index
+                && index >= self.live.len().saturating_sub(VISIBLE_STACK)
+            {
+                self.repush_from(index, cx);
+            }
             self.fit_toast_window(cx);
             self.start_ticker(cx);
         }
@@ -1031,6 +1062,17 @@ impl NotificationCenter {
                 let _ = weak.update(cx, |center, cx| center.toast_closed(id, cx));
             });
         let _ = window.update(cx, |_, window, cx| window.push_notification(note, cx));
+    }
+
+    /// 从 `start` 开始把 `live` 里的卡按时间顺序重推一遍。
+    ///
+    /// 组件的 toast 管理器按插入顺序排队，`push` 永远插到队尾（= 最新）。
+    /// 摘掉一张再推，等于把它挪成最新——堆的顺序就错了。把从它开始的
+    /// 一段按时间顺序重推，顺序才回来。
+    fn repush_from(&self, start: usize, cx: &mut Context<Self>) {
+        for card in self.live[start..].iter() {
+            self.push_toast(&card.item, cx);
+        }
     }
 
     /// 退役：离开的只是对屏幕的占用，消息留在历史。
@@ -1292,7 +1334,7 @@ impl NotificationCenter {
                     name.clone(),
                     args.clone(),
                     action.label.clone(),
-                    comment.clone(),
+                    comment,
                     &item,
                     cx,
                 );
@@ -1730,7 +1772,11 @@ impl ScriptHost for BridgeHost {
         match crate::validator::validate(&bytes) {
             Ok(mut item) => {
                 item.script = None;
-                bridge.deliver(item).label().to_owned()
+                // 没应答时不能说成 withheld：脚本会以为“静默拦下了”。
+                match bridge.deliver(item) {
+                    Some(outcome) => outcome.label().to_owned(),
+                    None => "rejected: 通知中心不可用".into(),
+                }
             }
             Err((_, error)) => format!(
                 "rejected: {}",
@@ -1808,8 +1854,7 @@ pub fn refresh_appearance(config: &Config, window: Option<&mut Window>, cx: &mut
     apply_theme_settings(config, cx);
 }
 
-/// 把配置里的锚点、宽度和主题覆盖写进 gpui-kit。张数不截：`max_items`
-/// 设成不封顶，否则默认只画 10 张。颜色在切 mode 之后的另一次 update 里改，
+/// 把配置里的锚点、宽度和主题覆盖写进 gpui-kit。颜色在切 mode 之后的另一次 update 里改，
 /// 同一次改会被该模式的注册主题盖掉。
 pub fn apply_theme_settings(config: &Config, cx: &mut App) {
     if let Some(mode) = forced_theme_mode(config.theme.mode) {
@@ -1824,7 +1869,9 @@ pub fn apply_theme_settings(config: &Config, cx: &mut App) {
             ..gpui_kit::component::Edges::all(px(0.))
         };
         theme.notification.width = px(config.toast.width);
-        theme.notification.max_items = usize::MAX;
+        // 只画可见的那一叠：折叠堆露出的就是 `VISIBLE_STACK` 张，
+        // 再多的每帧都要排版、测高、刷新——推送一多界面就卡死。
+        theme.notification.max_items = VISIBLE_STACK;
     });
 }
 
@@ -2459,6 +2506,46 @@ mod tests {
             assert_eq!(titles, ["crit", "b", "c", "d"]);
             assert_eq!(center.history().len(), 4);
             assert_eq!(center.unread_count(), 4);
+        });
+    }
+
+    /// 可见堆只画最新 `VISIBLE_STACK` 张：更旧的卡不占渲染预算。
+    ///
+    /// 队列本身不截断（卡片留在历史里），但每帧要排版的只有那一叠。
+    #[gpui_kit::test]
+    fn only_the_visible_stack_is_measured(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            for index in 0..6 {
+                center.deliver(item(&format!("t{index}")), cx);
+            }
+            assert_eq!(center.live().len(), 6, "队列不按张数截断");
+            assert_eq!(
+                center.pending_card_heights().len(),
+                VISIBLE_STACK,
+                "只有可见的那一叠参与高度计算"
+            );
+        });
+    }
+
+    /// 回填改内容不改变队列顺序：重推的那一段要按时间顺序回去，
+    /// 否则旧卡会冒到堆顶。
+    #[gpui_kit::test]
+    fn rewrite_keeps_the_queue_order(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            for index in 0..4 {
+                center.deliver(item(&format!("t{index}")), cx);
+            }
+            let mut rewritten = center.live()[1].item.clone();
+            rewritten.title = "改过".into();
+            center.rewrite(rewritten, cx);
+            let titles: Vec<&str> = center
+                .live()
+                .iter()
+                .map(|c| c.item.title.as_str())
+                .collect();
+            assert_eq!(titles, ["t0", "改过", "t2", "t3"], "顺序不变");
         });
     }
 

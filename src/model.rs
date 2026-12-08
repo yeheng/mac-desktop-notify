@@ -60,8 +60,8 @@ pub struct StatusLine {
 pub enum ActionKind {
     /// `open_url` 打开；`notch-notify://ack` URL 还会写回执文件。
     Url { url: String },
-    /// scripts 目录里的用户脚本（`input.args` 随行）。本版本没有脚本
-    /// 引擎，这个变体只保证 wire 兼容与按钮可点。
+    /// scripts 目录里的用户脚本（`input.args` 随行）。点了就在后台跑
+    /// 脚本钩子（`src/script.rs`）。
     Script { name: String, args: Option<Value> },
     /// App 自己 POST 决策到发送方端点。
     Callback { url: String },
@@ -204,7 +204,7 @@ impl TryFrom<ActionWire> for NotificationAction {
             .filter(|s| url::Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https")))
         {
             ActionKind::Callback { url }
-        } else if let Some(url) = wire.url.filter(|s| valid_url(s)) {
+        } else if let Some(url) = wire.url.filter(|s| valid_action_url(s)) {
             ActionKind::Url { url }
         } else {
             return Err(());
@@ -338,8 +338,25 @@ pub fn valid_script(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-pub fn valid_url(s: &str) -> bool {
-    url::Url::parse(s).is_ok()
+/// 能交给系统打开的链接：只有 http/https/mailto。
+///
+/// `Url::parse` 什么都能过（`file://`、`javascript:` 也是合法 URL），
+/// 但 `open_url` 会把它交给默认处理器——`file:///…/某.app` 是能直接把
+/// 应用启动起来的。通知中心只该打开网页和邮件。
+pub fn valid_open_url(s: &str) -> bool {
+    url::Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto"))
+}
+
+/// 动作上的链接：能打开的那些，加上 `notch-notify://ack`（回执按钮——
+/// 点它写回执文件，不是打开链接）。
+pub fn valid_action_url(s: &str) -> bool {
+    if valid_open_url(s) {
+        return true;
+    }
+    url::Url::parse(s).is_ok_and(|u| {
+        u.scheme().eq_ignore_ascii_case("notch-notify")
+            && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case("ack"))
+    })
 }
 
 #[cfg(test)]

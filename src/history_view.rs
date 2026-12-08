@@ -751,7 +751,6 @@ impl RenderOnce for HistoryRow {
                                 let center = self.center.clone();
                                 let now = cx.background_executor().now();
                                 let silenced = center.read(cx).is_group_silenced(&key, now);
-                                let command_key = key.clone();
                                 this.child(
                                     Button::new(SharedString::from(format!(
                                         "group-silence-{}",
@@ -771,7 +770,7 @@ impl RenderOnce for HistoryRow {
                                             center.update(cx, |center, cx| {
                                                 center.handle_command(
                                                     Command::SilenceGroup {
-                                                        group: command_key.clone(),
+                                                        group: key.clone(),
                                                         minutes,
                                                     },
                                                     cx,

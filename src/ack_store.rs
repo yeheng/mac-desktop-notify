@@ -90,11 +90,8 @@ impl AckStore {
         if !is_accepted_token(&ack.token) {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.dir)?;
         let bytes = serde_json::to_vec(ack).map_err(std::io::Error::other)?;
-        let tmp = self.dir.join(format!("{}.json.tmp", ack.token));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, self.file_url(&ack.token))
+        crate::atomic_file::write_atomic(&self.file_url(&ack.token), &bytes)
     }
 }
 

@@ -21,20 +21,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Xcode 16.4 (Swift 6.1.2) 的编译器在 SILGen 阶段崩溃 (signal 11)，
-      # 代码按 Swift 6.3 语义编写，需切换到镜像内最新的 Xcode 26.x。
-      # DEVELOPER_DIR 无需 sudo，且自动跟随镜像更新选最新版本。
-      - name: Select newest Xcode
-        run: |
-          NEWEST=$(ls -d /Applications/Xcode*.app | grep -E 'Xcode_[0-9]' | sort -V | tail -1)
-          if [[ -n "$NEWEST" ]]; then
-            echo "DEVELOPER_DIR=${NEWEST}/Contents/Developer" >> "$GITHUB_ENV"
-            echo "Selected ${NEWEST}"
-          fi
-          swift --version
+      # rust-toolchain.toml 把版本钉在 1.100.1：rustup 缺这个版本时会自动装。
+      # 显式装一次，失败信息比「cargo 突然不认这个版本」清楚。
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
 
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+
+      # 依赖编译一次要几分钟，缓存 registry 与 target。
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # 三道闸：测试、lint、格式。lint 用 `-D warnings` 把告警也变成失败——
+      # Cargo.toml 里已经 deny 了 dbg_macro/todo/redundant_clone，
+      # 剩下的是「零告警」的承诺。
       - name: Run tests
-        run: swift test
+        run: cargo test --all-targets
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Format
+        run: cargo fmt --check
 
   # 只在 v* tag 上发布：测试通过 → 打 .app 包 → ditto 压缩 → 上传 Release。
   # 不引第三方 action，发布走 runner 自带的 gh CLI。
@@ -48,14 +63,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select newest Xcode
-        run: |
-          NEWEST=$(ls -d /Applications/Xcode*.app | grep -E 'Xcode_[0-9]' | sort -V | tail -1)
-          if [[ -n "$NEWEST" ]]; then
-            echo "DEVELOPER_DIR=${NEWEST}/Contents/Developer" >> "$GITHUB_ENV"
-            echo "Selected ${NEWEST}"
-          fi
-          swift --version
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
 
       # tag v1.2.3 → bundle 版本 1.2.3（build_app.sh 读取 VERSION 环境变量）
       - name: Derive version from tag
@@ -85,6 +94,6 @@ jobs:
                  --generate-notes \
                  --notes-file .github/release-notes.md
           gh release upload "$TAG" \
-            "build/MacDesktopNotify-${TAG}.zip" \
-            "build/MacDesktopNotify-${TAG}.zip.sha256" \
+            "build/MacDesktopNotify-${GITHUB_REF_NAME}.zip" \
+            "build/MacDesktopNotify-${GITHUB_REF_NAME}.zip.sha256" \
             --clobber

@@ -5,8 +5,9 @@
 //! 上；`/v1/events` 升级为 WebSocket 后可收命令帧、发事件帧。协议要点：
 //!
 //! - HTTP/1.1 每响应 `Connection: close`（无 keep-alive）；
-//! - 头 ≤ 8 KiB、体 ≤ 32 KiB（超限 413，不是畸形）；
-//! - Host 头必须是本机名（DNS rebinding 防御），WS 另有 Origin 闸；
+//! - 头 ≤ 8 KiB（超限 431）、体 ≤ 32 KiB（超限 413，不是畸形）；
+//! - Host 头必须是本机名（DNS rebinding 防御），带 Origin 的请求还必须
+//!   来自本机（跨站请求防御）；
 //! - 错误形状统一 `{"error":…, "field":…?}`；405 = 已知路径错方法；
 //! - 校验/归一化全部走 validator 一条管线（HTTP 与 WS 两扇门共享）。
 //!
@@ -33,7 +34,11 @@ use crate::validator;
 
 pub trait ApiBridge: Send + Sync + 'static {
     /// 同步投递并等待去向应答（HTTP/WS 门要 outcome）。
-    fn deliver(&self, item: CardPayload) -> PushOutcome;
+    ///
+    /// `None` = 通知中心没应答（actor 卡住或正在退出）。这与
+    /// `PushOutcome::Withheld` 是两回事：后者是静默闸门拦下、确实
+    /// 只入了历史。分不清就会把“没送出去”说成“送出去了”。
+    fn deliver(&self, item: CardPayload) -> Option<PushOutcome>;
     fn send(&self, command: Command);
     fn status(&self) -> Option<StatusSnapshot>;
     /// 历史全量 + 已读 id 集（/v1/history 与 unreadCount 的数据源）。
@@ -50,7 +55,7 @@ pub trait ApiBridge: Send + Sync + 'static {
 }
 
 impl ApiBridge for Bridge {
-    fn deliver(&self, item: CardPayload) -> PushOutcome {
+    fn deliver(&self, item: CardPayload) -> Option<PushOutcome> {
         Bridge::deliver(self, item)
     }
 
@@ -79,6 +84,8 @@ impl ApiBridge for Bridge {
 
 pub const MAX_HEAD_LENGTH: usize = 8192;
 pub const MAX_BODY_LENGTH: usize = 32768;
+/// `/v1/history` 的 limit 上限。README 与客户端都按这个数做契约。
+pub const MAX_HISTORY_LIMIT: usize = 50;
 
 pub struct HttpHead {
     pub method: String,
@@ -91,6 +98,9 @@ pub struct HttpHead {
 pub enum HeadResult {
     NeedMore,
     Malformed,
+    /// 头部本身就超限（> 8 KiB）。与 Malformed 分开：这个有话可说，
+    /// 客户端应该收到 431 而不是“连接被重置”。
+    TooLarge,
     Head(HttpHead, Vec<u8>),
 }
 
@@ -133,13 +143,13 @@ pub fn parse_request_head(data: &[u8]) -> HeadResult {
     let Some(pos) = find_subslice(data, delim) else {
         // 头部缓冲可能已含 ≤3 字节 delimiter 前缀，仍然可以顶到上限。
         return if data.len() > MAX_HEAD_LENGTH + 3 {
-            HeadResult::Malformed
+            HeadResult::TooLarge
         } else {
             HeadResult::NeedMore
         };
     };
     if pos > MAX_HEAD_LENGTH {
-        return HeadResult::Malformed;
+        return HeadResult::TooLarge;
     }
     let head_text = String::from_utf8_lossy(&data[..pos]);
     let mut lines = head_text.split("\r\n");
@@ -217,6 +227,7 @@ pub fn reason_for(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         101 => "Switching Protocols",
         _ => "Status",
@@ -240,18 +251,49 @@ pub fn is_local_host(host_header: Option<&str>) -> bool {
     host == "127.0.0.1" || host == "localhost" || host == "[::1]"
 }
 
-/// WS 升级的 Origin 白名单（浏览器攻不破 Origin 头；file:// 给本地面板）。
+/// Origin 白名单：只有本机来源算数。
+///
+/// 端口不比：浏览器发的是 `http://127.0.0.1:5173` 这种带端口的 Origin，
+/// 整个字符串比对会把本机调试页面的真实请求也拒掉。
+///
+/// `null` 不在名单里：沙箱 iframe 与本地文件页都发 `Origin: null`，
+/// 放行它等于对任意站点开门。
 pub fn is_allowed_origin(origin: &str) -> bool {
+    let origin = origin.trim();
+    if origin.is_empty() {
+        return false;
+    }
+    if origin.eq_ignore_ascii_case("file://") {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     matches!(
-        origin.to_lowercase().as_str(),
-        "http://127.0.0.1"
-            | "http://localhost"
-            | "https://127.0.0.1"
-            | "https://localhost"
-            | "ws://127.0.0.1"
-            | "ws://localhost"
-            | "file://"
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
     )
+}
+
+/// 请求带的 Origin 必须指向本机——这是跨站请求（CSRF）的闸。
+///
+/// 浏览器发起的跨站 POST 一定带 Origin；不带 Origin 的是命令行客户端
+/// （curl、脚本），它们不受浏览器同源策略约束，放行。闸门对所有方法
+/// 生效，不只 WS 升级：只有 WS 有 Origin 闸的话，任何网页都能用简单
+/// POST 打 `/v1/push`（往桌面弹通知）、`/v1/clear`（清历史）、
+/// `/v1/exec`（跑脚本）——Host 头挡不住这个，浏览器发的就是 127.0.0.1。
+pub fn origin_gate(headers: &HashMap<String, String>) -> bool {
+    match headers.get("origin") {
+        Some(origin) => is_allowed_origin(origin),
+        None => true,
+    }
 }
 
 /// RFC 6455 的 Sec-WebSocket-Key：存在且是合法 base64（Swift handshakeKey）。
@@ -446,13 +488,15 @@ pub fn route(
                 return validator::error(400, "请求体不是合法 JSON", None);
             };
             match validator::validate(body) {
-                Ok(item) => {
-                    let outcome = bridge.deliver(item.clone());
-                    (
+                Ok(item) => match bridge.deliver(item.clone()) {
+                    Some(outcome) => (
                         200,
                         json!({"outcome": outcome.label(), "id": item.id.to_string()}),
-                    )
-                }
+                    ),
+                    // 通知中心没应答：不能说成 withheld（那是静默闸门的
+                    // 说法）。与 /v1/history 一样回 503。
+                    None => validator::error(503, "通知中心不可用", None),
+                },
                 Err((status, e)) => (status, e),
             }
         }
@@ -516,7 +560,8 @@ pub fn route(
                 .get("limit")
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(20)
-                .max(1) as usize;
+                .max(1)
+                .min(MAX_HISTORY_LIMIT as i64) as usize;
             let Some((items, read_ids)) = bridge.history() else {
                 return validator::error(503, "通知中心不可用", None);
             };
@@ -637,13 +682,16 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
                 "native": cmd.native,
             });
             match validator::validate(body.to_string().as_bytes()) {
-                Ok(item) => {
-                    let outcome = bridge.deliver(item.clone());
-                    let mut v = ws_result(ref_id, true);
-                    v["outcome"] = outcome.label().into();
-                    v["id"] = item.id.to_string().into();
-                    v
-                }
+                Ok(item) => match bridge.deliver(item.clone()) {
+                    Some(outcome) => {
+                        let mut v = ws_result(ref_id, true);
+                        v["outcome"] = outcome.label().into();
+                        v["id"] = item.id.to_string().into();
+                        v
+                    }
+                    // 没应答 = 不知道送没送出去，不谎报 withheld。
+                    None => ws_result_error(ref_id, "通知中心不可用"),
+                },
                 Err((_, e)) => ws_result_error(ref_id, e["error"].as_str().unwrap_or("非法推送")),
             }
         }
@@ -814,6 +862,26 @@ fn finish_early<S: RawStream>(mut stream: S, unread: u64) {
     }
 }
 
+/// 头部就超限时不知道还有多少体要排空：读一点丢一点，到时限为止。
+/// 目的与 [`finish_early`] 一样——让客户端读得到已经写出去的 431，
+/// 而不是只看到 Connection reset。
+fn drain_until_deadline<S: RawStream>(mut stream: S) {
+    let _ = stream.shutdown_write();
+    let deadline = Instant::now() + DRAIN_DEADLINE;
+    let mut sink = [0u8; 16 * 1024];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let _ = stream.set_timeout(Some(deadline - now));
+        match stream.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 /// 同时在线的连接数上限。每个连接一个 OS 线程，不设上限 = 一段本地脚本
 /// 就能把进程的线程数撑爆。
 const MAX_CONNECTIONS: usize = 64;
@@ -850,6 +918,13 @@ fn handle_connection<S: RawStream>(mut stream: S, bridge: Arc<dyn ApiBridge>, hu
                 }
             }
             HeadResult::Malformed => return,
+            HeadResult::TooLarge => {
+                // 头部就超限：说清楚，而不是默默断连。
+                let body = r#"{"error":"请求头过大"}"#.as_bytes();
+                let _ = stream.write_all(&response(431, reason_for(431), body));
+                drain_until_deadline(stream);
+                return;
+            }
             HeadResult::Head(head, rest) => break (head, rest),
         }
     };
@@ -858,6 +933,16 @@ fn handle_connection<S: RawStream>(mut stream: S, bridge: Arc<dyn ApiBridge>, hu
     // DNS rebinding 防御：Host 头必须点名本机（路由之前的闸）。
     if !is_local_host(head.headers.get("host").map(String::as_str)) {
         let body = r#"{"error":"非本机 Host 请求被拒绝"}"#.as_bytes();
+        let _ = stream.write_all(&response(403, reason_for(403), body));
+        finish_early(stream, unread_body(&head, &body_buf));
+        return;
+    }
+    // 跨站防御（CSRF）：带 Origin 的请求必须来自本机。浏览器发起的跨站
+    // POST 一定带 Origin；不带的是命令行客户端，放行。没有这道闸时，
+    // 任意网页都能往桌面推通知、清历史、跑脚本——Host 头挡不住它，
+    // 浏览器发的 Host 就是 127.0.0.1。
+    if !origin_gate(&head.headers) {
+        let body = r#"{"error":"非本机 Origin，请求被拒绝"}"#.as_bytes();
         let _ = stream.write_all(&response(403, reason_for(403), body));
         finish_early(stream, unread_body(&head, &body_buf));
         return;
@@ -875,14 +960,7 @@ fn handle_connection<S: RawStream>(mut stream: S, bridge: Arc<dyn ApiBridge>, hu
         .map(|v| v.to_lowercase().contains("websocket"))
         .unwrap_or(false);
     if is_upgrade {
-        // WS 没有同源闸可言，浏览器可随意尝试——Origin 是分辨器。
-        if let Some(origin) = head.headers.get("origin")
-            && !is_allowed_origin(origin)
-        {
-            let body = r#"{"error":"非本机 Origin，拒绝升级"}"#.as_bytes();
-            let _ = stream.write_all(&response(403, reason_for(403), body));
-            return;
-        }
+        // Origin 闸在上面已经跑过（对所有方法生效），这里不再重复。
         // RFC 6455 §4.2.1：只讲 13。
         if let Some(version) = head.headers.get("sec-websocket-version")
             && version != "13"
@@ -1164,9 +1242,9 @@ mod tests {
     }
 
     impl ApiBridge for FakeBridge {
-        fn deliver(&self, item: CardPayload) -> PushOutcome {
+        fn deliver(&self, item: CardPayload) -> Option<PushOutcome> {
             self.items.lock().unwrap().push(item);
-            PushOutcome::Displayed
+            Some(PushOutcome::Displayed)
         }
 
         fn send(&self, command: Command) {
@@ -1248,6 +1326,15 @@ mod tests {
             parse_request_head(b"garbage\r\n\r\n"),
             HeadResult::Malformed
         ));
+        // 头部超限是 TooLarge（有自己的状态码），不是畸形。
+        let huge = format!(
+            "GET / HTTP/1.1\r\nX-Big: {}\r\n\r\n",
+            "x".repeat(MAX_HEAD_LENGTH)
+        );
+        assert!(matches!(
+            parse_request_head(huge.as_bytes()),
+            HeadResult::TooLarge
+        ));
         // 负 Content-Length 是畸形，不是 0。
         assert!(matches!(
             parse_request_head(b"POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n"),
@@ -1265,6 +1352,29 @@ mod tests {
         assert!(is_allowed_origin("http://127.0.0.1"));
         assert!(is_allowed_origin("file://"));
         assert!(!is_allowed_origin("http://evil.example.com"));
+    }
+
+    /// Origin 闸：本机来源放行，外站来源与 `null` 拒绝。
+    #[::core::prelude::v1::test]
+    fn origin_gate_only_lets_local_origins_through() {
+        // 带端口的本机来源算数：浏览器发的 Origin 就是带端口的。
+        assert!(is_allowed_origin("http://127.0.0.1:5173"));
+        assert!(is_allowed_origin("http://localhost:3000"));
+        assert!(is_allowed_origin("https://localhost"));
+        assert!(is_allowed_origin("http://[::1]:4770"));
+        // 外站与伪 Origins 一律拒绝。
+        assert!(!is_allowed_origin("https://evil.example.com"));
+        assert!(!is_allowed_origin("http://localhost.evil.example.com"));
+        assert!(!is_allowed_origin("null"));
+        assert!(!is_allowed_origin(""));
+
+        // 不带 Origin = 命令行客户端，放行。
+        assert!(origin_gate(&HashMap::new()));
+        let mut headers = HashMap::new();
+        headers.insert("origin".to_string(), "http://127.0.0.1:5173".to_string());
+        assert!(origin_gate(&headers));
+        headers.insert("origin".to_string(), "https://evil.example.com".to_string());
+        assert!(!origin_gate(&headers));
     }
 
     #[::core::prelude::v1::test]
@@ -1484,6 +1594,31 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn history_limit_is_capped() {
+        let b = bridge();
+        for i in 0..80 {
+            b.items.lock().unwrap().push(item(&format!("t{i}")));
+        }
+        let d = as_dyn(&b);
+        let mut q = HashMap::new();
+        q.insert("limit".to_string(), "1000".to_string());
+        let (status, v) = route(&d, "GET", "/v1/history", &q, None);
+        assert_eq!(status, 200);
+        assert_eq!(
+            v["items"].as_array().unwrap().len(),
+            MAX_HISTORY_LIMIT,
+            "limit 钳到上限，不会一次回一堆"
+        );
+        // 缺省与下限。
+        let (_, v) = route(&d, "GET", "/v1/history", &HashMap::new(), None);
+        assert_eq!(v["items"].as_array().unwrap().len(), 20);
+        let mut q = HashMap::new();
+        q.insert("limit".to_string(), "0".to_string());
+        let (_, v) = route(&d, "GET", "/v1/history", &q, None);
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
     fn status_shape_has_pending_zero() {
         let b = bridge();
         b.items.lock().unwrap().push(item("t"));
@@ -1514,8 +1649,8 @@ mod tests {
         /// 什么都不答的桥：actor 没起来时的样子。
         struct DeadBridge;
         impl ApiBridge for DeadBridge {
-            fn deliver(&self, _item: CardPayload) -> PushOutcome {
-                PushOutcome::Withheld
+            fn deliver(&self, _item: CardPayload) -> Option<PushOutcome> {
+                None
             }
             fn send(&self, _command: Command) {}
             fn status(&self) -> Option<StatusSnapshot> {
@@ -1531,6 +1666,22 @@ mod tests {
         assert_eq!(v["error"], "通知中心不可用");
         let (status, _) = route(&d, "GET", "/v1/history", &HashMap::new(), None);
         assert_eq!(status, 503);
+        // 推送没应答时不能说成 withheld（那是静默闸门的说法）。
+        let (status, v) = route(
+            &d,
+            "POST",
+            "/v1/push",
+            &HashMap::new(),
+            Some(r#"{"title":"t"}"#.as_bytes()),
+        );
+        assert_eq!(status, 503);
+        assert_eq!(v["error"], "通知中心不可用");
+        assert!(v.get("outcome").is_none(), "没应答就没有 outcome");
+        // WS 帧同理：结果帧说失败，不编一个 outcome。
+        let v = handle_ws_command(&d, r#"{"op":"push","ref":"r1","title":"t"}"#);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "通知中心不可用");
+        assert!(v.get("outcome").is_none());
     }
 
     #[::core::prelude::v1::test]
@@ -1710,9 +1861,9 @@ mod wire_tests {
     }
 
     impl ApiBridge for WireBridge {
-        fn deliver(&self, item: CardPayload) -> PushOutcome {
+        fn deliver(&self, item: CardPayload) -> Option<PushOutcome> {
             self.items.lock().unwrap().push(item);
-            PushOutcome::Displayed
+            Some(PushOutcome::Displayed)
         }
 
         fn send(&self, command: Command) {
@@ -1826,6 +1977,14 @@ mod wire_tests {
         post_request("/v1/push", body)
     }
 
+    /// 带 Origin 的 POST——跨站请求防御的现场。长度必须由代码算。
+    fn post_request_with_origin(path: &str, body: &str, origin: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+    }
+
     #[::core::prelude::v1::test]
     fn http_push_lands_in_history_and_status() {
         let (port, bridge) = tcp_server();
@@ -1904,6 +2063,43 @@ mod wire_tests {
         assert_eq!(status, 200);
     }
 
+    /// 跨站请求防御：网页发起的简单 POST（Content-Type: text/plain，免预检）
+    /// 带着外站 Origin 打本地接口，必须被拒。没有这道闸时，任何网页都能往
+    /// 用户桌面推通知、清历史、跑脚本。
+    #[::core::prelude::v1::test]
+    fn http_rejects_cross_origin_requests_on_every_door() {
+        let (port, bridge) = tcp_server();
+        for (path, body) in [
+            ("/v1/push", r#"{"title":"csrf"}"#),
+            ("/v1/clear", "{}"),
+            ("/v1/exec", "{}"),
+        ] {
+            let (status, _, response) = http(
+                port,
+                &post_request_with_origin(path, body, "https://evil.example.com"),
+            );
+            assert_eq!(status, 403, "外站 Origin 必须被拒：{response}");
+            assert!(response.contains("Origin"), "403 要说清原因：{response}");
+        }
+        assert!(
+            bridge.items.lock().unwrap().is_empty(),
+            "被拒的跨站请求不进历史"
+        );
+        assert!(bridge.events.lock().unwrap().is_empty(), "跨站请求不发命令");
+
+        // 本机来源照常放行（带端口也是本机）。
+        let (status, _, _) = http(
+            port,
+            &post_request_with_origin("/v1/push", r#"{"title":"local"}"#, "http://127.0.0.1:5173"),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(bridge.items.lock().unwrap().len(), 1);
+
+        // 不带 Origin 的命令行客户端放行。
+        let (status, _, _) = http(port, &push_request(r#"{"title":"cli"}"#));
+        assert_eq!(status, 200);
+    }
+
     #[::core::prelude::v1::test]
     fn http_oversized_body_is_413_not_malformed() {
         let (port, _) = tcp_server();
@@ -1965,6 +2161,26 @@ mod wire_tests {
             .expect("403 必须是可读的完整应答，不能是 Connection reset");
         let text = String::from_utf8_lossy(&buf).to_string();
         assert!(text.starts_with("HTTP/1.1 403"), "应答不完整：{text}");
+    }
+
+    /// 头部超限要有话说：431 + 原因，而不是默默断连（客户端只能看到
+    /// Connection reset，不知道哪里错了）。
+    #[::core::prelude::v1::test]
+    fn http_oversized_header_is_431_not_a_silent_reset() {
+        let (port, _) = tcp_server();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("连接 TCP");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let big = "x".repeat(MAX_HEAD_LENGTH + 1024);
+        let request = format!("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: {big}\r\n\r\n");
+        stream.write_all(request.as_bytes()).expect("写头部");
+        stream.flush().expect("flush");
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .expect("431 必须是可读的完整应答，不能是 Connection reset");
+        let text = String::from_utf8_lossy(&buf).to_string();
+        assert!(text.starts_with("HTTP/1.1 431"), "应答不完整：{text}");
+        assert!(text.contains("过大"), "431 要说清原因：{text}");
     }
 
     #[::core::prelude::v1::test]

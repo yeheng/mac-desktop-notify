@@ -772,7 +772,7 @@ fn font_menu_options(names: &[String], current: Option<&str>) -> Vec<(SharedStri
         .filter(|name| !name.is_empty())
         .collect();
     if let Some(name) = current
-        && !merged.iter().any(|have| *have == name)
+        && !merged.contains(&name)
     {
         merged.push(name);
         merged.sort_unstable();

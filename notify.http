@@ -3,6 +3,10 @@
 ###
 ### 本项目通过 macOS URL Scheme 接收通知。
 ###
+### 注意：URL Scheme 需要 .app 包（notch-notify:// 靠 Info.plist 的
+### CFBundleURLTypes 才会被 Launch Services 派发）。裸 `cargo run` 的
+### 二进制收不到深链；用 HTTP API 则随时可用。
+###
 ### 文件分两部分：
 ###   · `exec: ...` 行是**终端命令**，复制到终端运行即可，
 ###     也可嵌入 CI/CD 脚本、Alfred/Raycast 工作流等。

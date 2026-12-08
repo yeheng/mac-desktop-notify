@@ -5,6 +5,7 @@
 
 mod ack_store;
 mod api;
+mod atomic_file;
 mod card;
 mod center;
 mod config;

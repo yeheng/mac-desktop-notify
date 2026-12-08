@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>__APP_NAME__</string>
+    <key>CFBundleDisplayName</key>
+    <string>通知中心</string>
+    <key>CFBundleIdentifier</key>
+    <string>__BUNDLE_ID__</string>
+    <key>CFBundleExecutable</key>
+    <string>__APP_NAME__</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>__VERSION__</string>
+    <key>CFBundleVersion</key>
+    <string>__VERSION__</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <!-- 菜单栏 Accessory：不占 Dock，关掉面板也不退进程。 -->
+    <key>LSUIElement</key>
+    <true/>
+    <!-- notch-notify:// 深链的入口。
+         没有这段声明，Launch Services 不会把 URL 派发给应用——
+         深链整条路就不存在（url_ingress.rs 的解析器也就白写了）。 -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>notch-notify</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>notch-notify</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>

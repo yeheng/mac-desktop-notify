@@ -1,10 +1,15 @@
-//! 配置：一个结构体、一个文件。启动优先级 **默认值 → `NC_*` 环境变量 →
-//! `settings.json`**（文件是设置存储，覆盖环境）。`NC_SILENCED` 只播种运行时
+//! 配置：一个结构体、一个文件。启动优先级 **默认值 → `settings.json`
+//! → `NC_*` 环境变量**（环境变量最后生效）。`NC_SILENCED` 只播种运行时
 //! 静默，永不持久化。主题、横幅几何和停留时长也在这个文件里；没写的字段保持默认。
 //!
-//! 落盘目录 `~/Library/Application Support/GpuiNc/`——与 Tauri 版的
-//! `NcReplica/`、Swift 版的 `MacDesktopNotify/` 都不同，三版互不覆盖对方的
-//! 历史与设置；只有 Unix socket 路径是共享契约（`MacDesktopNotify/api.sock`）。
+//! 环境变量压过文件，是为了让 `NC_HTTP=0` / `NC_SOCKET=0` 这类“出事时
+//! 用环境变量关掉接口”的手柄一直有效：文件是设置面板写出来的，它会带上
+//! 全部字段（包括 httpEnabled），所以「文件覆盖环境」等于让逃生阀
+//! 第一次改设置就失效。
+//!
+//! 落盘目录 `~/Library/Application Support/GpuiNc/`——设置与历史都是本版
+//! 私有的；只有脚本目录、回执目录与 Unix socket 路径在
+//! `MacDesktopNotify/` 下，那是客户端契约（见 README），不能改。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -314,8 +319,9 @@ impl Default for Config {
     }
 }
 
-fn env_flag(name: &str) -> Option<bool> {
-    let raw = std::env::var(name).ok()?;
+/// 同 [`env_flag`]，但取值由调用方给。
+fn env_flag_from(name: &str, env: &impl Fn(&str) -> Option<String>) -> Option<bool> {
+    let raw = env(name)?;
     Some(matches!(
         raw.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
@@ -323,15 +329,22 @@ fn env_flag(name: &str) -> Option<bool> {
 }
 
 impl Config {
-    /// 默认值 → 环境变量 → 文件。读不动的设置文件归档而不是覆盖。
+    /// 默认值 → 文件 → 环境变量。读不动的设置文件忽略而不是覆盖。
     pub fn load() -> Self {
         Self::load_from(&settings_path())
     }
 
     /// 同 [`Config::load`]，但文件路径由调用方给（测试与便携模式）。
     pub fn load_from(path: &std::path::Path) -> Self {
+        Self::load_with(path, &|name| std::env::var(name).ok())
+    }
+
+    /// 同 [`Config::load_from`]，但环境变量由调用方给。
+    ///
+    /// 取值做成参数是为了可测：并行测试里改进程的环境变量是危险事
+    /// （别的线程可能正在读它）。
+    pub fn load_with(path: &std::path::Path, env: &impl Fn(&str) -> Option<String>) -> Self {
         let mut config = Self::default();
-        config.apply_env();
         if path.exists() {
             match std::fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
@@ -341,38 +354,42 @@ impl Config {
                 Err(e) => eprintln!("[config] 设置文件读取失败，忽略：{e}"),
             }
         }
+        // 环境变量最后生效：`NC_HTTP=0` 这类手柄得一直有效，不能被
+        // 设置文件（设置面板写出来的，带全部字段）吃掉。
+        config.apply_env_with(env);
         config.sanitize()
     }
 
-    pub fn apply_env(&mut self) {
-        if let Some(v) = env_flag("NC_SILENCED") {
+    /// 环境变量盖到配置上。没设的变量不动当前值。
+    pub fn apply_env_with(&mut self, env: &impl Fn(&str) -> Option<String>) {
+        if let Some(v) = env_flag_from("NC_SILENCED", env) {
             self.silenced = v;
         }
-        if let Some(v) = env_flag("NC_AGE_OUT_CRITICALS") {
+        if let Some(v) = env_flag_from("NC_AGE_OUT_CRITICALS", env) {
             self.age_out_criticals = v;
         }
-        if let Some(v) = env_flag("NC_HTTP") {
+        if let Some(v) = env_flag_from("NC_HTTP", env) {
             self.http_enabled = v;
         }
-        if let Some(v) = env_flag("NC_SOCKET") {
+        if let Some(v) = env_flag_from("NC_SOCKET", env) {
             self.socket_enabled = v;
         }
-        if let Ok(raw) = std::env::var("NC_HTTP_PORT")
+        if let Some(raw) = env("NC_HTTP_PORT")
             && let Ok(port) = raw.trim().parse::<u16>()
         {
             self.http_port = port;
         }
-        if let Ok(raw) = std::env::var("NC_POSITION")
+        if let Some(raw) = env("NC_POSITION")
             && let Some(position) = ToastPosition::parse(&raw)
         {
             self.position = position;
         }
-        if let Ok(raw) = std::env::var("NC_SYSTEM_NOTIFICATION")
+        if let Some(raw) = env("NC_SYSTEM_NOTIFICATION")
             && let Some(mode) = SystemNotificationMode::parse(&raw)
         {
             self.system_notification_mode = mode;
         }
-        if let Ok(raw) = std::env::var("NC_DWELL")
+        if let Some(raw) = env("NC_DWELL")
             && let Some(dwell) = norm_timeout(raw.trim().parse::<f64>().ok())
         {
             self.dwell_seconds = dwell;
@@ -398,14 +415,9 @@ impl Config {
     /// 写到指定路径。原子写（tmp + rename）：崩溃不留半档。
     /// `silenced` 是运行时状态，`serde` 跳过它，永不落盘。
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         // 缩进写：这个文件是要给人手改的。
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, path)
+        crate::atomic_file::write_atomic(path, &bytes)
     }
 
     /// 把越界值收回合法区间：设置文件是手写的，不能信任。
@@ -616,6 +628,47 @@ mod tests {
         assert!(config.silenced, "NC_SILENCED 永不被文件覆盖");
         assert_eq!(config.dwell_seconds, 9.0);
         assert!(!config.http_enabled);
+    }
+
+    /// 优先级：默认值 → 文件 → 环境变量。
+    ///
+    /// 环境变量压过文件，是为了让 `NC_HTTP=0` / `NC_SOCKET=0` 这类
+    /// “出事时用环境变量关掉接口”的手柄一直有效——设置面板写出来的
+    /// 文件带着全部字段（包括 httpEnabled），文件优先等于第一次改
+    /// 设置就把逃生阀弄失效。
+    #[test]
+    fn env_overrides_the_settings_file() {
+        let dir = std::env::temp_dir().join(format!("nc-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let seed = Config {
+            http_enabled: true,
+            http_port: 4770,
+            socket_enabled: true,
+            dwell_seconds: 5.0,
+            ..Config::default()
+        };
+        seed.save_to(&path).unwrap();
+
+        // 文件压过默认值。
+        let config = Config::load_with(&path, &|_| None);
+        assert!(config.http_enabled);
+        assert_eq!(config.http_port, 4770);
+
+        // 环境变量压过文件：关接口、换端口。
+        let config = Config::load_with(&path, &|name| match name {
+            "NC_HTTP" => Some("0".into()),
+            "NC_SOCKET" => Some("0".into()),
+            "NC_HTTP_PORT" => Some("14770".into()),
+            "NC_DWELL" => Some("9".into()),
+            _ => None,
+        });
+        assert!(!config.http_enabled, "NC_HTTP=0 必须赢过文件里的 true");
+        assert!(!config.socket_enabled, "NC_SOCKET=0 必须赢过文件里的 true");
+        assert_eq!(config.http_port, 14770);
+        assert_eq!(config.dwell_seconds, 9.0);
+
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub fn now_epoch() -> i64 {
 /// 历史面板的时间戳：
 /// - 刚刚 / N 分钟前（一小时内）
 /// - 今天 HH:MM
+/// - 昨天 HH:MM
 /// - 今年 MM-DD HH:MM
 /// - 更早 YYYY-MM-DD
 pub fn format_timestamp(epoch_secs: f64, now: i64) -> String {

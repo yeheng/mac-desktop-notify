@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::model::{
     ActionKind, ActionOption, CardPayload, NotificationAction, StatusLine, Urgency, now_secs,
-    truncate, valid_script, valid_url,
+    truncate, valid_action_url, valid_open_url, valid_script,
 };
 use crate::url_ingress::parse_ack;
 
@@ -98,7 +98,7 @@ pub fn norm_actions(raw: &[Value]) -> Vec<NotificationAction> {
                 .or_else(|| {
                     a["url"]
                         .as_str()
-                        .filter(|s| valid_url(s))
+                        .filter(|s| valid_action_url(s))
                         .map(|url| ActionKind::Url {
                             url: url.to_owned(),
                         })
@@ -303,7 +303,7 @@ pub fn validate(body: &[u8]) -> Result<CardPayload, (u16, Value)> {
         group: norm_group(push.group.as_deref()),
         tags: norm_tags(push.tags.unwrap_or_default()),
         read: false,
-        click_url: push.click_url.filter(|s| valid_url(s)),
+        click_url: push.click_url.filter(|s| valid_open_url(s)),
         island: norm_island(push.island),
         script: push.script,
         occurrences: 1,
@@ -478,6 +478,30 @@ mod tests {
             item.actions[0].options[0].value.len(),
             MAX_OPTION_VALUE_LENGTH
         );
+    }
+
+    /// 只有能交给系统打开的链接算数：`file://` / `javascript:` 能过
+    /// `Url::parse`，但点下去会把本地文件打开（`.app` 还会直接启动）。
+    /// 回执链接是例外——它写文件，不打开。
+    #[test]
+    fn only_openable_schemes_survive() {
+        let item = validate_json(json!({
+            "title": "x",
+            "clickUrl": "file:///Applications/Calculator.app",
+            "actions": [
+                {"label": "app", "url": "file:///Applications/Calculator.app"},
+                {"label": "js", "url": "javascript:alert(1)"},
+                {"label": "web", "url": "https://u.example"},
+                {"label": "mail", "url": "mailto:a@example.com"},
+                {"label": "ack", "url": "notch-notify://ack?token=t-1&input=1"}
+            ]
+        }))
+        .unwrap();
+        assert!(item.click_url.is_none(), "file:// 不能当点击链接");
+        let labels: Vec<&str> = item.actions.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["web", "mail", "ack"]);
+        // 回执链接仍然要批注。
+        assert!(item.actions[2].wants_comment);
     }
 
     #[test]

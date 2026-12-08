@@ -78,9 +78,6 @@ impl NotificationHistoryStore {
 
     /// 原子写：tmp + rename（崩溃不留半档）。
     pub fn save(&self, log: &NotificationLog) -> std::io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let snapshot = HistorySnapshot {
             schema_version: CURRENT_SCHEMA_VERSION,
             items: log.history().to_vec(),
@@ -91,9 +88,7 @@ impl NotificationHistoryStore {
             },
         };
         let bytes = serde_json::to_vec(&snapshot).map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &self.path)
+        crate::atomic_file::write_atomic(&self.path, &bytes)
     }
 }
 
