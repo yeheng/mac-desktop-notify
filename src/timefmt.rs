@@ -75,6 +75,12 @@ pub fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+/// 此刻的本地钟点（分钟数，0…1439）。定时静默按它判定。
+pub fn local_minute_of_day() -> u32 {
+    let (_, _, _, hour, minute) = civil_local(now_epoch());
+    (hour.clamp(0, 23) as u32) * 60 + (minute.clamp(0, 59) as u32)
+}
+
 /// 历史面板的时间戳：
 /// - 刚刚 / N 分钟前（一小时内）
 /// - 今天 HH:MM

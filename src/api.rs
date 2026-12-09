@@ -25,9 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::center::{Bridge, Command, StatusSnapshot};
+use crate::center::{AskOutcome, Bridge, Command, StatusSnapshot, WaitSink};
 use crate::hub::{Hub, poll};
-use crate::model::{CardPayload, NotificationAction, PushOutcome};
+use crate::model::{ActionResolution, CardPayload, LivePatch, NotificationAction, PushOutcome};
 use crate::validator;
 
 // ── 桥接：actor 往返（测试换假实现） ──────────────────────────────────
@@ -52,11 +52,32 @@ pub trait ApiBridge: Send + Sync + 'static {
             "logs": [],
         })
     }
+    /// `/v1/ask`：上屏并阻塞到用户决策、卡片离屏或 `wait` 到期。
+    /// 默认实现没有等待者机制——回 `None`，路由层回 503。
+    fn ask(&self, item: CardPayload, wait: Duration) -> Option<AskOutcome> {
+        let _ = (item, wait);
+        None
+    }
+    /// `PATCH /v1/live/{group}`：原地改这一组最新的一张在屏卡。
+    /// `Some(true)` = 改到了；`Some(false)` = 该组没有在屏的卡（不是错误）；
+    /// `None` = 通知中心没应答。
+    fn update_live(&self, group: String, patch: LivePatch) -> Option<bool> {
+        let _ = (group, patch);
+        None
+    }
 }
 
 impl ApiBridge for Bridge {
     fn deliver(&self, item: CardPayload) -> Option<PushOutcome> {
         Bridge::deliver(self, item)
+    }
+
+    fn ask(&self, item: CardPayload, wait: Duration) -> Option<AskOutcome> {
+        Bridge::ask(self, item, wait)
+    }
+
+    fn update_live(&self, group: String, patch: LivePatch) -> Option<bool> {
+        Bridge::update_live(self, group, patch)
     }
 
     fn send(&self, command: Command) {
@@ -296,6 +317,40 @@ pub fn origin_gate(headers: &HashMap<String, String>) -> bool {
     }
 }
 
+/// 监听地址是不是回环（只有本机够得着）。
+pub fn is_loopback_bind(bind: &str) -> bool {
+    let host = bind.trim();
+    host.is_empty()
+        || host == "127.0.0.1"
+        || host == "localhost"
+        || host == "::1"
+        || host.starts_with("127.")
+}
+
+/// `Authorization: Bearer <令牌>` 对不对。
+///
+/// 令牌比的是**字节**（不是字符）：令牌是 ASCII，用字节比避免 Unicode
+/// 规范化把两个不同的令牌看成同一个。
+pub fn bearer_ok(headers: &HashMap<String, String>, token: &str) -> bool {
+    let Some(value) = headers.get("authorization") else {
+        return false;
+    };
+    let Some(rest) = value.trim().strip_prefix("Bearer ") else {
+        return false;
+    };
+    let given = rest.trim().as_bytes();
+    let expected = token.as_bytes();
+    // 长度不同就直接拒（不补齐——长度泄露不是威胁）。
+    if given.len() != expected.len() {
+        return false;
+    }
+    given
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
 /// RFC 6455 的 Sec-WebSocket-Key：存在且是合法 base64（Swift handshakeKey）。
 fn valid_ws_key(key: &str) -> bool {
     if key.is_empty() || !key.len().is_multiple_of(4) {
@@ -448,6 +503,14 @@ pub struct HistoryItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native: Option<bool>,
     pub withheld: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<ActionResolution>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub fn history_item_dto(item: &CardPayload, read: bool) -> HistoryItemDto {
@@ -464,14 +527,81 @@ pub fn history_item_dto(item: &CardPayload, read: bool) -> HistoryItemDto {
         read,
         native: item.native,
         withheld: item.withheld,
+        pinned: item.pinned,
+        resolution: item.resolution.clone(),
     }
 }
 
 fn known_path(path: &str) -> bool {
     matches!(
         path,
-        "/v1/push" | "/v1/clear" | "/v1/exec" | "/v1/silence" | "/v1/history" | "/v1/status"
-    )
+        "/v1/push"
+            | "/v1/ask"
+            | "/v1/clear"
+            | "/v1/exec"
+            | "/v1/silence"
+            | "/v1/history"
+            | "/v1/status"
+    ) || live_group(path).is_some()
+}
+
+/// `/v1/live/{group}` 的组名（百分号解码后）。没有组名就不是这条路由。
+fn live_group(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/v1/live/")?;
+    let group = percent_decode(rest);
+    (!group.trim().is_empty()).then_some(group)
+}
+
+/// `/v1/ask` 的等待上限（秒）。缺省 2 分钟；下限 1 秒，上限 10 分钟。
+const ASK_WAIT_DEFAULT: f64 = 120.0;
+const ASK_WAIT_RANGE: (f64, f64) = (1.0, 600.0);
+
+/// 同时阻塞在 `/v1/ask` 上的连接数上限。每条等待占住一个 OS 线程，
+/// 不设上限的话 64 条连接全被提问占死，普通推送就进不来了。
+const MAX_ASKS: usize = 16;
+static ASKS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// 提问名额：拿到就占一个，函数返回（无论成败）时归还。
+struct AskSlot;
+
+impl AskSlot {
+    fn acquire() -> Option<Self> {
+        let in_flight = ASKS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) + 1;
+        if in_flight > MAX_ASKS {
+            ASKS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+impl Drop for AskSlot {
+    fn drop(&mut self) {
+        ASKS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 读出 `waitTimeout`（秒）。缺席/null = 缺省；不是数字 = 400；越界夹到范围内。
+fn ask_wait(body: &[u8]) -> Result<Duration, (u16, Value)> {
+    let raw: Value = serde_json::from_slice(body)
+        .map_err(|_| validator::error(400, "请求体不是合法 JSON", None))?;
+    wait_from_field(raw.get("waitTimeout"))
+}
+
+/// `waitTimeout` 字段 → 等待时长。HTTP 体与 WS 帧共用。
+fn wait_from_field(field: Option<&Value>) -> Result<Duration, (u16, Value)> {
+    let Some(field) = field.filter(|v| !v.is_null()) else {
+        return Ok(Duration::from_secs_f64(ASK_WAIT_DEFAULT));
+    };
+    let Some(seconds) = field.as_f64().filter(|s| s.is_finite()) else {
+        return Err(validator::error(
+            400,
+            "waitTimeout 必须是数字（秒）",
+            Some("waitTimeout"),
+        ));
+    };
+    let (low, high) = ASK_WAIT_RANGE;
+    Ok(Duration::from_secs_f64(seconds.clamp(low, high)))
 }
 
 /// 一次请求 → 一次 JSON 应答。错误形状统一 `{"error", "field"?}`。
@@ -498,6 +628,45 @@ pub fn route(
                     None => validator::error(503, "通知中心不可用", None),
                 },
                 Err((status, e)) => (status, e),
+            }
+        }
+        ("POST", "/v1/ask") => {
+            let Some(body) = body else {
+                return validator::error(400, "请求体不是合法 JSON", None);
+            };
+            let wait = match ask_wait(body) {
+                Ok(wait) => wait,
+                Err(error) => return error,
+            };
+            let item = match validator::validate(body) {
+                Ok(item) => item,
+                Err(error) => return error,
+            };
+            let Some(_slot) = AskSlot::acquire() else {
+                return validator::error(429, "同时等待的提问太多", None);
+            };
+            match bridge.ask(item.clone(), wait) {
+                // 结局都在 body 里（status 字段区分），HTTP 恒 200：
+                // 提问本身成功了，「用户没理」不是协议错误。
+                Some(outcome) => (200, outcome.to_json(item.id)),
+                None => validator::error(503, "通知中心不可用", None),
+            }
+        }
+        ("PATCH", p) if live_group(p).is_some() => {
+            let Some(body) = body else {
+                return validator::error(400, "请求体不是合法 JSON", None);
+            };
+            let patch = match validator::validate_patch(body) {
+                Ok(patch) => patch,
+                Err(error) => return error,
+            };
+            let Some(group) = validator::norm_group(live_group(p).as_deref()) else {
+                return validator::error(400, "group 参数缺失或为空", Some("group"));
+            };
+            match bridge.update_live(group.clone(), patch) {
+                // 卡片已经离屏不是错误：进度上报的循环不该为此刷一屏错误。
+                Some(updated) => (200, json!({"ok": true, "updated": updated, "group": group})),
+                None => validator::error(503, "通知中心不可用", None),
             }
         }
         ("POST", "/v1/clear") => {
@@ -637,6 +806,8 @@ struct WsCommand {
     input: Option<Value>,
     timeout_ms: Option<i64>,
     minutes: Option<i64>,
+    /// 故意不收窄成 f64：给错类型时要报「waitTimeout 必须是数字」，不是「帧不是合法 JSON」。
+    wait_timeout: Option<Value>,
 }
 
 /// 结果帧：nil 字段省略（Swift JSONEncoder encodeIfPresent 同款），
@@ -728,6 +899,63 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
             }
             v["logs"] = outcome.get("logs").cloned().unwrap_or_else(|| json!([]));
             v
+        }
+        "ask" => {
+            // WS 不阻塞：结果帧先回「已上屏」，结局稍后走 `askResult` 帧。
+            let body = json!({
+                "title": cmd.title,
+                "body": cmd.body,
+                "urgency": cmd.urgency,
+                "timeout": cmd.timeout,
+                "group": cmd.group,
+                "actions": cmd.actions.unwrap_or_default(),
+                "blocks": cmd.blocks,
+                "island": cmd.island,
+                "script": cmd.script,
+                "clickUrl": cmd.click_url,
+                "tags": cmd.tags.unwrap_or_default(),
+                "native": cmd.native,
+            });
+            let wait = match wait_from_field(cmd.wait_timeout.as_ref()) {
+                Ok(wait) => wait,
+                Err((_, error)) => {
+                    return ws_result_error(ref_id, error["error"].as_str().unwrap_or("非法提问"));
+                }
+            };
+            match validator::validate(body.to_string().as_bytes()) {
+                Ok(item) => {
+                    let id = item.id.to_string();
+                    bridge.send(Command::Ask(Box::new(item), wait, WaitSink::Broadcast));
+                    let mut v = ws_result(ref_id, true);
+                    v["id"] = id.into();
+                    v["pending"] = true.into();
+                    v
+                }
+                Err((_, e)) => ws_result_error(ref_id, e["error"].as_str().unwrap_or("非法提问")),
+            }
+        }
+        "update" => {
+            // 原地改在屏的卡。补丁体从帧里现取：缺席的字段不动，不存在的字段忽略。
+            let Some(group) = validator::norm_group(cmd.group.as_deref()) else {
+                return ws_result_error(ref_id, "缺少 group");
+            };
+            let patch_body = json!({
+                "title": cmd.title,
+                "body": cmd.body,
+                "island": cmd.island,
+                "actions": cmd.actions,
+            });
+            match validator::validate_patch(patch_body.to_string().as_bytes()) {
+                Ok(patch) => {
+                    bridge.send(Command::UpdateLive {
+                        group,
+                        patch: Box::new(patch),
+                        reply: None,
+                    });
+                    ws_result(ref_id, true)
+                }
+                Err((_, e)) => ws_result_error(ref_id, e["error"].as_str().unwrap_or("非法补丁")),
+            }
         }
         _ => ws_result_error(ref_id, "未知操作"),
     }
@@ -897,7 +1125,12 @@ impl Drop for ConnectionGuard {
     }
 }
 
-fn handle_connection<S: RawStream>(mut stream: S, bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>) {
+fn handle_connection<S: RawStream>(
+    mut stream: S,
+    bridge: Arc<dyn ApiBridge>,
+    hub: Arc<Hub>,
+    token: Option<String>,
+) {
     if CONNECTIONS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
         CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
         let body = r#"{"error":"连接数已达上限"}"#.as_bytes();
@@ -930,8 +1163,20 @@ fn handle_connection<S: RawStream>(mut stream: S, bridge: Arc<dyn ApiBridge>, hu
     };
     let (head, mut body_buf) = head;
 
+    // 令牌闸：设了令牌就必须带对。放在 Host 闸之前——不对的令牌不該看到
+    // 「你的 Host 不对」这种信息。
+    if let Some(token) = &token
+        && !bearer_ok(&head.headers, token)
+    {
+        let body = r#"{"error":"需要有效的 Bearer 令牌"}"#.as_bytes();
+        let _ = stream.write_all(&response(401, "Unauthorized", body));
+        finish_early(stream, unread_body(&head, &body_buf));
+        return;
+    }
     // DNS rebinding 防御：Host 头必须点名本机（路由之前的闸）。
-    if !is_local_host(head.headers.get("host").map(String::as_str)) {
+    // 远程监听（带令牌）时这条不适用：远端来的请求 Host 就是它的域名。
+    let remote = token.is_some();
+    if !remote && !is_local_host(head.headers.get("host").map(String::as_str)) {
         let body = r#"{"error":"非本机 Host 请求被拒绝"}"#.as_bytes();
         let _ = stream.write_all(&response(403, reason_for(403), body));
         finish_early(stream, unread_body(&head, &body_buf));
@@ -941,7 +1186,7 @@ fn handle_connection<S: RawStream>(mut stream: S, bridge: Arc<dyn ApiBridge>, hu
     // POST 一定带 Origin；不带的是命令行客户端，放行。没有这道闸时，
     // 任意网页都能往桌面推通知、清历史、跑脚本——Host 头挡不住它，
     // 浏览器发的 Host 就是 127.0.0.1。
-    if !origin_gate(&head.headers) {
+    if !remote && !origin_gate(&head.headers) {
         let body = r#"{"error":"非本机 Origin，请求被拒绝"}"#.as_bytes();
         let _ = stream.write_all(&response(403, reason_for(403), body));
         finish_early(stream, unread_body(&head, &body_buf));
@@ -1130,10 +1375,34 @@ pub fn listener_problems() -> Vec<String> {
 
 /// 绑定 TCP 监听。返回**实际**端口（传入 0 = 让系统分配）——测试需要它。
 pub fn start_tcp(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, port: u16) -> Option<u16> {
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+    start_tcp_on(bridge, hub, "127.0.0.1", port, None)
+}
+
+/// 绑到指定地址。`token` 有值时每个请求都要带 `Authorization: Bearer <令牌>`。
+///
+/// 绑到**非回环**地址却没给令牌 = 把接口开到网络上还没锁：直接拒绝启动。
+/// 这是刻意的：没有鉴权的远程通知接口等于把桌面上的内容送给整个局域网。
+pub fn start_tcp_on(
+    bridge: Arc<dyn ApiBridge>,
+    hub: Arc<Hub>,
+    bind: &str,
+    port: u16,
+    token: Option<&str>,
+) -> Option<u16> {
+    let bind = bind.trim();
+    let bind = if bind.is_empty() { "127.0.0.1" } else { bind };
+    if !is_loopback_bind(bind) && token.is_none() {
+        *flags().http_error.lock().unwrap() = Some(format!(
+            "拒绝监听 {bind}：远程访问必须设置 Bearer 令牌（httpToken）"
+        ));
+        *HTTP_PORT.lock().unwrap() = None;
+        return None;
+    }
+    let token = token.map(|t| t.to_owned()).filter(|t| !t.is_empty());
+    let listener = match TcpListener::bind((bind, port)) {
         Ok(l) => l,
         Err(e) => {
-            *flags().http_error.lock().unwrap() = Some(format!("端口 {port} 无法监听：{e}"));
+            *flags().http_error.lock().unwrap() = Some(format!("{bind}:{port} 无法监听：{e}"));
             *HTTP_PORT.lock().unwrap() = None;
             return None;
         }
@@ -1147,7 +1416,8 @@ pub fn start_tcp(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, port: u16) -> Option
             let Ok(stream) = stream else { continue };
             let bridge = bridge.clone();
             let hub = hub.clone();
-            std::thread::spawn(move || handle_connection(stream, bridge, hub));
+            let token = token.clone();
+            std::thread::spawn(move || handle_connection(stream, bridge, hub, token));
         }
     });
     bound
@@ -1192,7 +1462,8 @@ pub fn start_unix(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, preferred: &str) ->
             let Ok(stream) = stream else { continue };
             let bridge = bridge.clone();
             let hub = hub.clone();
-            std::thread::spawn(move || handle_connection(stream, bridge, hub));
+            // socket 是 0600 的本机文件，不走令牌。
+            std::thread::spawn(move || handle_connection(stream, bridge, hub, None));
         }
     });
     Some(path)
@@ -1201,7 +1472,13 @@ pub fn start_unix(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, preferred: &str) ->
 /// 启动两路监听（配置开关各管各的；失败进 flags 供 /v1/status 与设置页）。
 pub fn start(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, config: &crate::config::Config) {
     if config.http_enabled {
-        let _ = start_tcp(bridge.clone(), hub.clone(), config.http_port);
+        let _ = start_tcp_on(
+            bridge.clone(),
+            hub.clone(),
+            &config.http_bind,
+            config.http_port,
+            config.http_token.as_deref(),
+        );
     }
     if config.socket_enabled {
         start_unix(bridge, hub, &default_socket_path());
@@ -2306,5 +2583,482 @@ mod wire_tests {
             "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://evil.example.com\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
         );
         assert_eq!(status, 403);
+    }
+
+    /// 只会回答提问的假桥：记下等待时长，按剧本给结局。
+    struct AskBridge {
+        outcome: Mutex<Option<AskOutcome>>,
+        waits: Mutex<Vec<Duration>>,
+    }
+
+    /// 什么都不实现的桥：默认方法全回 None，用来验「没应答就说没应答」。
+    struct NoAskBridge;
+
+    impl ApiBridge for NoAskBridge {
+        fn deliver(&self, _item: CardPayload) -> Option<PushOutcome> {
+            None
+        }
+        fn send(&self, _command: Command) {}
+        fn status(&self) -> Option<StatusSnapshot> {
+            None
+        }
+        fn history(&self) -> Option<(Vec<CardPayload>, Vec<uuid::Uuid>)> {
+            None
+        }
+    }
+
+    impl ApiBridge for AskBridge {
+        fn deliver(&self, _item: CardPayload) -> Option<PushOutcome> {
+            Some(PushOutcome::Displayed)
+        }
+        fn send(&self, _command: Command) {}
+        fn status(&self) -> Option<StatusSnapshot> {
+            None
+        }
+        fn history(&self) -> Option<(Vec<CardPayload>, Vec<uuid::Uuid>)> {
+            None
+        }
+        fn ask(&self, _item: CardPayload, wait: Duration) -> Option<AskOutcome> {
+            self.waits.lock().unwrap().push(wait);
+            self.outcome.lock().unwrap().clone()
+        }
+    }
+
+    fn decided_outcome() -> AskOutcome {
+        AskOutcome::Decided(ActionResolution::recorded(
+            crate::model::Decision {
+                action: 0,
+                comment: Some("可以".into()),
+                option: Some(crate::model::ActionOption {
+                    label: "生产".into(),
+                    value: "prod".into(),
+                }),
+                decided_at: 1_700_000_000.0,
+            },
+            "批准".into(),
+            crate::model::DeliveryState::Done,
+        ))
+    }
+
+    fn ask_bridge(outcome: Option<AskOutcome>) -> Arc<dyn ApiBridge> {
+        Arc::new(AskBridge {
+            outcome: Mutex::new(outcome),
+            waits: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn ask_route_returns_the_outcome_in_the_body() {
+        let bridge = ask_bridge(Some(decided_outcome()));
+        let (status, v) = route(
+            &bridge,
+            "POST",
+            "/v1/ask",
+            &HashMap::new(),
+            Some(r#"{"title":"部署?","actions":[{"label":"批准","reply":true}]}"#.as_bytes()),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(v["status"], "decided");
+        assert_eq!(v["label"], "批准");
+        assert_eq!(v["comment"], "可以");
+        assert_eq!(v["option"], json!({"label": "生产", "value": "prod"}));
+        assert_eq!(v["decidedAt"], 1_700_000_000.0);
+        assert_eq!(v["delivery"], json!({"state": "done"}));
+        assert!(v["id"].is_string());
+    }
+
+    /// 失败、离屏、拦下、超时都走 200 + `status`：提问本身成功了，
+    /// 「用户没理」不是协议错误。
+    #[::core::prelude::v1::test]
+    fn ask_route_reports_every_ending_with_status_200() {
+        let endings = [
+            (
+                AskOutcome::Failed(ActionResolution::recorded(
+                    crate::model::Decision {
+                        action: 0,
+                        comment: None,
+                        option: None,
+                        decided_at: 1.0,
+                    },
+                    "批准".into(),
+                    crate::model::DeliveryState::Failed {
+                        reason: "HTTP 500".into(),
+                    },
+                )),
+                "failed",
+            ),
+            (
+                AskOutcome::Dismissed(crate::model::DismissReason::Closed),
+                "dismissed",
+            ),
+            (AskOutcome::Withheld, "withheld"),
+            (AskOutcome::TimedOut, "timeout"),
+        ];
+        for (outcome, status_name) in endings {
+            let bridge = ask_bridge(Some(outcome));
+            let (status, v) = route(
+                &bridge,
+                "POST",
+                "/v1/ask",
+                &HashMap::new(),
+                Some(r#"{"title":"部署?"}"#.as_bytes()),
+            );
+            assert_eq!(status, 200, "{status_name} 也回 200");
+            assert_eq!(v["status"], status_name);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn ask_route_clamps_the_wait_and_rejects_a_non_numeric_one() {
+        let bridge = Arc::new(AskBridge {
+            outcome: Mutex::new(Some(AskOutcome::TimedOut)),
+            waits: Mutex::new(Vec::new()),
+        });
+        let api: Arc<dyn ApiBridge> = bridge.clone();
+        let waits = |body: &str| {
+            let (status, _) = route(
+                &api,
+                "POST",
+                "/v1/ask",
+                &HashMap::new(),
+                Some(body.as_bytes()),
+            );
+            assert_eq!(status, 200);
+            bridge
+                .waits
+                .lock()
+                .unwrap()
+                .last()
+                .copied()
+                .expect("记下了等待时长")
+        };
+        assert_eq!(waits(r#"{"title":"t"}"#), Duration::from_secs_f64(120.0));
+        assert_eq!(
+            waits(r#"{"title":"t","waitTimeout":5}"#),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            waits(r#"{"title":"t","waitTimeout":99999}"#),
+            Duration::from_secs(600),
+            "上限夹到 10 分钟"
+        );
+        assert_eq!(
+            waits(r#"{"title":"t","waitTimeout":0}"#),
+            Duration::from_secs(1),
+            "下限夹到 1 秒"
+        );
+        assert_eq!(
+            waits(r#"{"title":"t","waitTimeout":null}"#),
+            Duration::from_secs_f64(120.0),
+            "null 当没给"
+        );
+
+        let (status, v) = route(
+            &api,
+            "POST",
+            "/v1/ask",
+            &HashMap::new(),
+            Some(r#"{"title":"t","waitTimeout":"soon"}"#.as_bytes()),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(v["field"], "waitTimeout");
+    }
+
+    #[::core::prelude::v1::test]
+    fn ask_route_answers_503_without_a_waiter_mechanism() {
+        // 默认实现的桥（没有等待者机制）不能谎报结局。
+        let d: Arc<dyn ApiBridge> = Arc::new(NoAskBridge);
+        let (status, v) = route(
+            &d,
+            "POST",
+            "/v1/ask",
+            &HashMap::new(),
+            Some(r#"{"title":"t"}"#.as_bytes()),
+        );
+        assert_eq!(status, 503);
+        assert_eq!(v["error"], "通知中心不可用");
+        // 已知路径错方法仍是 405。
+        let (status, _) = route(&d, "GET", "/v1/ask", &HashMap::new(), None);
+        assert_eq!(status, 405);
+    }
+
+    #[::core::prelude::v1::test]
+    fn ws_ask_replies_pending_and_leaves_the_ending_to_the_wire() {
+        let bridge = ask_bridge(Some(decided_outcome()));
+        let v = handle_ws_command(
+            &bridge,
+            r#"{"op":"ask","ref":"a1","title":"部署?","actions":[{"label":"批准","reply":true}],"waitTimeout":30}"#,
+        );
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["ref"], "a1");
+        assert_eq!(v["pending"], true);
+        assert!(v["id"].is_string());
+
+        let v = handle_ws_command(&bridge, r#"{"op":"ask","title":"t","waitTimeout":"soon"}"#);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "waitTimeout 必须是数字（秒）");
+    }
+
+    /// 只会原地更新的假桥：记下组名，按剧本说改没改到。
+    struct UpdateBridge {
+        updated: Mutex<Option<bool>>,
+        groups: Mutex<Vec<String>>,
+        patches: Mutex<Vec<LivePatch>>,
+    }
+
+    impl ApiBridge for UpdateBridge {
+        fn deliver(&self, _item: CardPayload) -> Option<PushOutcome> {
+            Some(PushOutcome::Displayed)
+        }
+        fn send(&self, command: Command) {
+            // WS 的 update 走命令通道（不等应答），也记下来。
+            if let Command::UpdateLive { group, patch, .. } = command {
+                self.groups.lock().unwrap().push(group);
+                self.patches.lock().unwrap().push(*patch);
+            }
+        }
+        fn status(&self) -> Option<StatusSnapshot> {
+            None
+        }
+        fn history(&self) -> Option<(Vec<CardPayload>, Vec<uuid::Uuid>)> {
+            None
+        }
+        fn update_live(&self, group: String, patch: LivePatch) -> Option<bool> {
+            self.groups.lock().unwrap().push(group);
+            self.patches.lock().unwrap().push(patch);
+            *self.updated.lock().unwrap()
+        }
+    }
+
+    fn update_bridge(updated: Option<bool>) -> Arc<UpdateBridge> {
+        Arc::new(UpdateBridge {
+            updated: Mutex::new(updated),
+            groups: Mutex::new(Vec::new()),
+            patches: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[::core::prelude::v1::test]
+    fn live_patch_route_reports_whether_it_reached_a_card() {
+        let bridge = update_bridge(Some(true));
+        let api: Arc<dyn ApiBridge> = bridge.clone();
+        let (status, v) = route(
+            &api,
+            "PATCH",
+            "/v1/live/ci",
+            &HashMap::new(),
+            Some(r#"{"island":{"progress":0.4}}"#.as_bytes()),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["updated"], true);
+        assert_eq!(v["group"], "ci");
+        assert_eq!(bridge.groups.lock().unwrap()[0], "ci");
+        assert_eq!(
+            bridge.patches.lock().unwrap()[0]
+                .island
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .progress,
+            Some(0.4)
+        );
+
+        // 卡片已经离屏：200 + updated:false，进度循环不必为此刷一屏错误。
+        let api: Arc<dyn ApiBridge> = update_bridge(Some(false));
+        let (status, v) = route(
+            &api,
+            "PATCH",
+            "/v1/live/ci",
+            &HashMap::new(),
+            Some(r#"{"island":{"progress":0.9}}"#.as_bytes()),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(v["updated"], false);
+    }
+
+    #[::core::prelude::v1::test]
+    fn live_patch_route_decodes_the_group_and_rejects_bad_requests() {
+        let bridge = update_bridge(Some(true));
+        let api: Arc<dyn ApiBridge> = bridge.clone();
+        let (status, _) = route(
+            &api,
+            "PATCH",
+            "/v1/live/%E7%94%9F%E4%BA%A7",
+            &HashMap::new(),
+            Some(r#"{"body":"好了"}"#.as_bytes()),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(bridge.groups.lock().unwrap()[0], "生产", "组名要解码");
+
+        // 没有组名的路径不是这条路由；方法不对是 405；补丁为空是 400。
+        let (status, _) = route(
+            &api,
+            "PATCH",
+            "/v1/live/",
+            &HashMap::new(),
+            Some(r#"{"body":"x"}"#.as_bytes()),
+        );
+        assert_eq!(status, 404);
+        let (status, _) = route(
+            &api,
+            "POST",
+            "/v1/live/ci",
+            &HashMap::new(),
+            Some(r#"{"body":"x"}"#.as_bytes()),
+        );
+        assert_eq!(status, 405);
+        let (status, v) = route(
+            &api,
+            "PATCH",
+            "/v1/live/ci",
+            &HashMap::new(),
+            Some(r#"{"urgency":"critical"}"#.as_bytes()),
+        );
+        assert_eq!(status, 400);
+        assert!(v["error"].as_str().unwrap().contains("没有可更新的字段"));
+        let (status, _) = route(&api, "PATCH", "/v1/live/ci", &HashMap::new(), None);
+        assert_eq!(status, 400);
+
+        // 没有等待者机制之外的桥（默认实现）不能谎报「改到了」。
+        let d: Arc<dyn ApiBridge> = Arc::new(NoAskBridge);
+        let (status, v) = route(
+            &d,
+            "PATCH",
+            "/v1/live/ci",
+            &HashMap::new(),
+            Some(r#"{"body":"x"}"#.as_bytes()),
+        );
+        assert_eq!(status, 503);
+        assert_eq!(v["error"], "通知中心不可用");
+    }
+
+    #[::core::prelude::v1::test]
+    fn ws_update_takes_a_group_and_a_patch() {
+        let bridge = update_bridge(Some(true));
+        let api: Arc<dyn ApiBridge> = bridge.clone();
+        let v = handle_ws_command(
+            &api,
+            r#"{"op":"update","ref":"u1","group":"ci","island":{"text":"60%","progress":0.6}}"#,
+        );
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["ref"], "u1");
+        let patches = bridge.patches.lock().unwrap();
+        assert_eq!(patches.len(), 1, "WS 走的是命令通道");
+        assert_eq!(
+            patches[0].island.as_ref().unwrap().as_ref().unwrap().text,
+            Some("60%".to_owned())
+        );
+        drop(patches);
+
+        let v = handle_ws_command(&api, r#"{"op":"update","island":{"progress":0.6}}"#);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "缺少 group");
+        let v = handle_ws_command(&api, r#"{"op":"update","group":"ci","urgency":"critical"}"#);
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("没有可更新的字段"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn bearer_tokens_are_compared_byte_wise() {
+        let mut headers = HashMap::new();
+        headers.insert("authorization".to_string(), "Bearer secret".to_string());
+        assert!(bearer_ok(&headers, "secret"));
+        assert!(!bearer_ok(&headers, "Secret"), "大小写要一致");
+        assert!(!bearer_ok(&headers, "secrets"), "长度不同直接拒");
+        assert!(!bearer_ok(&headers, ""), "空令牌不匹配");
+
+        headers.insert("authorization".to_string(), "bearer secret".to_string());
+        assert!(!bearer_ok(&headers, "secret"), "scheme 必须是 Bearer");
+
+        headers.insert("authorization".to_string(), "Basic secret".to_string());
+        assert!(!bearer_ok(&headers, "secret"));
+
+        assert!(!bearer_ok(&HashMap::new(), "secret"), "没带头就是没带令牌");
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_loopback_binds_count_as_local() {
+        for bind in ["127.0.0.1", "localhost", "::1", "127.9.9.9", ""] {
+            assert!(is_loopback_bind(bind), "{bind} 是回环");
+        }
+        for bind in ["0.0.0.0", "10.0.0.5", "192.168.1.2", "[::]"] {
+            assert!(!is_loopback_bind(bind), "{bind} 不是回环");
+        }
+    }
+
+    /// 绑到非回环地址却没给令牌 = 把接口开到网络上还没锁：拒绝启动。
+    #[::core::prelude::v1::test]
+    fn a_remote_bind_without_a_token_is_refused() {
+        let bridge: Arc<dyn ApiBridge> = Arc::new(NoAskBridge);
+        let hub = Arc::new(Hub::new());
+        assert!(
+            start_tcp_on(bridge.clone(), hub.clone(), "0.0.0.0", 0, None).is_none(),
+            "没令牌就不许远程监听"
+        );
+        assert!(
+            flags()
+                .http_error
+                .lock()
+                .unwrap()
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Bearer"),
+            "错误信息要说清楚为什么"
+        );
+        // 给了令牌就能听。
+        let port = start_tcp_on(bridge, hub, "127.0.0.1", 0, Some("secret"));
+        assert!(port.is_some());
+    }
+
+    /// 令牌闸在 Host 闸之前：远程请求的 Host 不是本机名，但令牌对了就放行。
+    #[::core::prelude::v1::test]
+    fn a_remote_bind_accepts_bearer_and_rejects_the_rest() {
+        struct EmptyBridge;
+        impl ApiBridge for EmptyBridge {
+            fn deliver(&self, _item: CardPayload) -> Option<PushOutcome> {
+                Some(PushOutcome::Displayed)
+            }
+            fn send(&self, _command: Command) {}
+            fn status(&self) -> Option<StatusSnapshot> {
+                Some(StatusSnapshot {
+                    unread_count: 0,
+                    history_count: 0,
+                    silenced: false,
+                    silenced_until: None,
+                    group_silence: Vec::new(),
+                })
+            }
+            fn history(&self) -> Option<(Vec<CardPayload>, Vec<uuid::Uuid>)> {
+                Some((Vec::new(), Vec::new()))
+            }
+        }
+        let bridge: Arc<dyn ApiBridge> = Arc::new(EmptyBridge);
+        let port = start_tcp_on(bridge, Arc::new(Hub::new()), "127.0.0.1", 0, Some("secret"))
+            .expect("远程监听");
+        let port = port.to_string();
+
+        // 带对令牌：200（Host 不是本机名也行——远程监听时 Host 闸不跑）。
+        let (status, _, body) = http(
+            port.parse().unwrap(),
+            "GET /v1/status HTTP/1.1\r\nHost: my-laptop.example\r\nAuthorization: Bearer secret\r\n\r\n",
+        );
+        assert_eq!(status, 200, "{body}");
+
+        // 令牌不对：401，而且不说是 Host 的问题。
+        let (status, _, body) = http(
+            port.parse().unwrap(),
+            "GET /v1/status HTTP/1.1\r\nHost: my-laptop.example\r\nAuthorization: Bearer wrong\r\n\r\n",
+        );
+        assert_eq!(status, 401);
+        assert!(body.contains("令牌"));
+
+        // 没带令牌：401。
+        let (status, _, _) = http(
+            port.parse().unwrap(),
+            "GET /v1/status HTTP/1.1\r\nHost: my-laptop.example\r\n\r\n",
+        );
+        assert_eq!(status, 401);
     }
 }

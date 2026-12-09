@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::model::{
-    ActionKind, ActionOption, CardPayload, NotificationAction, StatusLine, Urgency, now_secs,
-    truncate, valid_action_url, valid_open_url, valid_script,
+    ActionKind, ActionOption, ActionStyle, CardPayload, LivePatch, NotificationAction, StatusLine,
+    Urgency, now_secs, truncate, valid_action_url, valid_bundle_id, valid_open_url, valid_script,
 };
 use crate::url_ingress::parse_ack;
 
@@ -69,7 +69,7 @@ pub fn norm_native(raw: Option<&Value>) -> Option<bool> {
 }
 
 /// 原始 JSON 动作 → model。label trim/截断且非空；kind 按
-/// script → callback → url 优先级取第一个有效值；Url 按钮的批注意图来自
+/// script → callback → url → reply 优先级取第一个有效值；Url 按钮的批注意图来自
 /// ack URL，其余来自 `input` 标志；最多 3 个存活。推送永不因动作失败。
 pub fn norm_actions(raw: &[Value]) -> Vec<NotificationAction> {
     raw.iter()
@@ -102,25 +102,48 @@ pub fn norm_actions(raw: &[Value]) -> Vec<NotificationAction> {
                         .map(|url| ActionKind::Url {
                             url: url.to_owned(),
                         })
-                })?;
+                })
+                .or_else(|| {
+                    a["focus"]
+                        .as_str()
+                        .filter(|s| valid_bundle_id(s))
+                        .map(|bundle_id| ActionKind::FocusApp {
+                            bundle_id: bundle_id.to_owned(),
+                        })
+                })
+                // 纯回答要显式声明：只有 label 的条目照旧丢掉。
+                .or_else(|| truthy(&a["reply"]).then_some(ActionKind::Reply))?;
             let wants_comment = match &kind {
                 ActionKind::Url { url } => parse_ack(url).is_some_and(|(_, _, wants)| wants),
-                _ => input_flag(a),
+                // 切应用没有回传通道，批注没处送。
+                ActionKind::FocusApp { .. } => false,
+                _ => truthy(&a["input"]),
             };
-            // 选项只有 callback 带得回去：别的 kind 没有把选择送回去的通道。
-            let options = match &kind {
-                ActionKind::Callback { .. } => norm_options(a.get("options")),
-                _ => Vec::new(),
+            // 选项只挂在决策上（callback / script / ack URL / 纯回答）；
+            // 普通网页链接带不回去，丢掉。
+            let options = if kind.is_decision() {
+                norm_options(a.get("options"))
+            } else {
+                Vec::new()
             };
+            let style = ActionStyle::parse(a["style"].as_str());
             Some(NotificationAction {
                 label,
                 kind,
                 wants_comment,
                 options,
+                style,
             })
         })
         .take(MAX_ACTIONS)
         .collect()
+}
+
+/// JSON 里的开关：`true` 或非零整数算真，其余（缺席、字符串、0）算假。
+fn truthy(value: &Value) -> bool {
+    value
+        .as_bool()
+        .unwrap_or_else(|| value.as_i64().is_some_and(|n| n != 0))
 }
 
 /// 动作的下拉列表。label 非空才算一项；`value` 缺省与 label 相同。
@@ -147,12 +170,6 @@ pub fn norm_options(raw: Option<&Value>) -> Vec<ActionOption> {
         .collect()
 }
 
-fn input_flag(a: &Value) -> bool {
-    a["input"]
-        .as_bool()
-        .unwrap_or_else(|| a["input"].as_i64().is_some_and(|n| n != 0))
-}
-
 fn norm_tags(raw: Vec<Value>) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     for entry in raw {
@@ -171,6 +188,12 @@ fn norm_tags(raw: Vec<Value>) -> Vec<String> {
         }
     }
     tags
+}
+
+/// 标签列表的对外归一化：trim、截断、去重（大小写不敏感）、上限 `MAX_TAGS`。
+/// 入口规则改标签时也走这一条——同一个词只有一种写法。
+pub fn norm_tag_list(raw: impl IntoIterator<Item = Value>) -> Vec<String> {
+    norm_tags(raw.into_iter().collect())
 }
 
 fn norm_island(raw: Option<Value>) -> Option<StatusLine> {
@@ -206,21 +229,24 @@ struct Push {
     native: Option<Value>,
 }
 
+/// Swift 的 ActionDTO 严格解码：非字符串动作字段让整个请求作为非法 JSON
+/// 失败。一次形状检查让类型化的 `norm_actions` 免于错误管道。
+fn actions_shape_ok(actions: &[Value]) -> bool {
+    actions.iter().all(|a| {
+        a.is_object()
+            && !["label", "url", "script", "callback"]
+                .iter()
+                .any(|key| a.get(key).is_some_and(|v| !v.is_null() && !v.is_string()))
+    })
+}
+
 /// 推送入口。`Err` 时携带 (状态码, 错误 JSON)（对应 Swift PushRejection
 /// 的 field 提示）。
 pub fn validate(body: &[u8]) -> Result<CardPayload, (u16, Value)> {
     let push: Push =
         serde_json::from_slice(body).map_err(|_| error(400, "请求体不是合法 JSON", None))?;
-    // Swift 的 ActionDTO 严格解码：非字符串动作字段让整个推送作为非法 JSON
-    // 失败。一次形状检查让类型化的 norm_actions 免于错误管道。
-    if push.actions.as_ref().is_some_and(|actions| {
-        actions.iter().any(|a| {
-            !a.is_object()
-                || ["label", "url", "script", "callback"]
-                    .iter()
-                    .any(|key| a.get(key).is_some_and(|v| !v.is_null() && !v.is_string()))
-        })
-    }) || push.island.as_ref().is_some_and(|v| !v.is_object() && !v.is_null())
+    if push.actions.as_deref().is_some_and(|actions| !actions_shape_ok(actions))
+        || push.island.as_ref().is_some_and(|v| !v.is_object() && !v.is_null())
         // Swift 把 blocks 解成 [BlockDTO]：非对象条目让整个解码失败。块内
         // 字段写错仍然宽容（后面丢），一个坏字段杀不死推送。
         || push.blocks.as_ref().is_some_and(|blocks| blocks.iter().any(|b| !b.is_object()))
@@ -309,7 +335,74 @@ pub fn validate(body: &[u8]) -> Result<CardPayload, (u16, Value)> {
         occurrences: 1,
         native: norm_native(push.native.as_ref()),
         withheld: false,
+        pinned: false,
+        resolution: None,
+        retry_of: None,
     })
+}
+
+/// `/v1/live/{group}` 的补丁体。只认能在屏上原地改的四个字段。
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct LivePatchDto {
+    title: Option<String>,
+    body: Option<String>,
+    island: Option<Value>,
+    actions: Option<Vec<Value>>,
+}
+
+/// 补丁入口。认不出的字段忽略（与推送同款宽容），但一个可更新字段都没有
+/// 是 `400`——拼错字段名不能静悄悄地什么都不做。
+///
+/// `island` 传 `{}` 归一后即空，等于清掉状态行；`null` 则是「别动它」。
+pub fn validate_patch(body: &[u8]) -> Result<LivePatch, (u16, Value)> {
+    validate_patch_inner(body).map(|(patch, _)| patch)
+}
+
+fn validate_patch_inner(body: &[u8]) -> Result<(LivePatch, Vec<String>), (u16, Value)> {
+    let dto: LivePatchDto =
+        serde_json::from_slice(body).map_err(|_| error(400, "请求体不是合法 JSON", None))?;
+    if dto
+        .actions
+        .as_deref()
+        .is_some_and(|actions| !actions_shape_ok(actions))
+        || dto
+            .island
+            .as_ref()
+            .is_some_and(|v| !v.is_object() && !v.is_null())
+    {
+        return Err(error(400, "请求体不是合法 JSON", None));
+    }
+    let mut patch = LivePatch::default();
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(title) = dto.title {
+        let title = norm_title(&title);
+        if title.is_empty() {
+            return Err(error(400, "title 不能改成空", Some("title")));
+        }
+        patch.title = Some(title);
+        keys.push("title".into());
+    }
+    if let Some(body) = dto.body {
+        patch.body = Some(norm_body(&body));
+        keys.push("body".into());
+    }
+    if let Some(island) = dto.island.filter(|v| !v.is_null()) {
+        patch.island = Some(norm_island(Some(island)));
+        keys.push("island".into());
+    }
+    if let Some(actions) = dto.actions {
+        patch.actions = Some(norm_actions(&actions));
+        keys.push("actions".into());
+    }
+    if patch.is_empty() {
+        return Err(error(
+            400,
+            "补丁里没有可更新的字段（title / body / island / actions）",
+            None,
+        ));
+    }
+    Ok((patch, keys))
 }
 
 pub fn error(status: u16, reason: &str, field: Option<&str>) -> (u16, Value) {
@@ -397,6 +490,50 @@ mod tests {
         assert_eq!(item.title, pending_title("ci"));
     }
 
+    fn patch_json(value: Value) -> Result<LivePatch, (u16, Value)> {
+        validate_patch(value.to_string().as_bytes())
+    }
+
+    #[test]
+    fn a_patch_normalizes_what_it_names_and_refuses_to_do_nothing() {
+        let progress = patch_json(json!({"island": {"text": " 60% ", "progress": 1.7}})).unwrap();
+        let island = progress.island.clone().unwrap().unwrap();
+        assert_eq!(island.text.as_deref(), Some("60%"));
+        assert_eq!(island.progress, Some(1.0), "进度钳到 0…1");
+        assert!(progress.title.is_none() && progress.body.is_none());
+
+        // `{}` 归一后即空 = 清掉状态行；`null` 是「别动它」。
+        let cleared = patch_json(json!({"island": {}})).unwrap();
+        assert_eq!(cleared.island, Some(None));
+        assert!(patch_json(json!({"island": null})).is_err());
+
+        let full = patch_json(json!({
+            "title": "  部署完成  ",
+            "body": "b",
+            "actions": [{"label": "批准", "reply": true}]
+        }))
+        .unwrap();
+        assert_eq!(full.title.as_deref(), Some("部署完成"));
+        assert_eq!(full.body.as_deref(), Some("b"));
+        assert_eq!(full.actions.as_ref().unwrap()[0].kind, ActionKind::Reply);
+
+        // 一个可更新字段都没有 = 400：拼错字段名不能静悄悄地什么都不做。
+        for body in [
+            json!({}),
+            json!({"unknown": 1}),
+            json!({"urgency": "critical"}),
+            json!({"group": "ci"}),
+        ] {
+            assert!(patch_json(body.clone()).is_err(), "{body} 不该被当成补丁");
+        }
+        // 类型与形状照推送的规矩：空标题、坏动作都拒绝。
+        let (status, error) = patch_json(json!({"title": "   "})).unwrap_err();
+        assert_eq!(status, 400);
+        assert_eq!(error["field"], "title");
+        assert!(patch_json(json!({"actions": [{"label": 5}]})).is_err());
+        assert!(patch_json(json!({"island": 5})).is_err());
+    }
+
     #[test]
     fn action_xor_is_structural_and_resolves_by_precedence() {
         let item = validate_json(json!({"title":"x","actions":[
@@ -427,15 +564,40 @@ mod tests {
         assert!(item.actions[0].wants_comment);
     }
 
+    /// 纯回答要显式声明 `reply`：只有 label 的条目照旧丢掉，别的出口优先。
     #[test]
-    fn action_options_normalize_and_stay_on_callback() {
+    fn reply_actions_must_be_declared_and_keep_their_options() {
         let item = validate_json(json!({"title":"x","actions":[
-            {"label":"deploy","callback":"https://c.example","options":[
+            {"label":"批准","reply":true,"options":[{"label":"生产","value":"prod"}]},
+            {"label":"再想想","reply":1,"input":true},
+            {"label":"没有出口"},
+            {"label":"有出口","reply":false},
+            {"label":"链接优先","reply":true,"url":"https://u.example"},
+            {"label":"乱写","reply":"yes"}
+        ]}))
+        .unwrap();
+        assert_eq!(item.actions.len(), 3, "只留有出口的动作");
+        assert_eq!(item.actions[0].kind, ActionKind::Reply);
+        assert_eq!(item.actions[0].options.len(), 1);
+        assert_eq!(item.actions[0].options[0].value, "prod");
+        assert_eq!(item.actions[1].kind, ActionKind::Reply, "1 也算真");
+        assert!(item.actions[1].wants_comment, "纯回答照样能要批注");
+        assert!(
+            matches!(item.actions[2].kind, ActionKind::Url { .. }),
+            "reply 只是最后一条退路"
+        );
+    }
+
+    #[test]
+    fn action_options_normalize_and_survive_on_returnable_actions() {
+        let item = validate_json(json!({"title":"x","actions":[
+            {"label":"deploy","callback":"https://c.example","style":"primary","options":[
                 {"label":"  预发  ","value":" staging "},
                 {"label":"生产"},
                 {"label":"  "},
                 {"value":"no-label"}
             ]},
+            {"label":"run","script":"ci","style":"danger","options":[{"label":"快跑","value":"fast"}]},
             {"label":"open","url":"https://u.example","options":[{"label":"x"}]}
         ]}))
         .unwrap();
@@ -444,10 +606,33 @@ mod tests {
         assert_eq!(options[0].label, "预发");
         assert_eq!(options[0].value, "staging");
         assert_eq!(options[1].value, "生产", "value 缺省与 label 相同");
+        assert_eq!(item.actions[0].style, ActionStyle::Primary);
+        assert_eq!(item.actions[1].style, ActionStyle::Danger);
+        assert_eq!(item.actions[1].options.len(), 1);
+        assert_eq!(item.actions[1].options[0].value, "fast");
         assert!(
-            item.actions[1].options.is_empty(),
-            "url 动作带不回选择，选项丢掉"
+            item.actions[2].options.is_empty(),
+            "普通网页 url 动作带不回选择，选项丢掉"
         );
+        assert_eq!(item.actions[2].style, ActionStyle::Default);
+
+        let ack = validate_json(json!({"title":"x","actions":[
+            {"label":"approve","url":"notch-notify://ack?token=t1","options":[{"label":"是","value":"yes"}]}
+        ]}))
+        .unwrap();
+        assert_eq!(ack.actions[0].options.len(), 1);
+        assert_eq!(ack.actions[0].options[0].value, "yes");
+
+        // 样式：认 destructive 这个常见叫法；认不出、给错类型都回落成缺省，不拒绝推送。
+        let styled = validate_json(json!({"title":"x","actions":[
+            {"label":"a","url":"https://u.example","style":" Destructive "},
+            {"label":"b","url":"https://u.example","style":"neon"},
+            {"label":"c","url":"https://u.example","style":5}
+        ]}))
+        .unwrap();
+        assert_eq!(styled.actions[0].style, ActionStyle::Danger);
+        assert_eq!(styled.actions[1].style, ActionStyle::Default);
+        assert_eq!(styled.actions[2].style, ActionStyle::Default);
     }
 
     #[test]
@@ -502,6 +687,62 @@ mod tests {
         assert_eq!(labels, ["web", "mail", "ack"]);
         // 回执链接仍然要批注。
         assert!(item.actions[2].wants_comment);
+    }
+
+    /// 用户放行的 scheme 才打得开；黑名单里的永远不行。
+    #[test]
+    fn extra_schemes_are_opt_in_and_the_blacklist_holds() {
+        crate::model::set_extra_url_schemes(vec![
+            " VSCode: ".into(),
+            "slack".into(),
+            "file".into(),
+            "javascript".into(),
+            "".into(),
+        ]);
+        let item = validate_json(json!({
+            "title": "x",
+            "clickUrl": "vscode://file/README.md",
+            "actions": [
+                {"label": "code", "url": "vscode://file/README.md"},
+                {"label": "chat", "url": "slack://channel?team=T"},
+                {"label": "app", "url": "file:///Applications/Calculator.app"},
+                {"label": "js", "url": "javascript:alert(1)"},
+                {"label": "web", "url": "https://u.example"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(item.click_url.as_deref(), Some("vscode://file/README.md"));
+        let labels: Vec<&str> = item.actions.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["code", "chat", "web"], "file/javascript 放行不了");
+        // 放行的 scheme 照旧不是决策：没有回传通道，选项与批注都丢掉。
+        assert!(item.actions[0].options.is_empty());
+        assert!(!item.actions[0].wants_comment);
+        // 收工：别把白名单留给后面并行跑的测试。
+        crate::model::set_extra_url_schemes(Vec::new());
+    }
+
+    /// `focus` 动作：切应用，不是决策。
+    #[test]
+    fn focus_actions_carry_a_bundle_id_and_nothing_else() {
+        let item = validate_json(json!({"title": "x", "actions": [
+            {"label": "回到终端", "focus": "com.apple.Terminal", "input": 1,
+             "options": [{"label": "生产"}]},
+            {"label": "乱写", "focus": "com.apple.Terminal; rm -rf /"},
+            {"label": "空的", "focus": ""},
+            {"label": "有链接", "focus": "com.apple.Terminal", "url": "https://u.example"}
+        ]}))
+        .unwrap();
+        assert_eq!(item.actions.len(), 2);
+        assert_eq!(
+            item.actions[0].kind,
+            ActionKind::FocusApp {
+                bundle_id: "com.apple.Terminal".into()
+            }
+        );
+        assert!(!item.actions[0].wants_comment, "切应用没有回传通道");
+        assert!(item.actions[0].options.is_empty(), "选项也带不回去");
+        assert!(!item.actions[0].kind.is_decision());
+        assert!(matches!(item.actions[1].kind, ActionKind::Url { .. }));
     }
 
     #[test]

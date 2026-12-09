@@ -12,7 +12,7 @@
 //!    「只标已读不关闭」的中间态；
 //! 3. 脚本在 QuickJS 里跑，不堵 actor：推送先落地，回填和按钮钩子在后台完成。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::{
+    assets::IconName,
     component::{
-        Theme, ThemeMode, WindowExt, h_flex,
+        ActiveTheme as _, Icon, Theme, ThemeMode, WindowExt, h_flex,
         input::{InputEvent, InputState},
         notification::Notification,
         v_flex,
@@ -33,14 +34,15 @@ use uuid::Uuid;
 
 use crate::ack_store::{self, AckStore, NotificationAck};
 use crate::card::{
-    CommentEntry, action_button, group_silence_button, later_button, option_button,
-    toast_card_height, toast_copy,
+    CommentEntry, action_buttons_row, action_row_count, action_row_width, group_silence_button,
+    island_view, later_button, retry_button, toast_card_height, toast_copy,
 };
 use crate::config::{Config, SystemNotificationMode, ThemeAppearance, ThemeSettings};
 use crate::dwell::{DwellPolicy, DwellTiming};
 use crate::history::NotificationLog;
 use crate::history_store::{HistoryLoadOutcome, NotificationHistoryStore};
 use crate::hub::Hub;
+use crate::ingress::{Gate, GateOutcome, IngressConfig, SharedConfig};
 use crate::model::*;
 use crate::script::{self, ScriptEngine, ScriptHost, ScriptOutput};
 use crate::toast::{ToastRoot, primary_visible_bounds, toast_window_bounds, toast_window_options};
@@ -182,6 +184,10 @@ pub struct LiveCard {
     pub hold_until: Option<Instant>,
     /// critical 的老化降级时刻。
     pub age_out_at: Option<Instant>,
+    /// 上屏时刻。升级转发靠它算「挂了多久」。
+    pub shown_at: Instant,
+    /// 已经升级转发过了（只转一次，不反复骚扰）。
+    pub escalated: bool,
 }
 
 struct CommentDraft {
@@ -192,10 +198,100 @@ struct CommentDraft {
     input: Entity<InputState>,
 }
 
+/// `/v1/ask` 的等待结局（HTTP 应答体与 WS `askResult` 帧共用一套形状）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum AskOutcome {
+    /// 用户选了动作，决策也已送达（回执落盘 / callback 成功 / 纯回答）。
+    Decided(ActionResolution),
+    /// 用户选了动作，但回传没送到：callback 失败、脚本失败、回执写盘失败。
+    /// 决策本身在历史里，卡片上带「重试」。
+    Failed(ActionResolution),
+    /// 卡片离屏，没人做决策：超时、关闭、被同组顶替、被清掉、被删。
+    Dismissed(DismissReason),
+    /// 静默闸门拦下：只进了历史，没上屏，没人会看到它。
+    Withheld,
+    /// 等的人先超时了，决策还没发生。
+    TimedOut,
+    /// 入口闸门（规则 / 钩子）把它丢了：这张卡从不存在。
+    Dropped,
+}
+
+impl AskOutcome {
+    /// wire 形状。`status` 是唯一的分支判据，其余字段随分支出现。
+    pub fn to_json(&self, id: Uuid) -> Value {
+        let mut body = json!({ "id": id.to_string() });
+        match self {
+            AskOutcome::Decided(resolution) => {
+                body["status"] = "decided".into();
+                decision_fields(&mut body, resolution);
+            }
+            AskOutcome::Failed(resolution) => {
+                body["status"] = "failed".into();
+                decision_fields(&mut body, resolution);
+                if let DeliveryState::Failed { reason } = &resolution.delivery {
+                    body["reason"] = reason.clone().into();
+                }
+            }
+            AskOutcome::Dismissed(reason) => {
+                body["status"] = "dismissed".into();
+                body["reason"] = reason.label().into();
+            }
+            AskOutcome::Withheld => body["status"] = "withheld".into(),
+            AskOutcome::TimedOut => body["status"] = "timeout".into(),
+            AskOutcome::Dropped => body["status"] = "dropped".into(),
+        }
+        body
+    }
+}
+
+/// 决策帧与 askResult 帧共用的字段：动作、选项、批注、时刻、投递状态。
+fn decision_fields(frame: &mut Value, resolution: &ActionResolution) {
+    frame["action"] = resolution.action_index.into();
+    frame["label"] = resolution.label.clone().into();
+    frame["decidedAt"] = resolution.decided_at.into();
+    frame["delivery"] = json!(resolution.delivery);
+    if let Some(option) = &resolution.option {
+        frame["option"] = json!({"label": option.label, "value": option.value});
+    }
+    if let Some(comment) = &resolution.comment {
+        frame["comment"] = comment.clone().into();
+    }
+}
+
+/// 一个等待者的回信方式。
+pub enum WaitSink {
+    /// HTTP `/v1/ask`：连接线程阻塞在这条 channel 上。
+    Reply(mpsc::Sender<AskOutcome>),
+    /// WS `ask`：结果走 `askResult` 帧扇出。
+    Broadcast,
+}
+
+struct Waiter {
+    deadline: Instant,
+    sink: WaitSink,
+}
+
 /// 进 actor 的命令（UI 与 API 共用一套词汇）。
 pub enum Command {
     /// 投递；带 reply 时同步回去向（HTTP/WS 门要 outcome）。
     Deliver(Box<CardPayload>, Option<mpsc::Sender<PushOutcome>>),
+    /// 同步提问：上屏并等用户决策，最长等 `wait`。
+    /// 静默拦下时立刻回 `Withheld`；否则等决策、离屏或超时。
+    Ask(Box<CardPayload>, Duration, WaitSink),
+    /// 原地改这一组最新的一张在屏卡（进度条、动作、正文）。寿命不动。
+    /// 带 reply 时同步回「到底改没改到」——该组没有在屏的卡不是错误。
+    UpdateLive {
+        group: String,
+        patch: Box<LivePatch>,
+        reply: Option<mpsc::Sender<bool>>,
+    },
+    /// 原地改**指定 id** 的那一张（脚本的 `notify.update`）。带 reply 时
+    /// 同步回「改没改到」。
+    UpdateCard {
+        id: Uuid,
+        patch: Box<LivePatch>,
+        reply: Option<mpsc::Sender<bool>>,
+    },
     /// `None` = 清全部；`Some(group)` = 只清一组（屏上与历史一起）。
     Clear(Option<String>),
     /// 分钟数；`None` 或 ≤ 0 = 解除静默。
@@ -208,10 +304,16 @@ pub enum Command {
     },
     /// 立刻结束一张阻塞卡的占屏，改跑稍后倒计时。已经有倒计时的卡不动。
     Snooze(Uuid),
+    /// 按保存的决策原样重发失败的 callback / script（卡片或历史里的「重试」）。
+    RetryAction(Uuid),
     /// 点击一条消息（横幅本体 / 历史行）：有 clickUrl 打开，并标已读。
     Tap(Uuid),
     /// 从历史删掉这些 id。还在屏上的横幅一并收掉，不标已读。
     RemoveHistory(Vec<Uuid>),
+    /// 撤销最近一次删除：把条目按时间插回历史，恢复已读态。
+    UndoRemoveHistory,
+    /// 置顶 / 取消置顶历史里的条目。
+    SetPinned(Vec<Uuid>, bool),
     /// 标已读，不打开链接，也不收横幅。
     MarkRead(Vec<Uuid>),
     /// 改回未读。不在册的 id 忽略。
@@ -273,6 +375,9 @@ pub enum ConfigSaveState {
 pub struct Bridge {
     tx: UnboundedSender<Request>,
     scripts: Arc<ScriptEngine>,
+    /// 入口闸门：规则 + `on_ingress.js` 钩子。跑在**投递线程**上——
+    /// 钩子是脚本，可能跑十几秒，不能占着 GPUI 主线程。
+    gate: Arc<Gate>,
 }
 
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -280,7 +385,24 @@ const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(5);
 impl Bridge {
     pub fn channel(scripts: Arc<ScriptEngine>) -> (Self, UnboundedReceiver<Request>) {
         let (tx, rx) = unbounded();
-        (Self { tx, scripts }, rx)
+        let gate = Arc::new(Gate::new(
+            Arc::new(SharedConfig::default()),
+            scripts.clone(),
+        ));
+        (Self { tx, scripts, gate }, rx)
+    }
+
+    /// 换一份入口配置（设置面板改完立即生效）。
+    pub fn set_ingress(&self, config: &IngressConfig) {
+        self.gate.set_config(config.clone());
+    }
+
+    /// 入口闸门：规则 → 钩子。
+    fn gate_pass(&self, item: CardPayload) -> GateOutcome {
+        let mut host = BridgeHost {
+            bridge: Some(self.clone()),
+        };
+        self.gate.run(item, &mut host)
     }
 
     /// `/v1/exec` 与 WS exec：在调用线程里同步跑完。`notify.push` 再绕回 actor。
@@ -306,8 +428,57 @@ impl Bridge {
     /// 同步投递并等去向应答。`None` = 通知中心没应答（actor 卡住或
     /// 正在退出）——与 `Withheld` 分开：后者是静默闸门拦下、确实只入了
     /// 历史。分不清就会把“没送出去”说成“送出去了”。
+    ///
+    /// 入口闸门（规则 + 钩子）在这里跑：投递线程，不是 GPUI 主线程。
     pub fn deliver(&self, item: CardPayload) -> Option<PushOutcome> {
+        let item = match self.gate_pass(item) {
+            GateOutcome::Pass(item) => *item,
+            GateOutcome::Drop => return Some(PushOutcome::Dropped),
+        };
         self.roundtrip(|tx| Request::Command(Command::Deliver(Box::new(item), Some(tx))))
+    }
+
+    /// 同步提问：阻塞到用户决策、卡片离屏或 `wait` 到期。
+    /// `None` = 通知中心没应答（actor 卡住或正在退出）。
+    pub fn ask(&self, item: CardPayload, wait: Duration) -> Option<AskOutcome> {
+        let item = match self.gate_pass(item) {
+            GateOutcome::Pass(item) => *item,
+            // 被入口闸门丢掉：立刻答复，别让发起方等满整个超时。
+            GateOutcome::Drop => return Some(AskOutcome::Dropped),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .unbounded_send(Request::Command(Command::Ask(
+                Box::new(item),
+                wait,
+                WaitSink::Reply(tx),
+            )))
+            .ok()?;
+        // 时钟步长是 TICK，等待者到期后最多晚一步才被叫醒，留足余量。
+        rx.recv_timeout(wait + ROUNDTRIP_TIMEOUT).ok()
+    }
+
+    /// 原地改这一组最新的一张在屏卡。`Some(true)` = 改到了；`Some(false)` =
+    /// 该组没有在屏的卡（已经超时、关掉或被顶替了）；`None` = 通知中心没应答。
+    pub fn update_live(&self, group: String, patch: LivePatch) -> Option<bool> {
+        self.roundtrip(|tx| {
+            Request::Command(Command::UpdateLive {
+                group,
+                patch: Box::new(patch),
+                reply: Some(tx),
+            })
+        })
+    }
+
+    /// 原地改指定 id 的那一张卡。`Some(true)` = 改到了。
+    pub fn update_card(&self, id: Uuid, patch: LivePatch) -> Option<bool> {
+        self.roundtrip(|tx| {
+            Request::Command(Command::UpdateCard {
+                id,
+                patch: Box::new(patch),
+                reply: Some(tx),
+            })
+        })
     }
 
     pub fn history(&self) -> Option<HistorySnapshot> {
@@ -364,15 +535,25 @@ pub struct NotificationCenter {
     toast_height: Option<f32>,
     /// 收缩先按住更高的一档，到点再把窗口收短。
     toast_shrink: Option<ShrinkHold>,
-    /// 哪张卡的下拉菜单正开着。开着时横幅窗口要长高，菜单才不会被裁掉。
-    option_menu_open: Option<Uuid>,
+    /// 哪张卡的哪个下拉菜单正开着。开着时横幅窗口要长高，菜单才不会被裁掉。
+    option_menu_open: Option<(Uuid, usize)>,
     hub: Arc<Hub>,
     scripts: Arc<ScriptEngine>,
     /// 脚本里的 `notify.push` / `notify.clear` 要绕回这条桥。测试不挂也能回填。
-    bridge: Option<Bridge>,
+    pub bridge: Option<Bridge>,
     last_unread: Option<usize>,
     ticking: bool,
     comment: Option<CommentDraft>,
+    /// 最近一次用户删除的条目（条目 + 删前的已读态），供「撤销删除」放回。
+    /// 只留最近一次：新的删除覆盖它。
+    last_removed: Vec<(CardPayload, bool)>,
+    /// 正在等决策的 `/v1/ask`（与 WS `ask`）。按卡片 id 分组；卡片有了
+    /// 结局、离屏或等待者超时后整组摘掉。
+    waiters: HashMap<Uuid, Vec<Waiter>>,
+    /// 上一步时钟看到的「是否在定时静默窗口里」。只用来发现边界跨越。
+    quiet_now: bool,
+    /// 定时探针的下次触发时刻。
+    scheduler: crate::schedule::Scheduler,
     save_pending: bool,
     config_save_pending: bool,
     config_save_state: ConfigSaveState,
@@ -428,6 +609,10 @@ impl NotificationCenter {
             last_unread: Some(unread),
             ticking: false,
             comment: None,
+            last_removed: Vec::new(),
+            waiters: HashMap::new(),
+            quiet_now: false,
+            scheduler: crate::schedule::Scheduler::default(),
             save_pending: false,
             config_save_pending: false,
             config_save_state: ConfigSaveState::Idle,
@@ -461,9 +646,27 @@ impl NotificationCenter {
         self.live.iter().any(|c| c.item.id == id)
     }
 
-    /// 静默 = 环境播种的永久静默 或 未到期的定时静默。
+    /// 静默 = 环境播种的永久静默 / 未到期的定时静默 / 定时静默窗口内。
     pub fn is_silenced(&self, now: Instant) -> bool {
-        self.config.silenced || self.silenced_until.is_some_and(|t| t > now)
+        self.config.silenced
+            || self.silenced_until.is_some_and(|t| t > now)
+            || self.quiet_hours_active()
+    }
+
+    /// 现在是不是在定时静默窗口里。钟点取本地时间——用户说的是「晚上十点」，
+    /// 不是 UTC 的晚上十点。
+    pub fn quiet_hours_active(&self) -> bool {
+        self.config
+            .quiet_hours
+            .contains(crate::timefmt::local_minute_of_day())
+    }
+
+    /// 这条卡上屏前要不要脱敏：设置开着，且此刻有屏幕在被录制 / 共享。
+    ///
+    /// 只在**上屏那一刻**判定——已经在屏上的卡不追溯改写（重推会重播入场
+    /// 动画，录屏的人反而会看到内容闪一下）。
+    pub fn redact_for_capture(&self) -> bool {
+        self.config.privacy.redact_when_captured && crate::platform::screen_is_captured()
     }
 
     /// 这一组的租约还在。过期的条目留到时钟清掉，判定本身看时刻。
@@ -487,10 +690,24 @@ impl NotificationCenter {
         &self.settings_path
     }
 
+    /// 有没有可撤销的删除（历史面板据此显示「撤销删除」）。
+    pub fn undo_available(&self) -> bool {
+        !self.last_removed.is_empty()
+    }
+
     /// 镜像到系统通知中心的次数（测试专用）。
     #[cfg(test)]
     pub fn mirrored_count(&self) -> usize {
         self.mirrored
+    }
+
+    /// 把配置里的计划排进调度器。同名的沿用原来的时刻——改配置不该让
+    /// 所有探针立刻重跑一遍。
+    pub fn sync_schedules(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.scheduler
+            .sync(&self.config.schedules, now, crate::schedule::local_minute());
+        self.start_ticker(cx);
     }
 
     /// 换一份配置：能立刻生效的当场生效，落盘的防抖后写回设置文件。
@@ -500,6 +717,21 @@ impl NotificationCenter {
     pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
         let config = config.sanitize();
         let previous = std::mem::replace(&mut self.config, config);
+        self.timing = self.config.dwell_timing();
+        // URL scheme 白名单是进程级策略：面板里改完当场生效，校验闸与历史
+        // 解码立刻认新的一份。
+        crate::model::set_extra_url_schemes(self.config.allowed_url_schemes.clone());
+        // 开机自启是明确的用户动作：两个方向都立刻执行（启动时只注册不注销，
+        // 免得跟系统设置里手动开的打架）。
+        if previous.launch_at_login != self.config.launch_at_login {
+            crate::platform::set_launch_at_login(self.config.launch_at_login);
+        }
+        // 入口规则与钩子：桥上那份共享配置当场换掉，下一条推送就按新的来。
+        if let Some(bridge) = &self.bridge {
+            bridge.set_ingress(&self.config.ingress);
+        }
+        // 定时探针：计划变了就重排。同名的沿用原来的下次触发时刻。
+        self.sync_schedules(cx);
         self.timing = self.config.dwell_timing();
         // 主题：先跟系统（或切到固定明暗），再把配置盖上去。
         refresh_appearance(&self.config, None, cx);
@@ -602,6 +834,7 @@ impl NotificationCenter {
     /// 在切片前后算出来是同一个值，可见堆的高度不受影响。
     fn pending_card_heights(&self) -> Vec<f32> {
         let start = self.live.len().saturating_sub(VISIBLE_STACK);
+        let row_width = action_row_width(self.config.toast.width);
         self.live[start..]
             .iter()
             .map(|card| {
@@ -609,22 +842,22 @@ impl NotificationCenter {
                     .comment
                     .as_ref()
                     .is_some_and(|draft| draft.card == card.item.id);
-                let options = card
-                    .item
-                    .actions
-                    .first()
-                    .is_some_and(|action| !action.options.is_empty());
-                // 带选项的动作不占右侧的 action 槽——它变成 content 槽里的下拉。
-                let has_action = !options && !card.item.actions.is_empty();
-                let later = card.item.urgency == Urgency::Critical;
-                let group_silence = card.item.grouping_key().is_some();
+                // 批注草稿开着时动作按钮让位给输入行。
+                let action_rows = if commenting {
+                    0
+                } else {
+                    action_row_count(&card.item.actions, row_width)
+                };
+                // 「稍后」「静音此组」「重试」并排在 content 槽的最后一行。
+                let system_row = card.item.urgency == Urgency::Critical
+                    || card.item.grouping_key().is_some()
+                    || card.item.retry_of.is_some();
                 toast_card_height(
                     &toast_copy(&card.item, self.config.toast.body_max_lines),
-                    has_action,
+                    action_rows,
                     commenting,
-                    options,
-                    later,
-                    group_silence,
+                    card.item.island.is_some(),
+                    system_row,
                 )
             })
             .collect()
@@ -662,7 +895,7 @@ impl NotificationCenter {
         }
     }
 
-    fn group_silence_snapshot(&self, now: Instant) -> Vec<GroupSilence> {
+    pub fn group_silence_snapshot(&self, now: Instant) -> Vec<GroupSilence> {
         self.group_silence
             .iter()
             .filter(|(_, until)| **until > now)
@@ -695,11 +928,29 @@ impl NotificationCenter {
                     let _ = reply.send(outcome);
                 }
             }
+            Command::Ask(item, wait, sink) => self.ask(*item, wait, sink, cx),
+            Command::UpdateLive {
+                group,
+                patch,
+                reply,
+            } => {
+                let updated = self.update_live(&group, *patch, cx);
+                if let Some(reply) = reply {
+                    let _ = reply.send(updated);
+                }
+            }
+            Command::UpdateCard { id, patch, reply } => {
+                let updated = self.update_card(id, *patch, cx);
+                if let Some(reply) = reply {
+                    let _ = reply.send(updated);
+                }
+            }
             Command::Clear(group) => self.clear(group, cx),
             Command::ClearHistory => self.clear(None, cx),
             Command::Silence(minutes) => self.set_silence(minutes, cx),
             Command::SilenceGroup { group, minutes } => self.set_group_silence(group, minutes, cx),
             Command::Snooze(id) => self.snooze(id, cx),
+            Command::RetryAction(id) => self.retry_action(id, cx),
             Command::ToggleSilence => {
                 if self.is_silenced(cx.background_executor().now()) {
                     self.set_silence(None, cx);
@@ -708,7 +959,9 @@ impl NotificationCenter {
                 }
             }
             Command::Tap(id) => self.tap(id, cx),
-            Command::RemoveHistory(ids) => self.remove_history(&ids, cx),
+            Command::RemoveHistory(ids) => self.delete_entries(&ids, true, cx),
+            Command::UndoRemoveHistory => self.undo_remove(cx),
+            Command::SetPinned(ids, pinned) => self.set_pinned(&ids, pinned, cx),
             Command::MarkRead(ids) => self.set_read(&ids, true, cx),
             Command::MarkUnread(ids) => self.set_read(&ids, false, cx),
             Command::MarkAllRead => {
@@ -720,6 +973,7 @@ impl NotificationCenter {
 
     /// 脚本宿主要能把 `notify.push` 送回 actor。泵起来之后再挂。
     pub fn attach_bridge(&mut self, bridge: Bridge) {
+        bridge.set_ingress(&self.config.ingress);
         self.bridge = Some(bridge);
     }
 
@@ -758,7 +1012,7 @@ impl NotificationCenter {
                 .position(|c| c.item.grouping_key() == Some(key.as_str()))
             {
                 let id = self.live[index].item.id;
-                self.retire(id, false, cx);
+                self.retire(id, DismissReason::Replaced, cx);
             }
             self.log.remove_group(&key);
             item.occurrences = occurrences;
@@ -781,14 +1035,101 @@ impl NotificationCenter {
             self.after_history_change(cx);
             PushOutcome::Withheld
         } else {
-            self.present(item.clone(), cx);
+            // 上屏的是脱敏后的副本：历史里留原文，屏幕上不漏。
+            let mut shown = item.clone();
+            if self.redact_for_capture() {
+                redact(&mut shown);
+            }
+            self.present(shown, cx);
             self.after_history_change(cx);
             PushOutcome::Displayed
         };
+        // 只有真的上了屏才出声：静默拦下的卡没人看见，出声等于谎报。
+        if outcome == PushOutcome::Displayed
+            && let Some(sound) = self
+                .config
+                .sound
+                .sound_for(item.grouping_key(), item.urgency)
+        {
+            crate::platform::play_sound(sound);
+        }
+        self.hub.send(
+            &json!({
+                "type": "delivered",
+                "id": item.id.to_string(),
+                "outcome": outcome.label(),
+            })
+            .to_string(),
+        );
         if let Some(name) = script_name {
             self.schedule_backfill(name, item, cx);
         }
         outcome
+    }
+
+    /// `/v1/ask`：上屏并挂一个等待者。静默拦下的卡没人会看到，立刻答复，
+    /// 不占等待名额。
+    fn ask(&mut self, item: CardPayload, wait: Duration, sink: WaitSink, cx: &mut Context<Self>) {
+        let id = item.id;
+        if self.deliver(item, cx) == PushOutcome::Withheld {
+            self.answer(id, sink, &AskOutcome::Withheld);
+            return;
+        }
+        let deadline = cx.background_executor().now() + wait;
+        self.waiters
+            .entry(id)
+            .or_default()
+            .push(Waiter { deadline, sink });
+        self.start_ticker(cx);
+    }
+
+    /// 给一个等待者回信。HTTP 的 channel 断了（客户端走了）就丢掉。
+    fn answer(&self, id: Uuid, sink: WaitSink, outcome: &AskOutcome) {
+        match sink {
+            WaitSink::Reply(tx) => {
+                let _ = tx.send(outcome.clone());
+            }
+            WaitSink::Broadcast => {
+                let mut frame = outcome.to_json(id);
+                frame["type"] = "askResult".into();
+                self.hub.send(&frame.to_string());
+            }
+        }
+    }
+
+    /// 这张卡的所有等待者一起叫醒。
+    fn wake_waiters(&mut self, id: Uuid, outcome: AskOutcome) {
+        for waiter in self.waiters.remove(&id).unwrap_or_default() {
+            self.answer(id, waiter.sink, &outcome);
+        }
+    }
+
+    /// 卡片已经不在历史也不在屏上（被删、被清）：等它的人得知道。
+    fn wake_orphaned_waiters(&mut self, reason: DismissReason) {
+        let gone: Vec<Uuid> = self
+            .waiters
+            .keys()
+            .copied()
+            .filter(|id| self.log.get(*id).is_none() && !self.is_live(*id))
+            .collect();
+        for id in gone {
+            self.wake_waiters(id, AskOutcome::Dismissed(reason));
+        }
+    }
+
+    /// 决策有了着落：WS 发一帧 `decision`，等待者按投递状态叫醒。
+    /// callback / 脚本还在跑（Pending）时只发帧——等待者要的是结局，
+    /// 不是「用户点过了」。
+    fn announce_decision(&mut self, id: Uuid, resolution: &ActionResolution) {
+        let mut frame = json!({ "type": "decision", "id": id.to_string() });
+        decision_fields(&mut frame, resolution);
+        self.hub.send(&frame.to_string());
+        let outcome = match &resolution.delivery {
+            DeliveryState::Done => AskOutcome::Decided(resolution.clone()),
+            DeliveryState::Failed { .. } => AskOutcome::Failed(resolution.clone()),
+            DeliveryState::Pending => return,
+        };
+        self.wake_waiters(id, outcome);
     }
 
     /// 回填不堵投递：卡片已经在历史里，脚本回来再按 id 改它。
@@ -827,17 +1168,24 @@ impl NotificationCenter {
         self.rewrite(next, cx);
     }
 
-    /// 点了 script 动作：卡片已经退役，钩子在后台跑。失败另推一张诊断卡。
+    /// 点了 script 动作：卡片已经退役，钩子在后台跑。结局回到 `finish_hook`。
     fn schedule_hook(
         &self,
         name: String,
         args: Option<Value>,
         label: String,
-        comment: Option<String>,
+        decision: &Decision,
         item: &CardPayload,
         cx: &mut Context<Self>,
     ) {
-        let input = script::hook_input(&label, comment.as_deref(), args.as_ref(), item);
+        let id = item.id;
+        let input = script::hook_input(
+            &label,
+            decision.comment.as_deref(),
+            decision.option.as_ref(),
+            args.as_ref(),
+            item,
+        );
         let engine = self.scripts.clone();
         let bridge = self.bridge.clone();
         let script_name = name.clone();
@@ -847,22 +1195,104 @@ impl NotificationCenter {
         });
         cx.spawn(async move |this, cx| {
             let output = task.await;
-            if output.ok {
-                return;
-            }
-            let reason = output.error.unwrap_or_else(|| "脚本失败".into());
-            let diagnostic = CardPayload {
-                body_markdown: script::failure_markdown(
-                    &format!("动作「{label}」的脚本 `{script_name}` 失败：{reason}"),
-                    &output.logs,
-                ),
-                ..CardPayload::minimal("脚本未执行")
-            };
             let _ = this.update(cx, |center, cx| {
-                center.deliver(diagnostic, cx);
+                center.finish_hook(id, label, script_name, output, cx)
             });
         })
         .detach();
+    }
+
+    /// 按钮钩子的结局：成功只把决策标成已执行；失败记下原因，并另推一张带
+    /// 「重试」的诊断卡。
+    fn finish_hook(
+        &mut self,
+        id: Uuid,
+        label: String,
+        script_name: String,
+        output: ScriptOutput,
+        cx: &mut Context<Self>,
+    ) {
+        if output.ok {
+            self.set_delivery(id, DeliveryState::Done, cx);
+            return;
+        }
+        let reason = output.error.unwrap_or_else(|| "脚本失败".into());
+        let body = script::failure_markdown(
+            &format!("动作「{label}」的脚本 `{script_name}` 失败：{reason}"),
+            &output.logs,
+        );
+        self.delivery_failed(id, reason, "脚本未执行", body, cx);
+    }
+
+    /// 一次决策的投递状态变了（callback / 脚本钩子的结局回来）。
+    fn set_delivery(&mut self, id: Uuid, delivery: DeliveryState, cx: &mut Context<Self>) {
+        let updated = self.log.get_mut(id).and_then(|item| {
+            let resolution = item.resolution.as_mut()?;
+            if resolution.delivery == delivery {
+                return None;
+            }
+            resolution.delivery = delivery;
+            Some(resolution.clone())
+        });
+        if let Some(resolution) = updated {
+            self.after_history_change(cx);
+            // 结局回来了：等这张卡的人现在才知道该听哪一个。
+            self.announce_decision(id, &resolution);
+        }
+    }
+
+    /// 决策没送出去：历史里记下原因，并推一张指向这次决策的诊断卡——
+    /// 卡上的「重试」会带着原选项和原批注再发一次。
+    /// 历史里只记原因的第一行（脚本错误带多行堆栈）；完整内容在诊断卡正文里。
+    fn delivery_failed(
+        &mut self,
+        id: Uuid,
+        reason: String,
+        title: &str,
+        body_markdown: String,
+        cx: &mut Context<Self>,
+    ) {
+        let headline = reason
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("失败")
+            .to_owned();
+        self.set_delivery(id, DeliveryState::Failed { reason: headline }, cx);
+        let diagnostic = CardPayload {
+            body_markdown,
+            retry_of: Some(id),
+            ..CardPayload::minimal(title)
+        };
+        self.deliver(diagnostic, cx);
+    }
+
+    /// 「重试」：按保存的决策（动作、选项、批注、决策时刻）原样重发。
+    /// 只重发确实失败过的；成功或进行中的决策不动。
+    pub fn retry_action(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(item) = self.log.get(id) else {
+            return;
+        };
+        let Some(resolution) = item
+            .resolution
+            .as_ref()
+            .filter(|resolution| matches!(resolution.delivery, DeliveryState::Failed { .. }))
+        else {
+            return;
+        };
+        if item.actions.get(resolution.action_index).is_none() {
+            return;
+        }
+        let decision = resolution.decision();
+        // 指向这次失败的诊断卡一并收掉，免得重试成功后还挂着一条「失败」。
+        let diagnostics: Vec<Uuid> = self
+            .log
+            .history()
+            .iter()
+            .filter(|card| card.retry_of == Some(id))
+            .map(|card| card.id)
+            .collect();
+        self.delete_entries(&diagnostics, false, cx);
+        self.dispatch_action(id, decision, cx);
     }
 
     /// 同一张卡换内容。还在屏上的话寿命按新字段重算，横幅拆掉再挂。
@@ -904,6 +1334,86 @@ impl NotificationCenter {
         }
         self.log.replace(id, item);
         self.after_history_change(cx);
+    }
+
+    /// 原地改**某一张**卡（按 id），屏上和历史一起改。
+    ///
+    /// `notify.update` 走这里：脚本知道卡的 id，要改的是那一张，不是同组的
+    /// 最新一张。卡不在屏上（已经走了）就只改历史——脚本可能晚了几秒才回来。
+    fn update_card(&mut self, id: Uuid, patch: LivePatch, cx: &mut Context<Self>) -> bool {
+        let index = self.live.iter().position(|card| card.item.id == id);
+        if let Some(index) = index {
+            patch.apply(&mut self.live[index].item);
+            if patch.needs_repush() {
+                self.remove_toast(id, cx);
+                // 组件的 push 永远插到队尾：只重推这一张会把顺序弄乱，从它开始
+                // 按时间顺序重推。已经在可见堆之外的卡不重推。
+                if index >= self.live.len().saturating_sub(VISIBLE_STACK) {
+                    self.repush_from(index, cx);
+                }
+            } else {
+                self.refresh_toast_window(cx);
+            }
+            self.fit_toast_window(cx);
+        }
+        let mut touched = index.is_some();
+        if let Some(stored) = self.log.get_mut(id) {
+            patch.apply(stored);
+            touched = true;
+        }
+        if !touched {
+            return false;
+        }
+        self.hub.send(
+            &json!({
+                "type": "updated",
+                "id": id.to_string(),
+            })
+            .to_string(),
+        );
+        self.after_history_change(cx);
+        true
+    }
+
+    /// 原地改这一组**最新的一张在屏卡**，历史里的同一条一并改。返回有没有改到。
+    ///
+    /// 寿命不动：进度条刷新十次也不该把倒计时重置回满。改标题/正文要摘掉重推
+    /// （组件的标题与正文是推入时定死的），其余字段画在 content 闭包里，刷一下
+    /// 窗口就够——入场动画不重播。
+    fn update_live(&mut self, group: &str, patch: LivePatch, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self
+            .live
+            .iter()
+            .rposition(|card| card.item.grouping_key() == Some(group))
+        else {
+            return false;
+        };
+        let id = self.live[index].item.id;
+        patch.apply(&mut self.live[index].item);
+        if let Some(stored) = self.log.get_mut(id) {
+            patch.apply(stored);
+        }
+        if patch.needs_repush() {
+            self.remove_toast(id, cx);
+            // 组件的 push 永远插到队尾：只重推这一张会把顺序弄乱，从它开始按
+            // 时间顺序重推。已经在可见堆之外的卡不重推——它本来就不在屏上。
+            if index >= self.live.len().saturating_sub(VISIBLE_STACK) {
+                self.repush_from(index, cx);
+            }
+        } else {
+            self.refresh_toast_window(cx);
+        }
+        self.fit_toast_window(cx);
+        self.hub.send(
+            &json!({
+                "type": "updated",
+                "id": id.to_string(),
+                "group": group,
+            })
+            .to_string(),
+        );
+        self.after_history_change(cx);
+        true
     }
 
     /// 该不该镜像到系统通知中心。发送方的 `native` 是**每条覆盖**，压过应用设置：
@@ -966,6 +1476,8 @@ impl NotificationCenter {
                 .filter(|_| has_actions)
                 .map(|d| now + d),
             age_out_at: policy.age_out_after.map(|d| now + d),
+            shown_at: now,
+            escalated: false,
         });
         self.push_toast(&item, cx);
         self.fit_toast_window(cx);
@@ -984,71 +1496,34 @@ impl NotificationCenter {
         let mut note = Notification::new()
             .id1::<ToastKind>(ElementId::Uuid(id))
             .autohide(false)
-            .title(copy.title)
-            .with_type(copy.kind);
+            .title(copy.title);
         if let Some(message) = copy.message {
             note = note.message(message);
         }
-        let first = item.actions.first();
-        let options = first
-            .map(|action| action.options.clone())
-            .unwrap_or_default();
-        // 带选项的动作不占右侧的 action 槽（组件那里只收普通按钮）：
-        // 它变成 content 槽里的下拉，用户挑一项才执行。
-        if options.is_empty()
-            && let Some(action) = first
-        {
-            let label = action.label.clone();
+        // 组件没有类型就不画图标、也不给正文留左边距。Low 没有类型，
+        // 挂一个灰铃铛占位——与 Normal 的蓝 i、critical 的红叉拉开层次。
+        note = match copy.kind {
+            Some(kind) => note.with_type(kind),
+            None => {
+                note.icon(Icon::new(IconName::Bell).text_color(Theme::global(cx).muted_foreground))
+            }
+        };
+        // 动作、状态行、批注输入和系统按钮都走 content 槽：组件的 action 槽
+        // 只收一个按钮，后面的动作只能藏进历史面板。闭包每帧现读 actor
+        // （见 `toast_content`），`refresh_toast_window` 就能原地刷新。
+        let has_content = !item.actions.is_empty()
+            || item.island.is_some()
+            || item.urgency == Urgency::Critical
+            || item.grouping_key().is_some()
+            || item.retry_of.is_some();
+        if has_content {
             let center = weak.clone();
-            note = note.action(move |_, _, _| action_button(&center, id, 0, &label));
-        }
-        // 组件没有批注槽。只有第一个动作要求批注时，才用它公开的 content
-        // 槽放输入行；带选项的动作也用它放下拉。批注草稿开着时，content
-        // 槽让位给输入行——选项已经跟着草稿走了。critical 的「稍后」和
-        // 分组静音并排在这一槽的最后一行，没有分组的卡片不挂静音按钮。
-        let wants_comment = first.is_some_and(|action| action.wants_comment);
-        let later = item.urgency == Urgency::Critical;
-        let group_key = item.grouping_key().map(str::to_owned);
-        if wants_comment || !options.is_empty() || later || group_key.is_some() {
-            let center = weak.clone();
-            let label = first.map(|action| action.label.clone()).unwrap_or_default();
+            let snapshot = item.clone();
             note = note.content(move |_, _, cx| {
                 let Some(actor) = center.upgrade() else {
                     return div().into_any_element();
                 };
-                let mut column = v_flex().gap_1();
-                if let Some(input) = actor.read(cx).comment_input_for(id) {
-                    let option = actor.read(cx).comment_option_for(id).cloned();
-                    column = column.child(CommentEntry {
-                        card: id,
-                        input,
-                        option,
-                        center: center.clone(),
-                    });
-                } else if !options.is_empty() {
-                    // 底部锚点的横幅贴屏幕下沿，菜单往上开；顶部锚点的往下开，
-                    // 窗口会因此长高（见 option_menu_extra_height）。
-                    let bottom = actor.read(cx).config.position.is_bottom();
-                    let anchor = if bottom {
-                        Anchor::BottomRight
-                    } else {
-                        Anchor::TopRight
-                    };
-                    column = column.child(option_button(&center, id, 0, &label, &options, anchor));
-                }
-                if later || group_key.is_some() {
-                    let mut row = h_flex().gap_1();
-                    if later {
-                        row = row.child(later_button(&center, id));
-                    }
-                    if let Some(key) = group_key.as_deref() {
-                        let now = cx.background_executor().now();
-                        let silenced = actor.read(cx).is_group_silenced(key, now);
-                        row = row.child(group_silence_button(&center, id, key, silenced));
-                    }
-                    column = column.child(row);
-                }
-                column.into_any_element()
+                actor.read(cx).toast_content(id, &snapshot, &center, cx)
             });
         }
         let note = note
@@ -1064,6 +1539,67 @@ impl NotificationCenter {
         let _ = window.update(cx, |_, window, cx| window.push_notification(note, cx));
     }
 
+    /// 横幅卡片 content 槽里画的东西，自上而下：状态行与进度条（`island`）、
+    /// 全部动作按钮（批注草稿开着时让位给输入行）、系统按钮行（critical 的
+    /// 「稍后」、分组静音、诊断卡的「重试」）。每帧从 actor 现读，没有分组的
+    /// 卡片不挂静音按钮。
+    ///
+    /// `fallback` 是推卡时的快照。卡片退役后的退场动画还要画约 200ms，那时
+    /// actor 已经不认识它了——用快照把按钮画完这一段，卡片不会先瘪下去再消失。
+    /// 这期间点到按钮也没有副作用：执行时找不到条目就什么都不做。
+    fn toast_content(
+        &self,
+        id: Uuid,
+        fallback: &CardPayload,
+        center: &WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let live = self.live.iter().find(|card| card.item.id == id);
+        let item = live.map_or(fallback, |card| &card.item);
+        let theme = cx.theme();
+        let mut column = v_flex().gap_1();
+        if let Some(island) = &item.island {
+            column = column.child(island_view(island, theme));
+        }
+        let commenting =
+            live.is_some() && self.comment.as_ref().is_some_and(|draft| draft.card == id);
+        if let Some(draft) = self.comment.as_ref().filter(|_| commenting) {
+            column = column.child(CommentEntry {
+                card: id,
+                input: draft.input.clone(),
+                option: draft.option.clone(),
+                center: center.clone(),
+            });
+        } else if !item.actions.is_empty() {
+            // 底部锚点的横幅贴屏幕下沿，菜单往上开；顶部锚点的往下开，
+            // 窗口会因此长高（见 option_menu_extra_height）。
+            let anchor = if self.config.position.is_bottom() {
+                Anchor::BottomRight
+            } else {
+                Anchor::TopRight
+            };
+            column = column.child(action_buttons_row(center, id, &item.actions, anchor));
+        }
+        let later = item.urgency == Urgency::Critical;
+        let group_key = item.grouping_key();
+        if later || group_key.is_some() || item.retry_of.is_some() {
+            let now = cx.background_executor().now();
+            let mut row = h_flex().flex_wrap().gap_1().mt_1();
+            if later {
+                row = row.child(later_button(center, id));
+            }
+            if let Some(key) = group_key {
+                let silenced = self.is_group_silenced(key, now);
+                row = row.child(group_silence_button(center, id, key, silenced));
+            }
+            if let Some(original) = item.retry_of {
+                row = row.child(retry_button(center, id, original));
+            }
+            column = column.child(row);
+        }
+        column.into_any_element()
+    }
+
     /// 从 `start` 开始把 `live` 里的卡按时间顺序重推一遍。
     ///
     /// 组件的 toast 管理器按插入顺序排队，`push` 永远插到队尾（= 最新）。
@@ -1076,7 +1612,9 @@ impl NotificationCenter {
     }
 
     /// 退役：离开的只是对屏幕的占用，消息留在历史。
-    fn retire(&mut self, id: Uuid, read: bool, cx: &mut Context<Self>) {
+    /// `reason` 决定要不要标已读、WS 怎么说、以及等这张卡的人拿到什么。
+    /// 决策（`Action`）自己会经 `announce_decision` 答复等待者，这里不重复。
+    fn retire(&mut self, id: Uuid, reason: DismissReason, cx: &mut Context<Self>) {
         let Some(index) = self.live.iter().position(|c| c.item.id == id) else {
             return;
         };
@@ -1084,12 +1622,24 @@ impl NotificationCenter {
         if self.comment.as_ref().is_some_and(|draft| draft.card == id) {
             self.take_comment();
         }
-        if read {
+        if reason.marks_read() {
             self.log.mark_read(id);
         }
         self.remove_toast(id, cx);
         self.fit_toast_window(cx);
         self.after_history_change(cx);
+        if reason == DismissReason::Action {
+            return;
+        }
+        self.hub.send(
+            &json!({
+                "type": "dismissed",
+                "id": id.to_string(),
+                "reason": reason.label(),
+            })
+            .to_string(),
+        );
+        self.wake_waiters(id, AskOutcome::Dismissed(reason));
     }
 
     fn remove_toast(&self, id: Uuid, cx: &mut Context<Self>) {
@@ -1113,24 +1663,57 @@ impl NotificationCenter {
     /// 还在 live 里就是用户关的 → 标已读；已被我们退役的 → 什么都不做。
     fn toast_closed(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if self.is_live(id) {
-            self.retire(id, true, cx);
+            self.retire(id, DismissReason::Closed, cx);
         }
     }
 
-    fn remove_history(&mut self, ids: &[Uuid], cx: &mut Context<Self>) {
+    /// 从历史删掉这些 id。还在屏上的横幅一并收掉，不标已读。
+    /// `remember` = 记进撤销缓冲。只有用户主动的删除才记；重试时顺手收掉
+    /// 诊断卡不算，否则会把真正可撤销的那次删除挤掉。
+    fn delete_entries(&mut self, ids: &[Uuid], remember: bool, cx: &mut Context<Self>) {
         if ids.is_empty() {
             return;
         }
-        let mut removed = false;
+        let mut removed = Vec::new();
         for id in ids {
             if self.is_live(*id) {
-                self.retire(*id, false, cx);
+                self.retire(*id, DismissReason::Deleted, cx);
             }
-            if self.log.remove(*id).is_some() {
-                removed = true;
+            let was_read = self.log.read_ids().contains(id);
+            if let Some(item) = self.log.remove(*id) {
+                removed.push((item, was_read));
             }
         }
-        if removed {
+        if removed.is_empty() {
+            return;
+        }
+        if remember {
+            self.last_removed = removed;
+        }
+        self.wake_orphaned_waiters(DismissReason::Deleted);
+        self.after_history_change(cx);
+    }
+
+    /// 撤销最近一次删除：条目按时间戳回到原来的位置，已读态一并恢复。
+    /// 只恢复历史记录，不把横幅重新弹回屏上。
+    fn undo_remove(&mut self, cx: &mut Context<Self>) {
+        let entries = std::mem::take(&mut self.last_removed);
+        if entries.is_empty() {
+            return;
+        }
+        self.log.restore_entries(entries);
+        self.after_history_change(cx);
+    }
+
+    fn set_pinned(&mut self, ids: &[Uuid], pinned: bool, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for id in ids {
+            changed |= self
+                .log
+                .get_mut(*id)
+                .is_some_and(|item| std::mem::replace(&mut item.pinned, pinned) != pinned);
+        }
+        if changed {
             self.after_history_change(cx);
         }
     }
@@ -1150,11 +1733,13 @@ impl NotificationCenter {
     }
 
     fn clear(&mut self, group: Option<String>, cx: &mut Context<Self>) {
+        // 清空是明确的「都不要了」：之后 ⌘Z 不该再把其中任何一条放回来。
+        self.last_removed.clear();
         match group {
             None => {
                 let ids: Vec<Uuid> = self.live.iter().map(|c| c.item.id).collect();
                 for id in ids {
-                    self.retire(id, false, cx);
+                    self.retire(id, DismissReason::Cleared, cx);
                 }
                 self.log.clear();
             }
@@ -1167,10 +1752,11 @@ impl NotificationCenter {
                     .map(|c| c.item.id)
                     .collect();
                 for id in ids {
-                    self.retire(id, false, cx);
+                    self.retire(id, DismissReason::Cleared, cx);
                 }
             }
         }
+        self.wake_orphaned_waiters(DismissReason::Cleared);
         self.after_history_change(cx);
     }
 
@@ -1180,7 +1766,22 @@ impl NotificationCenter {
             .map(|m| cx.background_executor().now() + Duration::from_secs_f64(m * 60.0));
         self.start_ticker(cx);
         self.broadcast_unread();
+        self.broadcast_silence(cx);
         cx.notify();
+    }
+
+    /// 静默状态变了：WS 订阅者要能跟着改自己的行为（别再往静默的通道里灌）。
+    fn broadcast_silence(&mut self, cx: &mut Context<Self>) {
+        let status = self.status(cx.background_executor().now());
+        let frame = json!({
+            "type": "silenceChanged",
+            "silenced": status.silenced,
+            "until": status.silenced_until,
+            "groupSilence": status.group_silence.iter()
+                .map(|row| json!({"group": row.group, "until": row.until}))
+                .collect::<Vec<Value>>(),
+        });
+        self.hub.send(&frame.to_string());
     }
 
     fn set_group_silence(&mut self, group: String, minutes: Option<f64>, cx: &mut Context<Self>) {
@@ -1201,6 +1802,7 @@ impl NotificationCenter {
         // 按钮文案在横幅的 content 闭包里现读。横幅窗口不观察 actor，
         // 这里直接叫它重画，标签才会从「静音此组」换成「解除此组」。
         self.refresh_toast_window(cx);
+        self.broadcast_silence(cx);
         cx.notify();
     }
 
@@ -1304,6 +1906,8 @@ impl NotificationCenter {
             .or_else(|| self.log.history().iter().find(|c| c.id == id).cloned())
     }
 
+    /// 执行第 `action` 个动作，并把这次决策记进历史。屏上的卡随动作退役
+    /// （标已读）；只在历史里的条目只标已读。
     fn perform_action(
         &mut self,
         card: Uuid,
@@ -1312,53 +1916,99 @@ impl NotificationCenter {
         option: Option<ActionOption>,
         cx: &mut Context<Self>,
     ) {
-        let Some((item, action)) = self
-            .find_item(card)
-            .and_then(|item| item.actions.get(action).cloned().map(|a| (item, a)))
-        else {
+        self.dispatch_action(
+            card,
+            Decision {
+                action,
+                comment,
+                option,
+                decided_at: ack_store::now_epoch(),
+            },
+            cx,
+        )
+    }
+
+    /// `decided_at` 是决策发生的时刻。重试沿用原时刻：发送方才能按
+    /// (notificationID, decidedAt) 认出这是同一次决策的重发，而不是又一次批准。
+    fn dispatch_action(&mut self, card: Uuid, decision: Decision, cx: &mut Context<Self>) {
+        let Some((item, action)) = self.find_item(card).and_then(|item| {
+            item.actions
+                .get(decision.action)
+                .cloned()
+                .map(|a| (item, a))
+        }) else {
             return;
         };
-        let comment = ack_store::normalize_comment(comment);
-        match &action.kind {
+        let decision = Decision {
+            // 批注先归一（trim，空 = 没有）再发、再记。
+            comment: ack_store::normalize_comment(decision.comment),
+            ..decision
+        };
+        // URL / 回执是同步动作，落盘即有结果；callback 与脚本在后台完成，
+        // 结局由 `set_delivery` 写回。
+        let delivery = match &action.kind {
             ActionKind::Url { url } => match parse_ack(url) {
                 Some((token, label, _)) => {
-                    self.record_ack(&token, &label, &action, item.id, comment)
+                    self.record_ack(&token, &label, &action, item.id, &decision)
                 }
-                None => cx.open_url(url),
+                None => {
+                    cx.open_url(url);
+                    DeliveryState::Done
+                }
             },
             ActionKind::Callback { url } => {
-                self.send_callback(url.clone(), &action, item.id, comment, option, cx)
+                self.send_callback(url.clone(), &action, item.id, &decision, cx);
+                DeliveryState::Pending
             }
             ActionKind::Script { name, args } => {
                 self.schedule_hook(
                     name.clone(),
                     args.clone(),
                     action.label.clone(),
-                    comment,
+                    &decision,
                     &item,
                     cx,
                 );
+                DeliveryState::Pending
             }
+            // 纯回答：没有出口可失败，决策即送达。
+            ActionKind::Reply => DeliveryState::Done,
+            // 切应用：不是决策，没有东西要回传；点一次切一次。
+            ActionKind::FocusApp { bundle_id } => {
+                crate::platform::focus_app(bundle_id);
+                DeliveryState::Done
+            }
+        };
+        // 只有决策（callback / 脚本 / ack / 纯回答）写进历史：普通链接点几次都行，
+        // 记下来只会让按钮在点过一次之后被禁用。
+        if action.kind.is_decision()
+            && let Some(stored) = self.log.get_mut(card)
+        {
+            stored.resolution = Some(ActionResolution::recorded(decision, action.label, delivery));
         }
-        // 屏上的卡随动作退役（标已读）；历史里的条目只标已读。
         if self.is_live(card) {
-            self.retire(card, true, cx);
-        } else if self.log.mark_read(card) {
+            self.retire(card, DismissReason::Action, cx);
+        } else {
+            self.log.mark_read(card);
             self.after_history_change(cx);
+        }
+        match self.log.get(card).and_then(|item| item.resolution.clone()) {
+            Some(resolution) => self.announce_decision(card, &resolution),
+            // 纯链接不是决策，但等这张卡的人仍要有个说法。
+            None => self.wake_waiters(card, AskOutcome::Dismissed(DismissReason::Action)),
         }
     }
 
     /// 回执落盘 + WS 扇出。写盘失败只降 persisted，事件照发——「点了」这个
-    /// 事实不因落盘失败而消失。
+    /// 事实不因落盘失败而消失。挑中的选项跟着回执一起走。返回投递状态。
     fn record_ack(
         &self,
         token: &str,
         url_label: &str,
         action: &NotificationAction,
         notification_id: Uuid,
-        comment: Option<String>,
-    ) {
-        let now = ack_store::now_epoch();
+        decision: &Decision,
+    ) -> DeliveryState {
         let label = if url_label.is_empty() {
             action.label.clone()
         } else {
@@ -1369,8 +2019,9 @@ impl NotificationCenter {
             label: label.clone(),
             notification_id,
             // 磁盘 = 2001 纪元秒（JSONEncoder 默认；字节兼容 Swift）。
-            decided_at: ack_store::epoch_to_reference(now),
-            comment,
+            decided_at: ack_store::epoch_to_reference(decision.decided_at),
+            comment: decision.comment.clone(),
+            option: decision.option.clone(),
         };
         let persisted = match self.ack_store.write(&receipt) {
             Ok(()) => true,
@@ -1380,52 +2031,80 @@ impl NotificationCenter {
             }
         };
         // 帧 = epoch 秒（Swift ackDidRecord 同款的不对称）。
-        self.hub.send(
-            &json!({
-                "type": "ack",
-                "token": token,
-                "label": label,
-                "notificationID": notification_id.to_string(),
-                "decidedAt": now,
-                "persisted": persisted,
-            })
-            .to_string(),
-        );
+        let mut frame = json!({
+            "type": "ack",
+            "token": token,
+            "label": label,
+            "notificationID": notification_id.to_string(),
+            "decidedAt": decision.decided_at,
+            "persisted": persisted,
+        });
+        if let Some(option) = &decision.option {
+            frame["option"] = json!({"label": option.label, "value": option.value});
+        }
+        self.hub.send(&frame.to_string());
+        if persisted {
+            DeliveryState::Done
+        } else {
+            DeliveryState::Failed {
+                reason: "回执写盘失败".into(),
+            }
+        }
     }
 
-    /// callback 动作：App 自己 POST 决策到发送方端点，fire-and-forget。
-    /// 失败必须出声：丢掉的批准比吵人的通知更糟。
+    /// callback 动作：App 自己 POST 决策到发送方端点。结局回到
+    /// `finish_delivery`——失败必须出声：丢掉的批准比吵人的通知更糟。
     fn send_callback(
         &self,
         url: String,
         action: &NotificationAction,
         notification_id: Uuid,
-        comment: Option<String>,
-        option: Option<ActionOption>,
+        decision: &Decision,
         cx: &mut Context<Self>,
     ) {
-        let body = callback_body(action, notification_id, comment, option.as_ref());
+        let body = callback_body(
+            action,
+            notification_id,
+            decision.comment.clone(),
+            decision.option.as_ref(),
+            decision.decided_at,
+        );
         let client = cx.http_client();
         let target = url.clone();
         let label = action.label.clone();
         cx.spawn(async move |this, cx| {
             let request = client.post_json(&url, body.to_string().into());
             let result = cx.background_executor().spawn(request).await;
-            let failure = match result {
-                Ok(response) if response.status().is_success() => None,
-                Ok(response) => Some(format!("HTTP {}", response.status().as_u16())),
-                Err(e) => Some(e.to_string()),
+            let outcome = match result {
+                Ok(response) if response.status().is_success() => Ok(()),
+                Ok(response) => Err(format!("HTTP {}", response.status().as_u16())),
+                Err(e) => Err(e.to_string()),
             };
-            if let Some(reason) = failure {
-                eprintln!("[callback] 动作回调失败（{label}）：{reason}");
-                let diagnostic = CardPayload {
-                    body_markdown: format!("**{label}** 的回调未能送达 `{target}`\n\n{reason}"),
-                    ..CardPayload::minimal("动作回调失败")
-                };
-                let _ = this.update(cx, |center, cx| center.deliver(diagnostic, cx));
-            }
+            let _ = this.update(cx, |center, cx| {
+                center.finish_delivery(notification_id, outcome, &label, &target, cx)
+            });
         })
         .detach();
+    }
+
+    /// callback 的结局：成功只把决策标成已送达；失败记下原因，并推一张带
+    /// 「重试」的诊断卡。
+    fn finish_delivery(
+        &mut self,
+        id: Uuid,
+        outcome: Result<(), String>,
+        label: &str,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(()) => self.set_delivery(id, DeliveryState::Done, cx),
+            Err(reason) => {
+                eprintln!("[callback] 动作回调失败（{label}）：{reason}");
+                let body = format!("**{label}** 的回调未能送达 `{target}`\n\n{reason}");
+                self.delivery_failed(id, reason, "动作回调失败", body, cx);
+            }
+        }
     }
 
     // ── 批注输入 ────────────────────────────────────────────────────────
@@ -1487,6 +2166,10 @@ impl NotificationCenter {
     fn needs_clock(&self) -> bool {
         self.silenced_until.is_some()
             || !self.group_silence.is_empty()
+            || !self.waiters.is_empty()
+            // 定时静默的边界要有人盯着：到点得告诉订阅者状态变了。
+            || self.config.quiet_hours.enabled
+            || self.scheduler.is_active()
             || self.live.iter().any(|card| {
                 card.remaining.is_some() || card.age_out_at.is_some() || card.hold_until.is_some()
             })
@@ -1522,8 +2205,15 @@ impl NotificationCenter {
         }
         let before = self.group_silence.len();
         self.group_silence.retain(|_, until| *until > now);
+        // 定时静默跨过边界（进窗口 / 出窗口）也是一次状态变化。
+        let quiet = self.quiet_hours_active();
+        if quiet != self.quiet_now {
+            self.quiet_now = quiet;
+            silence_changed = true;
+        }
         if silence_changed || self.group_silence.len() != before {
             self.broadcast_unread();
+            self.broadcast_silence(cx);
             cx.notify();
         }
         let stack_hovered = self.stack_hovered;
@@ -1562,17 +2252,204 @@ impl NotificationCenter {
             }
         }
         for id in expired {
-            self.retire(id, false, cx);
+            self.retire(id, DismissReason::TimedOut, cx);
+        }
+        self.run_due_schedules(now, cx);
+        self.check_escalations(now, cx);
+        // 等待者到期：一张卡上可以有好几个等的人，各自的截止不同。
+        let mut timed_out: Vec<(Uuid, Vec<Waiter>)> = Vec::new();
+        for (id, waiters) in &mut self.waiters {
+            let (gone, kept): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(waiters)
+                .into_iter()
+                .partition(|w| w.deadline <= now);
+            *waiters = kept;
+            if !gone.is_empty() {
+                timed_out.push((*id, gone));
+            }
+        }
+        self.waiters.retain(|_, waiters| !waiters.is_empty());
+        for (id, waiters) in timed_out {
+            for waiter in waiters {
+                self.answer(id, waiter.sink, &AskOutcome::TimedOut);
+            }
         }
         self.ticking = self.needs_clock();
         self.ticking
     }
 
+    /// 升级转发：critical 的卡挂了太久还没人理，就转发到 webhook。
+    ///
+    /// 只转**还没决策**的卡（`resolution` 是空的）：已经批准或驳回过的，
+    /// 转出去只是骚扰。每张卡只转一次。
+    fn check_escalations(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let Some((webhook, token)) = self.config.escalation.target() else {
+            return;
+        };
+        let after = Duration::from_secs(self.config.escalation.after_seconds.max(1) as u64);
+        let mut to_forward = Vec::new();
+        for card in &mut self.live {
+            if card.escalated
+                || card.item.urgency != Urgency::Critical
+                || card.item.resolution.is_some()
+                || now.saturating_duration_since(card.shown_at) < after
+            {
+                continue;
+            }
+            card.escalated = true;
+            to_forward.push(card.item.clone());
+        }
+        for item in to_forward {
+            self.forward_escalation(&item, webhook, token, cx);
+        }
+    }
+
+    /// 把一条没人理的 critical 通知 POST 出去。失败只记日志：转发失败不该
+    /// 影响通知中心自己的行为。
+    ///
+    /// 用 `ureq` 而不是 `cx.http_client()`：转发要带自定义的
+    /// `Authorization` 头，而组件库的 `post_json` 不给自定义头的机会。
+    /// 请求跑在后台线程上，不占 GPUI 主线程。
+    fn forward_escalation(
+        &self,
+        item: &CardPayload,
+        webhook: &str,
+        token: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let body = json!({
+            "id": item.id.to_string(),
+            "title": item.title,
+            "body": item.body_markdown,
+            "group": item.group,
+            "tags": item.tags,
+            "escalatedAt": now_secs(),
+        })
+        .to_string();
+        let webhook = webhook.to_owned();
+        let token = token.map(str::to_owned);
+        // background_spawn = 纯后台、不回主线程：日志写完就完。
+        cx.background_spawn(async move {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(10))
+                .timeout_write(Duration::from_secs(10))
+                .build();
+            let mut request = agent.post(&webhook);
+            request = request.set("Content-Type", "application/json");
+            if let Some(token) = &token {
+                request = request.set("Authorization", &format!("Bearer {token}"));
+            }
+            match request.send_string(&body) {
+                Ok(response) if (200..300).contains(&response.status()) => {}
+                Ok(response) => {
+                    eprintln!("[escalation] 转发失败：HTTP {}", response.status());
+                }
+                Err(error) => eprintln!("[escalation] 转发失败：{error}"),
+            }
+        })
+        .detach();
+    }
+
+    /// 到点的定时探针：在后台跑脚本，脚本自己决定推不推通知。
+    ///
+    /// 脚本失败时推一张诊断卡——静默失败等于没跑，用户以为探针还在工作。
+    fn run_due_schedules(&mut self, now: Instant, cx: &mut Context<Self>) {
+        for name in self.scheduler.due(now) {
+            let Some(schedule) = self
+                .config
+                .schedules
+                .iter()
+                .find(|schedule| schedule.name == name)
+                .cloned()
+            else {
+                continue;
+            };
+            // 排下一次（在跑之前排）：脚本跑很久也不会连着触发。
+            self.scheduler
+                .schedule_next(&name, &schedule, now, crate::schedule::local_minute());
+            self.run_schedule(&schedule, cx);
+        }
+    }
+
+    /// 跑一个定时探针。脚本在后台线程跑，结果回来再处理。
+    fn run_schedule(&self, schedule: &crate::schedule::Schedule, cx: &mut Context<Self>) {
+        let script_name = schedule.script.clone();
+        let input = schedule.input();
+        let notify_on_failure = schedule.notify_on_failure;
+        // 闭包要 'static：计划自己带一份。
+        let schedule = schedule.clone();
+        let engine = self.scripts.clone();
+        let bridge = self.bridge.clone();
+        let task = spawn_script(cx, move || {
+            let mut host = BridgeHost { bridge };
+            engine.execute(&script_name, input, crate::script::JOB_TIMEOUT, &mut host)
+        });
+        cx.spawn(async move |this, cx| {
+            let output = task.await;
+            let _ = this.update(cx, |center, cx| {
+                center.finish_schedule(&schedule, output, notify_on_failure, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// 探针跑完：成功就安静（脚本自己推了通知）；失败推一张诊断卡。
+    fn finish_schedule(
+        &mut self,
+        schedule: &crate::schedule::Schedule,
+        output: ScriptOutput,
+        notify_on_failure: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if output.ok {
+            self.hub.send(
+                &json!({
+                    "type": "scheduleRan",
+                    "name": schedule.name,
+                    "ok": true,
+                })
+                .to_string(),
+            );
+            return;
+        }
+        let reason = output.error.clone().unwrap_or_else(|| "脚本失败".into());
+        eprintln!("[schedule] 探针 `{}` 失败：{reason}", schedule.name);
+        self.hub.send(
+            &json!({
+                "type": "scheduleRan",
+                "name": schedule.name,
+                "ok": false,
+                "error": reason,
+            })
+            .to_string(),
+        );
+        if !notify_on_failure {
+            return;
+        }
+        let body = script::failure_markdown(
+            &format!("探针「{}」的脚本 `{}` 失败", schedule.name, schedule.script),
+            &output.logs,
+        );
+        let card = CardPayload {
+            body_markdown: body,
+            tags: vec!["schedule".into()],
+            ..CardPayload::minimal(format!("定时探针失败：{}", schedule.name))
+        };
+        self.deliver(card, cx);
+    }
+
     // ── 横幅窗口几何 ────────────────────────────────────────────────────
 
     /// 下拉菜单展开/收起。展开时横幅窗口要长高一点，否则菜单被窗口裁掉。
-    pub fn set_option_menu_open(&mut self, card: Uuid, open: bool, cx: &mut Context<Self>) {
-        let next = open.then_some(card);
+    /// `action` 是这张卡上第几个动作的下拉——它决定菜单有几项。
+    pub fn set_option_menu_open(
+        &mut self,
+        card: Uuid,
+        action: usize,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let next = open.then_some((card, action));
         if self.option_menu_open == next {
             return;
         }
@@ -1587,14 +2464,15 @@ impl NotificationCenter {
         if self.config.position.is_bottom() {
             return 0.0;
         }
-        let Some(card) = self.option_menu_open else {
+        let Some((card, index)) = self.option_menu_open else {
             return 0.0;
         };
+        // 卡已经离屏（菜单开着时到期或被收掉）就不再为它留高度。
         let count = self
             .live
             .iter()
             .find(|c| c.item.id == card)
-            .and_then(|c| c.item.actions.first())
+            .and_then(|c| c.item.actions.get(index))
             .map(|action| action.options.len())
             .unwrap_or(0);
         if count == 0 {
@@ -1742,6 +2620,14 @@ impl NotificationCenter {
 
 impl EventEmitter<()> for NotificationCenter {}
 
+/// 录屏 / 共享时的脱敏：标题、正文、状态行换成一句说明，动作按钮留着
+/// （不然录屏时连「稍后」「驳回」都点不了）。历史里仍是原文。
+fn redact(item: &mut CardPayload) {
+    item.title = "通知（屏幕录制中，内容已隐藏）".into();
+    item.body_markdown.clear();
+    item.island = None;
+}
+
 /// 阻塞卡变成稍后倒计时：还在屏上，只是不再占死屏幕。
 fn demote_live(card: &mut LiveCard, now: Instant, timing: DwellTiming) {
     let has_actions = !card.item.actions.is_empty();
@@ -1785,6 +2671,29 @@ impl ScriptHost for BridgeHost {
         }
     }
 
+    fn update(&mut self, id: &str, fields: Value) -> String {
+        let Some(bridge) = &self.bridge else {
+            return "rejected: 通知中心不可用".into();
+        };
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            return "rejected: id 不是 uuid".into();
+        };
+        let patch = match crate::validator::validate_patch(fields.to_string().as_bytes()) {
+            Ok(patch) => patch,
+            Err((_, error)) => {
+                return format!(
+                    "rejected: {}",
+                    error["error"].as_str().unwrap_or("补丁不合法")
+                );
+            }
+        };
+        match bridge.update_card(id, patch) {
+            Some(true) => "updated".into(),
+            Some(false) => "rejected: 没有这张卡".into(),
+            None => "rejected: 通知中心不可用".into(),
+        }
+    }
+
     fn clear(&mut self, group: Option<String>) {
         let Some(bridge) = &self.bridge else {
             return;
@@ -1825,16 +2734,18 @@ fn toast_screen_limit(window: &Window, cx: &App, margin: f32) -> f32 {
 
 /// callback 的请求体。用户在下拉列表里挑的那一项跟着决策一起送回去——
 /// 发送方要知道自己被批准的是哪一项。没挑过就没有 `option` 这个键。
+/// `decided_at` 由调用方给（重试沿用原时刻），这里不自己取当前时间。
 pub fn callback_body(
     action: &NotificationAction,
     notification_id: Uuid,
     comment: Option<String>,
     option: Option<&ActionOption>,
+    decided_at: f64,
 ) -> Value {
     let mut body = json!({
         "label": action.label,
         "notificationID": notification_id.to_string(),
-        "decidedAt": ack_store::now_epoch(),
+        "decidedAt": decided_at,
     });
     if let Some(comment) = comment {
         body["comment"] = Value::String(comment);
@@ -2259,6 +3170,7 @@ mod tests {
                 },
                 wants_comment: false,
                 options: Vec::new(),
+                style: ActionStyle::Default,
             });
             center.deliver(hooked, cx);
             let id = center.history().last().unwrap().id;
@@ -2283,6 +3195,7 @@ mod tests {
                 },
                 wants_comment: false,
                 options: Vec::new(),
+                style: ActionStyle::Default,
             });
             center.deliver(bad, cx);
             let id = center.history().last().unwrap().id;
@@ -2464,6 +3377,7 @@ mod tests {
                 },
                 wants_comment: false,
                 options: Vec::new(),
+                style: ActionStyle::Default,
             }];
             center.deliver(crit, cx);
             let id = center.live()[0].item.id;
@@ -2641,6 +3555,7 @@ mod tests {
                 },
                 wants_comment: false,
                 options: Vec::new(),
+                style: ActionStyle::Default,
             }];
             center.deliver(with_action, cx);
             assert!(center.live[0].hold_until.is_some(), "有动作就挂起");
@@ -2690,7 +3605,7 @@ mod tests {
             let second = item("second");
             center.deliver(first.clone(), cx);
             center.deliver(second.clone(), cx);
-            center.retire(first.id, true, cx);
+            center.retire(first.id, DismissReason::Closed, cx);
             assert!(center.read_ids().contains(&first.id));
             assert!(!center.read_ids().contains(&second.id));
             center.handle_command(Command::Tap(second.id), cx);
@@ -2802,21 +3717,30 @@ mod tests {
             },
             wants_comment: false,
             options: Vec::new(),
+            style: ActionStyle::Default,
         };
         let id = Uuid::new_v4();
-        let plain = callback_body(&action, id, None, None);
+        let plain = callback_body(&action, id, None, None, 1_700_000_000.0);
         assert_eq!(plain["label"], "部署");
         assert!(plain.get("option").is_none(), "没挑过就没有 option");
+        assert_eq!(plain["decidedAt"], 1_700_000_000.0, "决策时刻由调用方给");
 
         let option = ActionOption {
             label: "生产".into(),
             value: "prod".into(),
         };
-        let chosen = callback_body(&action, id, Some("走灰度".into()), Some(&option));
+        let chosen = callback_body(
+            &action,
+            id,
+            Some("走灰度".into()),
+            Some(&option),
+            1_700_000_001.0,
+        );
         assert_eq!(chosen["option"]["label"], "生产");
         assert_eq!(chosen["option"]["value"], "prod");
         assert_eq!(chosen["comment"], "走灰度");
         assert_eq!(chosen["notificationID"], id.to_string());
+        assert_eq!(chosen["decidedAt"], 1_700_000_001.0);
     }
 
     /// 用户在下拉列表里挑一项：要批注的动作先开批注框，选项跟着草稿走。
@@ -2846,6 +3770,7 @@ mod tests {
                 label: "生产".into(),
                 value: "prod".into(),
             }],
+            style: ActionStyle::Default,
         }];
         let card = card_item.id;
         center.update(cx, |center, cx| center.deliver(card_item, cx));
@@ -2897,6 +3822,7 @@ mod tests {
                     value: "prod".into(),
                 },
             ],
+            style: ActionStyle::Default,
         }];
         center.update(cx, |center, cx| center.deliver(card_item, cx));
 
@@ -3190,6 +4116,7 @@ mod tests {
                 label: "预发".into(),
                 value: "staging".into(),
             }],
+            style: ActionStyle::Default,
         }];
         center.update(cx, |center, cx| center.deliver(card_item, cx));
 
@@ -3553,5 +4480,1501 @@ mod tests {
             shrunk < piled_height - 8.0,
             "按住结束后窗口要收到两层的高度：{shrunk} vs {piled_height}"
         );
+    }
+
+    fn callback_action(label: &str, options: Vec<ActionOption>) -> NotificationAction {
+        NotificationAction {
+            label: label.into(),
+            kind: ActionKind::Callback {
+                url: "https://c.example/decide".into(),
+            },
+            wants_comment: false,
+            options,
+            style: ActionStyle::Default,
+        }
+    }
+
+    fn option(label: &str, value: &str) -> ActionOption {
+        ActionOption {
+            label: label.into(),
+            value: value.into(),
+        }
+    }
+
+    /// 历史里的标题（旧的在前）。返回持有所有权的字符串：能从 `update` 闭包里带出来。
+    fn titles(center: &NotificationCenter) -> Vec<String> {
+        center
+            .history()
+            .iter()
+            .map(|card| card.title.clone())
+            .collect()
+    }
+
+    /// callback 的全程：决策落盘为「发送中」→ 失败记下原因并推带「重试」的
+    /// 诊断卡 → 重试带着原来的选项、批注和决策时刻原样再发 → 成功后诊断卡收掉。
+    #[gpui_kit::test]
+    fn failed_callback_is_recorded_and_retried_with_the_same_decision(cx: &mut TestAppContext) {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = gpui_kit::http_client::FakeHttpClient::create({
+            let sent = sent.clone();
+            move |request| {
+                let sent = sent.clone();
+                // 外层是 Fn 闭包，每次请求都要留下自己的一份计数器。
+                let attempts = attempts.clone();
+                async move {
+                    use futures::AsyncReadExt as _;
+                    let mut bytes = Vec::new();
+                    request.into_body().read_to_end(&mut bytes).await?;
+                    if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+                        sent.lock().unwrap().push(body);
+                    }
+                    // 第一次 502，之后 200。
+                    let status = if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        502
+                    } else {
+                        200
+                    };
+                    Ok(gpui_kit::http_client::Response::builder()
+                        .status(status)
+                        .body(Default::default())
+                        .unwrap())
+                }
+            }
+        });
+        cx.update(|cx| cx.set_http_client(client));
+
+        let center = center(cx);
+        let (id, decided_at) = center.update(cx, |center, cx| {
+            let mut card = item("部署审批");
+            card.actions = vec![callback_action("部署", vec![option("生产", "prod")])];
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.perform_action(
+                id,
+                0,
+                Some("  紧急修复  ".into()),
+                Some(option("生产", "prod")),
+                cx,
+            );
+            let resolution = center.history()[0]
+                .resolution
+                .clone()
+                .expect("决策要落进历史");
+            assert_eq!(resolution.delivery, DeliveryState::Pending);
+            assert_eq!(resolution.label, "部署");
+            assert_eq!(
+                resolution.option.as_ref().map(|o| o.value.as_str()),
+                Some("prod")
+            );
+            assert_eq!(
+                resolution.comment.as_deref(),
+                Some("紧急修复"),
+                "批注先归一（trim）再记"
+            );
+            assert!(!center.is_live(id), "屏上的卡随动作退役");
+            assert!(center.read_ids().contains(&id), "动作即已读");
+            (id, resolution.decided_at)
+        });
+        cx.run_until_parked();
+        center.update(cx, |center, cx| {
+            let resolution = center.history()[0].resolution.clone().unwrap();
+            assert_eq!(
+                resolution.delivery,
+                DeliveryState::Failed {
+                    reason: "HTTP 502".into()
+                }
+            );
+            let diagnostic = center
+                .history()
+                .iter()
+                .find(|card| card.title == "动作回调失败")
+                .expect("回调失败要出声");
+            assert_eq!(diagnostic.retry_of, Some(id));
+            assert!(diagnostic.body_markdown.contains("HTTP 502"));
+            // 失败的决策才重发。
+            center.retry_action(id, cx);
+        });
+        cx.run_until_parked();
+        center.update(cx, |center, cx| {
+            assert_eq!(
+                titles(center),
+                ["部署审批"],
+                "重试成功后，指向这次失败的诊断卡一并收掉"
+            );
+            let resolution = center.history()[0].resolution.clone().unwrap();
+            assert_eq!(resolution.delivery, DeliveryState::Done);
+            assert_eq!(resolution.decided_at, decided_at, "重试沿用原决策时刻");
+            // 再点重试是空操作：已经送达的决策不重发。
+            center.retry_action(id, cx);
+        });
+        cx.run_until_parked();
+
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "首发一次，重试一次");
+        for body in &sent {
+            assert_eq!(body["label"], "部署");
+            assert_eq!(body["option"]["value"], "prod");
+            assert_eq!(body["comment"], "紧急修复");
+            assert_eq!(body["notificationID"], id.to_string());
+            assert_eq!(body["decidedAt"], decided_at, "重发的是同一次决策");
+        }
+    }
+
+    /// 脚本钩子失败同样留下可重试的决策；脚本修好后重试成功。
+    #[gpui_kit::test]
+    fn failed_hook_is_retryable_once_the_script_is_fixed(cx: &mut TestAppContext) {
+        let (center, settings_path) = center_with_path(cx);
+        let scripts = settings_path.parent().unwrap().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let hook = scripts.join("flaky.js");
+        std::fs::write(&hook, r#"throw new Error("抖了一下");"#).unwrap();
+
+        let id = center.update(cx, |center, cx| {
+            let mut card = item("跑一下");
+            card.actions = vec![NotificationAction {
+                label: "跑".into(),
+                kind: ActionKind::Script {
+                    name: "flaky".into(),
+                    args: None,
+                },
+                wants_comment: false,
+                options: Vec::new(),
+                style: ActionStyle::Default,
+            }];
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, None, None, cx);
+            assert_eq!(
+                center.history()[0]
+                    .resolution
+                    .as_ref()
+                    .map(|r| r.delivery.clone()),
+                Some(DeliveryState::Pending)
+            );
+            id
+        });
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            let resolution = center.history()[0].resolution.clone().unwrap();
+            assert_eq!(
+                resolution.delivery,
+                DeliveryState::Failed {
+                    reason: "Error: 抖了一下".into()
+                }
+            );
+            let diagnostic = center
+                .history()
+                .iter()
+                .find(|card| card.title == "脚本未执行")
+                .expect("钩子失败要出声");
+            assert_eq!(diagnostic.retry_of, Some(id));
+        });
+
+        std::fs::write(&hook, r#"return { ok: true };"#).unwrap();
+        center.update(cx, |center, cx| center.retry_action(id, cx));
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(titles(center), ["跑一下"], "诊断卡收掉");
+            assert_eq!(
+                center.history()[0]
+                    .resolution
+                    .as_ref()
+                    .map(|r| r.delivery.clone()),
+                Some(DeliveryState::Done)
+            );
+        });
+    }
+
+    /// 打开链接不是要回报给发送方的决策：不记、不禁用，点几次都行。
+    #[gpui_kit::test]
+    fn plain_link_actions_are_not_recorded_as_decisions(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut card = item("看看");
+            card.actions = vec![NotificationAction {
+                label: "打开".into(),
+                kind: ActionKind::Url {
+                    url: "https://x.example".into(),
+                },
+                wants_comment: false,
+                options: Vec::new(),
+                style: ActionStyle::Default,
+            }];
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, None, None, cx);
+            assert!(
+                center.history()[0].resolution.is_none(),
+                "打开链接不写进决策记录"
+            );
+            center.perform_action(id, 0, None, None, cx);
+        });
+        assert_eq!(cx.opened_url().as_deref(), Some("https://x.example"));
+    }
+
+    /// ack 回执按钮：挑中的选项写进回执文件，历史里记成已送达。
+    #[gpui_kit::test]
+    fn ack_action_keeps_the_choice_in_the_receipt_and_the_history(cx: &mut TestAppContext) {
+        let (center, settings_path) = center_with_path(cx);
+        let acks = settings_path.parent().unwrap().join("acks");
+        center.update(cx, |center, cx| {
+            // 回执目录是客户端契约路径；测试里改到临时目录，不碰用户的真实回执。
+            center.ack_store = AckStore::new(acks.clone());
+            let mut card = item("审批");
+            card.actions = vec![NotificationAction {
+                label: "批准".into(),
+                kind: ActionKind::Url {
+                    url: "notch-notify://ack?token=build-42".into(),
+                },
+                wants_comment: false,
+                options: vec![option("是", "yes")],
+                style: ActionStyle::Default,
+            }];
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, None, Some(option("是", "yes")), cx);
+            assert_eq!(
+                center.history()[0]
+                    .resolution
+                    .as_ref()
+                    .map(|r| r.delivery.clone()),
+                Some(DeliveryState::Done)
+            );
+        });
+        assert!(cx.opened_url().is_none(), "回执按钮不打开链接");
+        let text = std::fs::read_to_string(acks.join("build-42.json")).unwrap();
+        assert!(text.contains(r#""option":{"label":"是","value":"yes"}"#));
+    }
+
+    /// 删除可以撤销一步：条目按时间回到原位，已读态一并恢复，横幅不弹回。
+    #[gpui_kit::test]
+    fn undo_puts_entries_back_in_time_order_with_their_read_state(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut ids = Vec::new();
+            for (title, stamp) in [("a", 100.0), ("b", 200.0), ("c", 300.0)] {
+                let mut card = item(title);
+                card.timestamp = stamp;
+                center.deliver(card, cx);
+                ids.push(center.history().last().unwrap().id);
+            }
+            let [a, _b, c] = [ids[0], ids[1], ids[2]];
+            assert!(!center.undo_available(), "没删过东西就没得撤销");
+            center.handle_command(Command::MarkRead(vec![a]), cx);
+            center.handle_command(Command::RemoveHistory(vec![a, c]), cx);
+            assert!(center.undo_available());
+            assert_eq!(titles(center), ["b"]);
+            assert!(!center.is_live(c));
+
+            center.handle_command(Command::UndoRemoveHistory, cx);
+            assert_eq!(titles(center), ["a", "b", "c"], "按时间回到原位");
+            assert!(center.read_ids().contains(&a), "删前已读的恢复成已读");
+            assert!(!center.read_ids().contains(&c), "删前未读的仍是未读");
+            assert!(!center.is_live(c), "撤销只恢复历史记录，不把横幅弹回屏上");
+            assert!(!center.undo_available(), "撤销只有一步");
+
+            center.handle_command(Command::UndoRemoveHistory, cx);
+            assert_eq!(titles(center), ["a", "b", "c"], "没有可撤销的不动历史");
+        });
+    }
+
+    /// 新的删除覆盖撤销缓冲；删一个不存在的 id 不清空缓冲。
+    #[gpui_kit::test]
+    fn a_new_delete_replaces_the_undo_buffer(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let (first, second) = {
+                center.deliver(item("first"), cx);
+                let first = center.history()[0].id;
+                center.deliver(item("second"), cx);
+                (first, center.history()[1].id)
+            };
+            center.handle_command(Command::RemoveHistory(vec![first]), cx);
+            // 删不在册的 id：什么都没删，缓冲不动。
+            center.handle_command(Command::RemoveHistory(vec![first]), cx);
+            center.handle_command(Command::RemoveHistory(vec![]), cx);
+            center.handle_command(Command::UndoRemoveHistory, cx);
+            assert_eq!(titles(center), ["first", "second"]);
+
+            center.handle_command(Command::RemoveHistory(vec![first]), cx);
+            center.handle_command(Command::RemoveHistory(vec![second]), cx);
+            assert!(center.history().is_empty());
+            center.handle_command(Command::UndoRemoveHistory, cx);
+            assert_eq!(titles(center), ["second"], "只撤销最近一次删除");
+
+            // 清空是明确的「都不要了」：清一组、清全部，都让撤销缓冲失效。
+            let mut grouped = item("grouped");
+            grouped.group = Some("ci".into());
+            center.deliver(grouped, cx);
+            let grouped = center.history()[1].id;
+            center.handle_command(Command::RemoveHistory(vec![grouped]), cx);
+            assert!(center.undo_available());
+            center.deliver(item("another"), cx);
+            center.handle_command(Command::Clear(Some("ci".into())), cx);
+            assert!(!center.undo_available(), "清一组后没有可撤销的删除");
+            center.handle_command(Command::RemoveHistory(vec![second]), cx);
+            assert!(center.undo_available());
+            center.handle_command(Command::ClearHistory, cx);
+            assert!(!center.undo_available(), "清全部后没有可撤销的删除");
+            center.handle_command(Command::UndoRemoveHistory, cx);
+            assert!(center.history().is_empty(), "清空之后 ⌘Z 什么都不会放回来");
+        });
+    }
+
+    /// 置顶只翻标记：不动位置、已读态和屏上的横幅。
+    #[gpui_kit::test]
+    fn pinning_flips_the_flag_and_nothing_else(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut card = item("留着");
+            card.click_url = Some("https://x.example".into());
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.handle_command(Command::SetPinned(vec![id], true), cx);
+            assert!(center.history()[0].pinned);
+            assert!(center.is_live(id));
+            assert!(!center.read_ids().contains(&id));
+            // 重复置顶、给不在册的 id 置顶都不出错。
+            center.handle_command(Command::SetPinned(vec![id, Uuid::new_v4()], true), cx);
+            center.handle_command(Command::SetPinned(vec![id], false), cx);
+            assert!(!center.history()[0].pinned);
+        });
+        assert!(cx.opened_url().is_none(), "置顶不打开链接");
+    }
+
+    fn open_toast(cx: &mut TestAppContext, center: &Entity<NotificationCenter>) -> AnyWindowHandle {
+        let weak = center.downgrade();
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(
+                crate::toast::toast_window_options(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(382.), px(2.)),
+                }),
+                cx,
+                move |window, cx| cx.new(|cx| crate::toast::ToastRoot::new(weak, window, cx)),
+            )
+            .expect("open toast window")
+        });
+        center.update(cx, |center, cx| center.attach_toast_window(handle, cx));
+        // 横幅卡片入场动画期间是隐藏的：把时钟推过入场时长。
+        cx.background_executor
+            .advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        handle
+    }
+
+    /// 横幅上 1~3 个动作都画得出来，不再只有第一个；系统按钮照旧在最后一行。
+    #[gpui_kit::test]
+    fn toast_shows_every_action_next_to_the_system_buttons(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let center = center(cx);
+        let mut card = item("部署审批");
+        card.urgency = Urgency::Critical;
+        card.group = Some("ci".into());
+        card.actions = vec![
+            callback_action("允许", vec![]),
+            callback_action("驳回", vec![]),
+            callback_action("延期", vec![option("明天", "tomorrow")]),
+        ];
+        center.update(cx, |center, cx| center.deliver(card, cx));
+        let handle = open_toast(cx, &center);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            for label in ["允许", "驳回", "延期", "稍后", "静音此组"] {
+                assert!(
+                    !window.find_all_by_label(label).is_empty(),
+                    "横幅上要有「{label}」"
+                );
+            }
+        })
+        .expect("window closed");
+
+        // 退场动画期间（还没过那 200ms）按钮要画完这一段，卡片不能先瘪下去。
+        center.update(cx, |center, cx| {
+            let id = center.history()[0].id;
+            center.handle_command(Command::RemoveHistory(vec![id]), cx);
+            assert!(center.live().is_empty());
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for label in ["允许", "驳回", "延期", "稍后", "静音此组"] {
+                assert!(
+                    !window.find_all_by_label(label).is_empty(),
+                    "退场动画期间「{label}」还在"
+                );
+            }
+        })
+        .expect("window closed");
+    }
+
+    /// 回调失败后横幅上出现「重试」；点了带着原决策再发一次，旧诊断卡被新的顶替。
+    #[gpui_kit::test]
+    fn failed_callback_toast_offers_a_retry(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        // 测试环境默认的 HTTP 客户端对任何请求都回 404。
+        let center = center(cx);
+        let id = center.update(cx, |center, cx| {
+            let mut card = item("部署审批");
+            card.actions = vec![callback_action("部署", vec![option("生产", "prod")])];
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, None, Some(option("生产", "prod")), cx);
+            id
+        });
+        let handle = open_toast(cx, &center);
+        cx.run_until_parked();
+        let diagnostic = center.update(cx, |center, _| {
+            center
+                .history()
+                .iter()
+                .find(|card| card.retry_of == Some(id))
+                .expect("失败诊断卡")
+                .id
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            assert!(
+                !window.find_all_by_label("重试").is_empty(),
+                "诊断卡上要有重试"
+            );
+            window.click(SharedString::from(format!("toast-retry-{diagnostic}")), cx);
+        })
+        .expect("window closed");
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert!(
+                center.history().iter().all(|card| card.id != diagnostic),
+                "点重试时旧诊断卡收掉"
+            );
+            assert_eq!(
+                titles(center),
+                ["部署审批", "动作回调失败"],
+                "重试又失败，换一张新诊断卡"
+            );
+            assert_eq!(
+                center
+                    .history()
+                    .iter()
+                    .filter(|card| card.retry_of == Some(id))
+                    .count(),
+                1
+            );
+        });
+    }
+
+    fn open_history(
+        cx: &mut TestAppContext,
+        center: &Entity<NotificationCenter>,
+    ) -> AnyWindowHandle {
+        let for_window = center.clone();
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| crate::history_view::HistoryView::new(for_window.clone(), window, cx))
+            })
+            .expect("open history window")
+        });
+        handle
+    }
+
+    /// 历史面板的行内操作：置顶把条目排到最前，展开出现复制按钮，
+    /// 点分组加精确筛选，⌘Z 撤销删除。
+    #[gpui_kit::test]
+    fn history_rows_pin_expand_filter_and_undo(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let center = center(cx);
+        let (ci, mail) = center.update(cx, |center, cx| {
+            let mut build = item("构建");
+            build.group = Some("ci".into());
+            build.body_markdown = "```\nerror: E0432\n```".into();
+            center.deliver(build, cx);
+            let ci = center.history()[0].id;
+            let mut note = item("邮件");
+            note.group = Some("mail".into());
+            center.deliver(note, cx);
+            (ci, center.history()[1].id)
+        });
+        let handle = open_history(cx, &center);
+        // 每行都有自己的展开按钮：它在，这一行就在列表里。
+        let row = |id: Uuid| SharedString::from(format!("history-expand-{id}"));
+        let above = |window: &mut Window, top: Uuid, below: Uuid| {
+            let top_y = window.find(row(top)).bounds().origin.y;
+            let below_y = window.find(row(below)).bounds().origin.y;
+            top_y < below_y
+        };
+
+        // 初始顺序：新的在前（邮件在上）。
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(above(window, mail, ci));
+            // 置顶：标记翻过去，条目排到列表第一行。
+            window.click(SharedString::from(format!("history-pin-{mail}")), cx);
+            window.render_frame(cx);
+            assert!(above(window, mail, ci), "置顶的仍在最前");
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| assert!(center.history()[1].pinned));
+
+        // 取消置顶后回到时间顺序。
+        cx.update_window(handle, |_, window, cx| {
+            window.click(SharedString::from(format!("history-pin-{mail}")), cx);
+            window.render_frame(cx);
+            assert!(
+                above(window, mail, ci),
+                "取消置顶：新的仍在前（邮件本来就在上面）"
+            );
+        })
+        .expect("window closed");
+        center.update(cx, |center, _| assert!(!center.history()[1].pinned));
+
+        cx.update_window(handle, |_, window, cx| {
+            // 把较旧的「构建」置顶：它要跳到「邮件」上面去。
+            window.click(SharedString::from(format!("history-pin-{ci}")), cx);
+            window.render_frame(cx);
+            assert!(above(window, ci, mail), "置顶的跳到最前");
+            window.click(SharedString::from(format!("history-pin-{ci}")), cx);
+            window.render_frame(cx);
+            assert!(above(window, mail, ci), "取消置顶回到时间顺序");
+
+            // 展开全文：出现「复制原文」，复制进去的是 Markdown 原文；收起后消失。
+            window.click(row(ci), cx);
+            window.render_frame(cx);
+            assert!(!window.find_all_by_label("复制原文").is_empty());
+            window.click(SharedString::from(format!("history-copy-{ci}")), cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("```\nerror: E0432\n```".to_owned()),
+                "复制的是原文，不是去掉记号的纯文本"
+            );
+            window.click(row(ci), cx);
+            window.render_frame(cx);
+            assert!(window.find_all_by_label("复制原文").is_empty());
+
+            // 点分组 = 只看这个组：筛选条出现，另一组的行不见。
+            window.click(SharedString::from(format!("history-group-{ci}")), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("facet-0").is_some(), "筛选条出现");
+            assert!(window.try_find(row(ci)).is_some(), "只剩 ci 那一行");
+            assert!(window.try_find(row(mail)).is_none());
+            window.click("facets-clear", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("facet-0").is_none());
+            assert!(window.try_find(row(mail)).is_some(), "清除筛选后两行都回来");
+
+            // 删除后出现「撤销删除」；⌘Z 把它放回来。
+            window.click(SharedString::from(format!("history-delete-{ci}")), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(row(ci)).is_none());
+            assert!(window.try_find("undo-delete").is_some());
+        })
+        .expect("window closed");
+        assert_eq!(
+            center.update(cx, |center, _| titles(center)),
+            ["邮件"],
+            "删除后只剩邮件"
+        );
+        cx.simulate_keystrokes(handle, "cmd-z");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(row(ci)).is_some(), "撤销后那一行回来");
+            assert!(above(window, mail, ci), "回来还在原来的位置（时间顺序）");
+            assert!(window.try_find("undo-delete").is_none(), "撤销只有一步");
+        })
+        .expect("window closed");
+        assert_eq!(
+            center.update(cx, |center, _| titles(center)),
+            ["构建", "邮件"],
+            "撤销后历史按时间顺序恢复"
+        );
+    }
+
+    /// 空格展开当前行，再按收起；⌘F 把键盘交给搜索框，之后的空格属于输入框。
+    #[gpui_kit::test]
+    fn history_keys_expand_with_space_and_focus_search_with_cmd_f(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut card = item("长文");
+            card.body_markdown = "```\nerror: E0432\n```".into();
+            center.deliver(card, cx);
+        });
+        let handle = open_history(cx, &center);
+        let expanded = |window: &mut Window, cx: &mut App| {
+            window.render_frame(cx);
+            !window.find_all_by_label("复制原文").is_empty()
+        };
+        cx.update_window(handle, |_, window, cx| {
+            assert!(!expanded(window, cx), "默认收起");
+        })
+        .expect("window closed");
+
+        cx.simulate_keystrokes(handle, "space");
+        cx.update_window(handle, |_, window, cx| {
+            assert!(expanded(window, cx), "空格展开当前行");
+        })
+        .expect("window closed");
+        cx.simulate_keystrokes(handle, "space");
+        cx.update_window(handle, |_, window, cx| {
+            assert!(!expanded(window, cx), "再按一次收起");
+        })
+        .expect("window closed");
+
+        cx.simulate_keystrokes(handle, "cmd-f");
+        cx.simulate_keystrokes(handle, "space");
+        cx.update_window(handle, |_, window, cx| {
+            assert!(
+                !expanded(window, cx),
+                "⌘F 之后焦点在搜索框里，空格是输入框的"
+            );
+        })
+        .expect("window closed");
+    }
+
+    /// 标签和紧急度标记跟分组一样是精确筛选的入口；同类条件相加是「或」。
+    #[gpui_kit::test]
+    fn history_tag_and_urgency_chips_filter_the_list(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let center = center(cx);
+        let (release, hotfix, mail) = center.update(cx, |center, cx| {
+            let mut release = item("发布");
+            release.tags = vec!["prod".into()];
+            center.deliver(release, cx);
+            let release = center.history()[0].id;
+            let mut hotfix = item("紧急修复");
+            hotfix.tags = vec!["prod".into()];
+            hotfix.urgency = Urgency::Critical;
+            center.deliver(hotfix, cx);
+            let hotfix = center.history()[1].id;
+            let mut mail = item("邮件");
+            mail.tags = vec!["inbox".into()];
+            center.deliver(mail, cx);
+            (release, hotfix, center.history()[2].id)
+        });
+        let handle = open_history(cx, &center);
+        let row = |id: Uuid| SharedString::from(format!("history-expand-{id}"));
+        let shown = |window: &mut Window, cx: &mut App| {
+            window.render_frame(cx);
+            (
+                window.try_find(row(release)).is_some(),
+                window.try_find(row(hotfix)).is_some(),
+                window.try_find(row(mail)).is_some(),
+            )
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !window.find_all_by_label("关键").is_empty(),
+                "紧急度标记是个有名字的真按钮"
+            );
+            // 点「#prod」：只留带这个标签的两条。
+            window.click(
+                SharedString::from(format!("history-tag-{release}-prod")),
+                cx,
+            );
+            assert_eq!(shown(window, cx), (true, true, false));
+            // 再点「关键」：跨类是「与」，只剩既是 prod 又关键的。
+            window.click(SharedString::from(format!("history-urgency-{hotfix}")), cx);
+            assert_eq!(shown(window, cx), (false, true, false));
+            assert!(window.try_find("facet-0").is_some());
+            assert!(window.try_find("facet-1").is_some(), "筛选条里两个条件");
+            // 再点一次「关键」是取消这个条件。
+            window.click(SharedString::from(format!("history-urgency-{hotfix}")), cx);
+            assert_eq!(shown(window, cx), (true, true, false));
+            assert!(window.try_find("facet-1").is_none(), "筛选条里只剩一个条件");
+            // 再点一次「#prod」也是取消：三行都回来。
+            // （同类条件相加是「或」，但那要两个标签都在还看得见的行上；
+            // 这里 prod 把 inbox 那行滤掉了，点不到它，所以逻辑在
+            // `facets_match` 的单元测试里验。）
+            window.click(
+                SharedString::from(format!("history-tag-{release}-prod")),
+                cx,
+            );
+            assert_eq!(shown(window, cx), (true, true, true));
+            assert!(window.try_find("facet-0").is_none());
+        })
+        .expect("window closed");
+    }
+
+    /// 回执按钮挑了选项：WS 的 ack 帧也带上它（回执文件另有测试）。
+    #[gpui_kit::test]
+    fn ack_frame_carries_the_chosen_option(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("gpui-nc-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Arc::new(Hub::new());
+        let frames = hub.subscribe();
+        let center = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = Config {
+                http_enabled: false,
+                socket_enabled: false,
+                ..Config::default()
+            };
+            let store = NotificationHistoryStore::new(dir.join("history.json"));
+            let scripts = Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
+            cx.new(|cx| {
+                NotificationCenter::new(
+                    cx,
+                    config,
+                    hub.clone(),
+                    store,
+                    dir.join("settings.json"),
+                    scripts,
+                )
+            })
+        });
+        center.update(cx, |center, cx| {
+            center.ack_store = AckStore::new(dir.join("acks"));
+            let mut card = item("审批");
+            card.actions = vec![NotificationAction {
+                label: "批准".into(),
+                kind: ActionKind::Url {
+                    url: "notch-notify://ack?token=ws-42".into(),
+                },
+                wants_comment: false,
+                options: vec![option("是", "yes")],
+                style: ActionStyle::Default,
+            }];
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, Some("可以".into()), Some(option("是", "yes")), cx);
+        });
+
+        // 投递时还有一帧未读数变化：只认 ack 那一帧。
+        let ack = frames
+            .try_iter()
+            .find(|frame| frame.contains(r#""type":"ack""#))
+            .expect("ack 帧");
+        let ack: Value = serde_json::from_str(&ack).unwrap();
+        assert_eq!(ack["token"], "ws-42");
+        assert_eq!(ack["label"], "批准");
+        assert_eq!(ack["option"], json!({"label": "是", "value": "yes"}));
+        assert_eq!(ack["persisted"], true);
+    }
+
+    /// 决策送达后历史里不再画决策按钮（防重放），同一条上的普通链接还在。
+    #[gpui_kit::test]
+    fn a_delivered_decision_hides_its_buttons_but_keeps_plain_links(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        cx.update(|cx| {
+            cx.set_http_client(gpui_kit::http_client::FakeHttpClient::with_200_response())
+        });
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut card = item("部署审批");
+            card.actions = vec![
+                callback_action("批准", vec![]),
+                NotificationAction {
+                    label: "打开".into(),
+                    kind: ActionKind::Url {
+                        url: "https://x.example".into(),
+                    },
+                    wants_comment: false,
+                    options: Vec::new(),
+                    style: ActionStyle::Default,
+                },
+            ];
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, None, None, cx);
+        });
+        cx.run_until_parked();
+        let handle = open_history(cx, &center);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find_all_by_label("批准").is_empty(),
+                "已送达的决策不能再点"
+            );
+            assert!(
+                !window.find_all_by_label("打开").is_empty(),
+                "普通链接不受影响"
+            );
+            assert!(
+                window.find_all_by_label("重试").is_empty(),
+                "送达的决策没有可重试的东西"
+            );
+        })
+        .expect("window closed");
+    }
+
+    /// 带自己 Hub 的 center：测试要读 WS 帧。
+    fn center_with_hub(
+        cx: &mut TestAppContext,
+    ) -> (Entity<NotificationCenter>, mpsc::Receiver<String>) {
+        let dir = std::env::temp_dir().join(format!("gpui-nc-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Arc::new(Hub::new());
+        let frames = hub.subscribe();
+        let entity = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let config = Config {
+                http_enabled: false,
+                socket_enabled: false,
+                ..Config::default()
+            };
+            let store = NotificationHistoryStore::new(dir.join("history.json"));
+            let scripts = Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
+            cx.new(|cx| {
+                NotificationCenter::new(
+                    cx,
+                    config,
+                    hub.clone(),
+                    store,
+                    dir.join("settings.json"),
+                    scripts,
+                )
+            })
+        });
+        (entity, frames)
+    }
+
+    /// `notify.update`：按 id 改那一张卡，屏上和历史一起改。
+    #[gpui_kit::test]
+    fn a_card_update_by_id_changes_that_card_and_its_history(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            // 不同组：同组的新消息会顶替旧的（那样就没有第二张了）。
+            let mut first = item("第一张");
+            first.group = Some("ci-a".into());
+            center.deliver(first, cx);
+            let mut second = item("第二张");
+            second.group = Some("ci-b".into());
+            center.deliver(second, cx);
+            let target = center.live()[0].item.id;
+            let other = center.live()[1].item.id;
+
+            assert!(center.update_card(
+                target,
+                LivePatch {
+                    island: Some(Some(StatusLine {
+                        text: Some("60%".into()),
+                        icon: None,
+                        progress: Some(0.6),
+                    })),
+                    ..LivePatch::default()
+                },
+                cx,
+            ));
+            assert_eq!(
+                center.live()[0].item.island.as_ref().unwrap().progress,
+                Some(0.6)
+            );
+            assert!(center.live()[1].item.island.is_none(), "另一张不受影响");
+            assert_eq!(
+                center.history()[0].island.as_ref().unwrap().progress,
+                Some(0.6),
+                "历史里那一条也改了"
+            );
+            assert!(center.history()[1].island.is_none());
+
+            // 不存在的 id：改不到，但不是崩。
+            assert!(!center.update_card(Uuid::new_v4(), LivePatch::default(), cx));
+            let _ = other;
+        });
+    }
+
+    /// 入口闸门在**投递线程**上跑（不是 actor）：规则丢掉的东西连历史都不进。
+    /// 闸门本身的行为在 `ingress.rs` 的单测里；这里只证明桥确实走了闸门。
+    #[gpui_kit::test]
+    fn the_bridge_drops_a_push_the_gate_rejects(_cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("gpui-nc-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scripts = Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
+        let (bridge, _requests) = Bridge::channel(scripts);
+        bridge.set_ingress(&crate::ingress::IngressConfig {
+            rules: vec![crate::ingress::IngressRule {
+                name: "丢 ci".into(),
+                matcher: crate::ingress::RuleMatch {
+                    group: Some("ci".into()),
+                    ..Default::default()
+                },
+                action: crate::ingress::RuleAction::Drop,
+            }],
+            hook: None,
+        });
+        let mut dropped = item("低优先级");
+        dropped.group = Some("ci".into());
+        // 被丢掉时**不**走 actor 往返：不需要泵，也等不到应答。
+        assert_eq!(bridge.deliver(dropped), Some(PushOutcome::Dropped));
+    }
+
+    fn reply_action(label: &str, options: Vec<ActionOption>) -> NotificationAction {
+        NotificationAction {
+            label: label.into(),
+            kind: ActionKind::Reply,
+            wants_comment: false,
+            options,
+            style: ActionStyle::Default,
+        }
+    }
+
+    fn frames_of(frames: &mpsc::Receiver<String>) -> Vec<Value> {
+        frames
+            .try_iter()
+            .filter_map(|frame| serde_json::from_str::<Value>(&frame).ok())
+            .collect()
+    }
+
+    /// `/v1/ask` 的全程：上屏 → 用户点纯回答 → 等待者拿到决策；线上是
+    /// delivered + decision 两帧，决策离屏不发 dismissed。
+    #[gpui_kit::test]
+    fn an_ask_is_answered_by_a_reply_action_and_announced_on_the_wire(cx: &mut TestAppContext) {
+        let (center, frames) = center_with_hub(cx);
+        let (tx, rx) = mpsc::channel();
+        center.update(cx, |center, cx| {
+            let mut card = item("部署?");
+            card.actions = vec![reply_action("批准", vec![option("生产", "prod")])];
+            center.handle_command(
+                Command::Ask(Box::new(card), Duration::from_secs(30), WaitSink::Reply(tx)),
+                cx,
+            );
+            assert_eq!(center.waiters.len(), 1);
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, Some("可以".into()), Some(option("生产", "prod")), cx);
+            assert!(center.waiters.is_empty(), "答完就摘掉等待者");
+        });
+        let AskOutcome::Decided(resolution) = rx.try_recv().expect("等待者被叫醒") else {
+            panic!("应拿到决策");
+        };
+        assert_eq!(resolution.label, "批准");
+        assert_eq!(resolution.comment.as_deref(), Some("可以"));
+        assert_eq!(resolution.option, Some(option("生产", "prod")));
+        assert_eq!(resolution.delivery, DeliveryState::Done);
+
+        let all = frames_of(&frames);
+        assert_eq!(all.iter().filter(|v| v["type"] == "delivered").count(), 1);
+        assert!(
+            all.iter().all(|v| v["type"] != "dismissed"),
+            "决策离屏不是「被关掉」"
+        );
+        let decision = all
+            .iter()
+            .find(|v| v["type"] == "decision")
+            .expect("decision 帧");
+        assert_eq!(decision["label"], "批准");
+        assert_eq!(
+            decision["option"],
+            json!({"label": "生产", "value": "prod"})
+        );
+        assert_eq!(decision["comment"], "可以");
+        assert_eq!(decision["delivery"], json!({"state": "done"}));
+    }
+
+    /// 静默闸门拦下的提问立刻答复，不占等待名额——没人会看到那张卡。
+    #[gpui_kit::test]
+    fn an_ask_is_answered_at_once_when_the_gate_is_silenced(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let (tx, rx) = mpsc::channel();
+        center.update(cx, |center, cx| {
+            center.set_silence(Some(10.0), cx);
+            center.handle_command(
+                Command::Ask(
+                    Box::new(item("部署?")),
+                    Duration::from_secs(30),
+                    WaitSink::Reply(tx),
+                ),
+                cx,
+            );
+            assert!(center.waiters.is_empty());
+        });
+        assert_eq!(rx.try_recv().unwrap(), AskOutcome::Withheld);
+    }
+
+    /// 卡片被清掉：等它的人拿到离屏原因，线上同步发 dismissed 帧。
+    #[gpui_kit::test]
+    fn an_ask_is_dismissed_when_the_card_leaves_the_screen(cx: &mut TestAppContext) {
+        let (center, frames) = center_with_hub(cx);
+        let (tx, rx) = mpsc::channel();
+        center.update(cx, |center, cx| {
+            center.handle_command(
+                Command::Ask(
+                    Box::new(item("部署?")),
+                    Duration::from_secs(30),
+                    WaitSink::Reply(tx),
+                ),
+                cx,
+            );
+            center.handle_command(Command::Clear(None), cx);
+            assert!(center.waiters.is_empty());
+        });
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AskOutcome::Dismissed(DismissReason::Cleared)
+        );
+        let dismissed = frames_of(&frames)
+            .into_iter()
+            .find(|v| v["type"] == "dismissed")
+            .expect("dismissed 帧");
+        assert_eq!(dismissed["reason"], "cleared");
+    }
+
+    /// 等待者到期走 actor 时钟：有时钟在跑，到点给答复并摘掉。
+    #[gpui_kit::test]
+    fn an_ask_times_out_on_the_actor_clock(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let (tx, rx) = mpsc::channel();
+        center.update(cx, |center, cx| {
+            center.handle_command(
+                Command::Ask(
+                    Box::new(item("部署?")),
+                    Duration::from_secs(1),
+                    WaitSink::Reply(tx),
+                ),
+                cx,
+            );
+            assert!(center.needs_clock(), "有等待者，时钟不能停");
+        });
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        center.update(cx, |center, cx| {
+            center.tick(cx);
+            assert!(center.waiters.is_empty());
+        });
+        assert_eq!(rx.try_recv().unwrap(), AskOutcome::TimedOut);
+    }
+
+    /// 提问要的是结局，不是「用户点过了」：callback 还在跑时先不答复，
+    /// 投递失败回来才给 Failed。
+    #[gpui_kit::test]
+    fn an_ask_waits_for_the_delivery_outcome_not_just_the_click(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let (tx, rx) = mpsc::channel();
+        center.update(cx, |center, cx| {
+            let mut card = item("部署?");
+            card.actions = vec![callback_action("批准", Vec::new())];
+            center.handle_command(
+                Command::Ask(Box::new(card), Duration::from_secs(30), WaitSink::Reply(tx)),
+                cx,
+            );
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, None, None, cx);
+            assert!(rx.try_recv().is_err(), "callback 还在跑：先别答复");
+            center.set_delivery(
+                id,
+                DeliveryState::Failed {
+                    reason: "HTTP 500".into(),
+                },
+                cx,
+            );
+        });
+        match rx.try_recv().expect("结局回来才答复") {
+            AskOutcome::Failed(resolution) => assert_eq!(
+                resolution.delivery,
+                DeliveryState::Failed {
+                    reason: "HTTP 500".into()
+                }
+            ),
+            other => panic!("应拿到失败结局，实际 {other:?}"),
+        }
+    }
+
+    /// WS 的 `ask` 不阻塞：结果走 `askResult` 帧。
+    #[gpui_kit::test]
+    fn a_broadcast_ask_answers_with_an_ask_result_frame(cx: &mut TestAppContext) {
+        let (center, frames) = center_with_hub(cx);
+        center.update(cx, |center, cx| {
+            let mut card = item("部署?");
+            card.actions = vec![reply_action("批准", Vec::new())];
+            center.handle_command(
+                Command::Ask(Box::new(card), Duration::from_secs(30), WaitSink::Broadcast),
+                cx,
+            );
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, None, None, cx);
+        });
+        let frame = frames_of(&frames)
+            .into_iter()
+            .find(|v| v["type"] == "askResult")
+            .expect("askResult 帧");
+        assert_eq!(frame["status"], "decided");
+        assert_eq!(frame["label"], "批准");
+        assert_eq!(frame["delivery"], json!({"state": "done"}));
+    }
+
+    /// 静默与按组租约的变化都要上线路：订阅者得跟着改自己的行为。
+    #[gpui_kit::test]
+    fn silence_changes_reach_the_wire(cx: &mut TestAppContext) {
+        let (center, frames) = center_with_hub(cx);
+        center.update(cx, |center, cx| {
+            center.set_silence(Some(10.0), cx);
+            center.set_group_silence("ci".into(), Some(5.0), cx);
+        });
+        let all: Vec<Value> = frames_of(&frames)
+            .into_iter()
+            .filter(|v| v["type"] == "silenceChanged")
+            .collect();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["silenced"], true);
+        assert!(all[0]["until"].is_number(), "定时静默带到期时刻");
+        assert_eq!(all[0]["groupSilence"], json!([]));
+        assert_eq!(all[1]["groupSilence"][0]["group"], "ci");
+
+        cx.background_executor
+            .advance_clock(Duration::from_secs(11 * 60));
+        cx.run_until_parked();
+        center.update(cx, |center, cx| center.tick(cx));
+        // 按组租约（5 分钟）先到期，全局静默（10 分钟）后到期：一路各发一帧，
+        // 订阅者要的是最后一帧的稳态。
+        let after = frames_of(&frames)
+            .into_iter()
+            .rfind(|v| v["type"] == "silenceChanged")
+            .expect("到期后还要发一帧");
+        assert_eq!(after["silenced"], false);
+        assert_eq!(after["until"], Value::Null);
+        assert_eq!(after["groupSilence"], json!([]));
+    }
+
+    /// 切应用不是决策：点了就切，不记 `resolution`，按钮也不会被禁用。
+    #[gpui_kit::test]
+    fn a_focus_action_switches_apps_and_records_nothing(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let _ = crate::platform::test_recorder::take_focused();
+        center.update(cx, |center, cx| {
+            let mut card = item("构建完成");
+            card.actions = vec![NotificationAction {
+                label: "回到终端".into(),
+                kind: ActionKind::FocusApp {
+                    bundle_id: "com.apple.Terminal".into(),
+                },
+                wants_comment: false,
+                options: Vec::new(),
+                style: ActionStyle::Default,
+            }];
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.perform_action(id, 0, None, None, cx);
+            assert!(center.history()[0].resolution.is_none(), "不是决策");
+            assert!(center.live().is_empty(), "卡片随动作退役");
+        });
+        assert_eq!(
+            crate::platform::test_recorder::take_focused(),
+            ["com.apple.Terminal"]
+        );
+    }
+
+    /// 提示音只在上屏时放：静默拦下的卡没人看见，出声等于谎报。
+    #[gpui_kit::test]
+    fn a_displayed_card_plays_its_sound_and_a_withheld_one_does_not(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let _ = crate::platform::test_recorder::take_sounds();
+        center.update(cx, |center, cx| {
+            center.config.sound.enabled = true;
+            center
+                .config
+                .sound
+                .groups
+                .insert("ci".into(), "Blow".into());
+
+            let mut card = item("构建完成");
+            card.urgency = Urgency::Critical;
+            center.deliver(card, cx);
+            assert_eq!(crate::platform::test_recorder::take_sounds(), ["Sosumi"]);
+
+            let mut grouped = item("部署");
+            grouped.group = Some("ci".into());
+            center.deliver(grouped, cx);
+            assert_eq!(
+                crate::platform::test_recorder::take_sounds(),
+                ["Blow"],
+                "组覆盖压过紧急度"
+            );
+
+            center.set_silence(Some(10.0), cx);
+            center.deliver(item("被拦下"), cx);
+            assert!(
+                crate::platform::test_recorder::take_sounds().is_empty(),
+                "没上屏就不出声"
+            );
+        });
+    }
+
+    /// 定时静默：窗口包住此刻就拦下，不包就照常上屏。窗口按本地钟点算。
+    #[gpui_kit::test]
+    fn quiet_hours_withhold_cards_only_inside_the_window(cx: &mut TestAppContext) {
+        fn clock(minute: u32) -> String {
+            format!("{:02}:{:02}", minute / 60, minute % 60)
+        }
+
+        let center = center(cx);
+        let now = crate::timefmt::local_minute_of_day();
+        assert!(now < 1440);
+        center.update(cx, |center, cx| {
+            // 窗口包住此刻（前后各留一分钟，跨午夜也对）。
+            center.config.quiet_hours = crate::config::QuietHours {
+                enabled: true,
+                start: clock(now.wrapping_sub(1) % 1440),
+                end: clock((now + 2) % 1440),
+            };
+            assert!(center.quiet_hours_active());
+            assert_eq!(center.deliver(item("窗口内"), cx), PushOutcome::Withheld);
+            assert!(center.history().last().unwrap().withheld);
+
+            // 窗口在别处：照常上屏。
+            center.config.quiet_hours = crate::config::QuietHours {
+                enabled: true,
+                start: clock((now + 10) % 1440),
+                end: clock((now + 20) % 1440),
+            };
+            assert!(!center.quiet_hours_active());
+            assert_eq!(center.deliver(item("窗口外"), cx), PushOutcome::Displayed);
+        });
+    }
+
+    /// 录屏时上屏的卡脱敏，历史里仍是原文；动作按钮留着，不然点不了。
+    #[gpui_kit::test]
+    fn a_captured_screen_gets_a_redacted_card_but_an_intact_history(cx: &mut TestAppContext) {
+        let center = center(cx);
+        crate::platform::test_recorder::set_captured(true);
+        center.update(cx, |center, cx| {
+            let mut card = item("部署到生产？");
+            card.body_markdown = "令牌 sk-live-42".into();
+            card.island = Some(StatusLine {
+                text: Some("60%".into()),
+                icon: None,
+                progress: Some(0.6),
+            });
+            card.actions = vec![reply_action("批准", Vec::new())];
+            center.deliver(card, cx);
+
+            let live = &center.live()[0].item;
+            assert!(live.title.contains("已隐藏"), "{}", live.title);
+            assert!(live.body_markdown.is_empty());
+            assert!(live.island.is_none());
+            assert_eq!(live.actions.len(), 1, "按钮留着，录屏时也点得了");
+
+            let stored = &center.history()[0];
+            assert_eq!(stored.title, "部署到生产？");
+            assert_eq!(stored.body_markdown, "令牌 sk-live-42");
+            assert!(stored.island.is_some());
+
+            // 关掉这个开关：照常上屏。
+            center.config.privacy.redact_when_captured = false;
+            center.deliver(item("不脱敏"), cx);
+            assert_eq!(center.live().last().unwrap().item.title, "不脱敏");
+        });
+        crate::platform::test_recorder::set_captured(false);
+    }
+
+    /// 升级转发：critical 挂了太久没人理就标记转发。已经决策过的与
+    /// 非 critical 的不碰；每张卡只转一次。
+    #[gpui_kit::test]
+    fn escalations_fire_once_for_untouched_criticals(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let crit_id = center.update(cx, |center, cx| {
+            center.config.escalation.after_seconds = 10;
+            // webhook 指向一个没人听的本地端口：连接立刻被拒，转发失败只记日志。
+            center.config.escalation.enabled = true;
+            center.config.escalation.webhook = Some("http://127.0.0.1:1/nope".into());
+
+            let mut crit = item("部署审批");
+            crit.urgency = Urgency::Critical;
+            crit.actions = vec![reply_action("批准", Vec::new())];
+            center.deliver(crit, cx);
+            assert!(!center.live()[0].escalated, "还没到点");
+            center.live()[0].item.id
+        });
+
+        // 时钟在 update 外面拨（测试调度器的规矩）。
+        cx.background_executor
+            .advance_clock(Duration::from_secs(11));
+        cx.run_until_parked();
+        center.update(cx, |center, cx| {
+            center.tick(cx);
+            assert!(center.live()[0].escalated, "到点就该升级");
+
+            // 再拨一轮：不会重复转发（标记已经打上）。
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        center.update(cx, |center, cx| {
+            center.tick(cx);
+            assert!(center.live().iter().any(|card| card.item.id == crit_id));
+        });
+    }
+
+    /// 已经决策过的卡不转发；非 critical 的也不转发。
+    #[gpui_kit::test]
+    fn escalations_skip_decided_and_non_critical_cards(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            center.config.escalation.after_seconds = 10;
+            center.config.escalation.enabled = true;
+            center.config.escalation.webhook = Some("http://127.0.0.1:1/nope".into());
+
+            let mut decided = item("已处理");
+            decided.urgency = Urgency::Critical;
+            decided.actions = vec![reply_action("批准", Vec::new())];
+            center.deliver(decided, cx);
+            let decided_id = center.live()[0].item.id;
+            center.perform_action(decided_id, 0, None, None, cx);
+
+            center.deliver(item("普通"), cx);
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_secs(600));
+        cx.run_until_parked();
+        center.update(cx, |center, cx| {
+            center.tick(cx);
+            for card in center.live() {
+                assert!(!card.escalated, "{} 不该被升级", card.item.title);
+            }
+        });
+    }
+
+    /// 没配 webhook（或没开）就什么都不做：连 escalated 标记都不打。
+    #[gpui_kit::test]
+    fn escalations_stay_off_without_a_webhook(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut crit = item("审批");
+            crit.urgency = Urgency::Critical;
+            center.deliver(crit, cx);
+        });
+        // 310 秒：过了升级窗口（10 秒），也过了 critical 老化（300 秒，
+        // 转成 5 分钟倒计时），但还没走完倒计时——卡还在屏上。
+        cx.background_executor
+            .advance_clock(Duration::from_secs(310));
+        cx.run_until_parked();
+        center.update(cx, |center, cx| {
+            center.tick(cx);
+            assert!(!center.live()[0].escalated, "没开就不转发");
+        });
+    }
+
+    /// 开机自启是明确的用户动作：改了才动，没改不碰。
+    #[gpui_kit::test]
+    fn launch_at_login_is_applied_only_when_it_changes(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let _ = crate::platform::test_recorder::take_login_items();
+        center.update(cx, |center, cx| {
+            let mut config = center.config.clone();
+            config.launch_at_login = true;
+            center.set_config(config.clone(), cx);
+            assert_eq!(crate::platform::test_recorder::take_login_items(), [true]);
+
+            center.set_config(config.clone(), cx);
+            assert!(
+                crate::platform::test_recorder::take_login_items().is_empty(),
+                "没改就不重复注册"
+            );
+
+            config.launch_at_login = false;
+            center.set_config(config, cx);
+            assert_eq!(crate::platform::test_recorder::take_login_items(), [false]);
+        });
+    }
+
+    fn progress_patch(progress: f64) -> LivePatch {
+        LivePatch {
+            island: Some(Some(StatusLine {
+                text: Some(format!("{}%", (progress * 100.0) as u32)),
+                icon: None,
+                progress: Some(progress),
+            })),
+            ..LivePatch::default()
+        }
+    }
+
+    /// 原地更新：屏上与历史一起改，寿命一点不动——进度条刷十次也不该把
+    /// 倒计时重置回满。
+    #[gpui_kit::test]
+    fn a_live_patch_updates_card_and_history_without_touching_its_life(cx: &mut TestAppContext) {
+        let (center, frames) = center_with_hub(cx);
+        center.update(cx, |center, cx| {
+            let mut card = item("构建中");
+            card.group = Some("ci".into());
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            let before = center.live()[0].remaining;
+
+            assert!(center.update_live("ci", progress_patch(0.3), cx));
+            assert_eq!(
+                center.live()[0].item.island.as_ref().unwrap().progress,
+                Some(0.3)
+            );
+            assert_eq!(
+                center.history()[0].island.as_ref().unwrap().progress,
+                Some(0.3),
+                "历史里同一条一并改"
+            );
+            assert_eq!(center.live()[0].remaining, before, "寿命不动");
+            assert_eq!(center.live()[0].item.id, id, "还是同一条通知");
+
+            assert!(center.update_live("ci", progress_patch(0.9), cx));
+            assert_eq!(
+                center.live()[0].item.island.as_ref().unwrap().progress,
+                Some(0.9)
+            );
+            assert_eq!(center.history().len(), 1, "更新不是再推一条");
+        });
+        let updated: Vec<Value> = frames_of(&frames)
+            .into_iter()
+            .filter(|v| v["type"] == "updated")
+            .collect();
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0]["group"], "ci");
+    }
+
+    /// 这一组已经不在屏上（超时、关掉、被顶替）：更新什么都不做，也不是错误。
+    #[gpui_kit::test]
+    fn a_live_patch_for_a_group_that_left_the_screen_changes_nothing(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            let mut card = item("构建中");
+            card.group = Some("ci".into());
+            center.deliver(card, cx);
+            let id = center.history()[0].id;
+            center.retire(id, DismissReason::TimedOut, cx);
+
+            assert!(!center.update_live("ci", progress_patch(0.5), cx));
+            assert!(center.history()[0].island.is_none(), "历史也不改");
+            assert!(!center.update_live("别的组", progress_patch(0.5), cx));
+        });
+    }
+
+    /// 不重推的更新要真的画到横幅上：动作按钮是 content 闭包现读的，
+    /// 刷一下窗口就该出现。
+    #[gpui_kit::test]
+    fn a_live_patch_shows_up_on_the_toast_without_a_repush(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let center = center(cx);
+        let mut card = item("构建中");
+        card.group = Some("ci".into());
+        center.update(cx, |center, cx| center.deliver(card, cx));
+        let handle = open_toast(cx, &center);
+
+        center.update(cx, |center, cx| {
+            assert!(center.update_live(
+                "ci",
+                LivePatch {
+                    actions: Some(vec![reply_action("批准", Vec::new())]),
+                    ..LivePatch::default()
+                },
+                cx,
+            ));
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !window.find_all_by_label("批准").is_empty(),
+                "补丁里的动作要出现在横幅上"
+            );
+        })
+        .expect("window closed");
     }
 }

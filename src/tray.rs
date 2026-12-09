@@ -1,44 +1,145 @@
-//! 菜单栏托盘。历史列表面板不在启动时打开，只由「历史记录」这一项打开。
+//! 菜单栏托盘：状态化的图标 + 快捷菜单。
 //!
 //! 用 `tray-icon`：macOS / Windows / Linux 同一套菜单。Linux 走 `ksni`，
 //! 不带 GTK。菜单回调只往通道里丢命令，窗口操作仍在 GPUI 前台任务里做。
+//!
+//! 菜单内容跟着通知中心的状态走（未读数、静默、按组租约），所以它不是一张
+//! 静态表：`menu_rows` 是纯函数，actor 每次状态变化把 [`TrayState`] 推过来，
+//! 托盘按需重建菜单、换图标与提示。
+
+use std::cell::RefCell;
 
 use futures::channel::mpsc::UnboundedSender;
 
 /// 托盘菜单能发出的命令。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
     History,
     Settings,
     Quit,
+    /// 全部标为已读。
+    MarkAllRead,
+    /// 全局静默：没静默就静默一小时，已经静默就解除。
+    ToggleSilence,
+    /// 某一组：没静默就静默一小时，已经静默就解除。
+    SilenceGroup(String),
+    /// 发一条测试通知。
+    TestCard,
 }
 
 pub const HISTORY_ID: &str = "history";
 pub const SETTINGS_ID: &str = "settings";
 pub const QUIT_ID: &str = "quit";
+pub const MARK_ALL_READ_ID: &str = "mark-all-read";
+pub const TOGGLE_SILENCE_ID: &str = "toggle-silence";
+pub const TEST_CARD_ID: &str = "test-card";
+pub const SILENCE_GROUP_PREFIX: &str = "silence-group:";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrayEntry {
-    Item(&'static str, &'static str, TrayCommand),
+/// 菜单里最多列几个分组。再多就成了一长条，菜单栏上没人翻。
+pub const MAX_TRAY_GROUPS: usize = 5;
+
+/// 托盘要显示的状态。actor 推过来，托盘不自己去读。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayState {
+    pub unread: usize,
+    pub silenced: bool,
+    /// 已静默的组排前面（得能解除），再是最近用过的组。
+    pub groups: Vec<TrayGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayGroup {
+    pub name: String,
+    pub silenced: bool,
+}
+
+/// 菜单的一行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayRow {
+    Item {
+        id: String,
+        label: String,
+        enabled: bool,
+    },
     Separator,
 }
 
-pub const TRAY_MENU: &[TrayEntry] = &[
-    TrayEntry::Item("历史记录", HISTORY_ID, TrayCommand::History),
-    TrayEntry::Item("设置", SETTINGS_ID, TrayCommand::Settings),
-    TrayEntry::Separator,
-    TrayEntry::Item("退出", QUIT_ID, TrayCommand::Quit),
-];
+fn item(id: &str, label: impl Into<String>, enabled: bool) -> TrayRow {
+    TrayRow::Item {
+        id: id.to_owned(),
+        label: label.into(),
+        enabled,
+    }
+}
 
+/// 状态 → 菜单行。纯函数：改文案、改顺序都在这里，测试也只测这里。
+pub fn menu_rows(state: &TrayState) -> Vec<TrayRow> {
+    let mut rows = vec![
+        item(HISTORY_ID, "历史记录", true),
+        item(SETTINGS_ID, "设置", true),
+        TrayRow::Separator,
+        item(
+            MARK_ALL_READ_ID,
+            format!("全部标为已读（{}）", state.unread),
+            state.unread > 0,
+        ),
+        item(
+            TOGGLE_SILENCE_ID,
+            if state.silenced {
+                "解除静默"
+            } else {
+                "静音 1 小时"
+            },
+            true,
+        ),
+    ];
+    for group in &state.groups {
+        let label = if group.silenced {
+            format!("解除「{}」的静音", group.name)
+        } else {
+            format!("静音「{}」1 小时", group.name)
+        };
+        rows.push(item(
+            &format!("{SILENCE_GROUP_PREFIX}{}", group.name),
+            label,
+            true,
+        ));
+    }
+    rows.push(TrayRow::Separator);
+    rows.push(item(TEST_CARD_ID, "发一条测试通知", true));
+    rows.push(item(QUIT_ID, "退出", true));
+    rows
+}
+
+/// 菜单 id → 命令。分组的 id 带组名，前缀之后原样取回。
 pub fn command_for_menu_id(id: &str) -> Option<TrayCommand> {
-    TRAY_MENU.iter().find_map(|entry| match entry {
-        TrayEntry::Item(_, item_id, command) if *item_id == id => Some(*command),
-        _ => None,
+    Some(match id {
+        HISTORY_ID => TrayCommand::History,
+        SETTINGS_ID => TrayCommand::Settings,
+        QUIT_ID => TrayCommand::Quit,
+        MARK_ALL_READ_ID => TrayCommand::MarkAllRead,
+        TOGGLE_SILENCE_ID => TrayCommand::ToggleSilence,
+        TEST_CARD_ID => TrayCommand::TestCard,
+        other => TrayCommand::SilenceGroup(other.strip_prefix(SILENCE_GROUP_PREFIX)?.to_owned()),
     })
 }
 
+/// 提示文字：未读数与静默都写在上面。
+pub fn tooltip(state: &TrayState) -> String {
+    let mut parts = vec!["通知中心".to_owned()];
+    if state.unread > 0 {
+        parts.push(format!("{} 条未读", state.unread));
+    }
+    if state.silenced {
+        parts.push("已静默".to_owned());
+    }
+    parts.join(" · ")
+}
+
 pub struct StatusTray {
-    _icon: tray_icon::TrayIcon,
+    icon: tray_icon::TrayIcon,
+    /// 上次画上去的状态。状态没变就什么都不做——actor 通知得很勤。
+    applied: RefCell<Option<TrayState>>,
 }
 
 impl StatusTray {
@@ -52,28 +153,37 @@ impl StatusTray {
             }
         }
     }
+
+    /// 把状态画上去：菜单、图标、提示。状态没变就早退。
+    ///
+    /// 菜单是整张重建的——分组行是动态的，保留旧 `MenuItem` 句柄的账不划算。
+    /// 代价是菜单正开着时状态变了会换掉它；那种时候很罕见。
+    pub fn apply(&self, state: &TrayState) {
+        let mut applied = self.applied.borrow_mut();
+        if applied.as_ref() == Some(state) {
+            return;
+        }
+        if let Ok(menu) = build_menu(&menu_rows(state)) {
+            self.icon.set_menu(Some(Box::new(menu)));
+        }
+        let _ = self.icon.set_tooltip(Some(tooltip(state)));
+        if let Ok(icon) = bell_icon(state.unread > 0, state.silenced) {
+            let _ = self.icon.set_icon(Some(icon));
+        }
+        *applied = Some(state.clone());
+    }
 }
 
 fn build(events: UnboundedSender<TrayCommand>) -> Result<StatusTray, String> {
     use tray_icon::TrayIconBuilder;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::menu::MenuEvent;
 
-    let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
-    for entry in TRAY_MENU {
-        match *entry {
-            TrayEntry::Separator => items.push(Box::new(PredefinedMenuItem::separator())),
-            TrayEntry::Item(label, id, _) => {
-                items.push(Box::new(MenuItem::with_id(id, label, true, None)));
-            }
-        }
-    }
-    let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
-        items.iter().map(|item| item.as_ref()).collect();
-    let menu = Menu::with_items(&refs).map_err(|err| err.to_string())?;
-    let icon = bell_icon().map_err(|err| err.to_string())?;
+    let state = TrayState::default();
+    let menu = build_menu(&menu_rows(&state))?;
+    let icon = bell_icon(false, false).map_err(|err| err.to_string())?;
     let icon = TrayIconBuilder::new()
         .with_id("gpui-nc")
-        .with_tooltip("通知中心")
+        .with_tooltip(tooltip(&state))
         .with_menu(Box::new(menu))
         .with_icon(icon)
         .build()
@@ -87,25 +197,62 @@ fn build(events: UnboundedSender<TrayCommand>) -> Result<StatusTray, String> {
         let _ = events.unbounded_send(command);
     })));
 
-    Ok(StatusTray { _icon: icon })
+    Ok(StatusTray {
+        icon,
+        applied: RefCell::new(Some(state)),
+    })
+}
+
+fn build_menu(rows: &[TrayRow]) -> Result<tray_icon::menu::Menu, String> {
+    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+    let mut items: Vec<Box<dyn tray_icon::menu::IsMenuItem>> = Vec::new();
+    for row in rows {
+        match row {
+            TrayRow::Separator => items.push(Box::new(PredefinedMenuItem::separator())),
+            TrayRow::Item { id, label, enabled } => {
+                items.push(Box::new(MenuItem::with_id(id, label, *enabled, None)));
+            }
+        }
+    }
+    let refs: Vec<&dyn tray_icon::menu::IsMenuItem> =
+        items.iter().map(|item| item.as_ref()).collect();
+    Menu::with_items(&refs).map_err(|err| err.to_string())
 }
 
 /// 32×32 的铃铛，按 2x 画，菜单栏上大约 16pt。颜色在三端都看得见。
-fn bell_icon() -> Result<tray_icon::Icon, tray_icon::BadIcon> {
+/// `unread` 在铃铛右上角点一个红点，`muted` 画一道斜杠。
+fn bell_icon(unread: bool, muted: bool) -> Result<tray_icon::Icon, tray_icon::BadIcon> {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
     for y in 0..SIZE {
         for x in 0..SIZE {
-            if bell_pixel(x, y) {
-                let i = ((y * SIZE + x) * 4) as usize;
-                rgba[i] = 0x25;
-                rgba[i + 1] = 0x63;
-                rgba[i + 2] = 0xeb;
-                rgba[i + 3] = 255;
-            }
+            let Some((r, g, b)) = bell_color(x, y, unread, muted) else {
+                continue;
+            };
+            let i = ((y * SIZE + x) * 4) as usize;
+            rgba[i] = r;
+            rgba[i + 1] = g;
+            rgba[i + 2] = b;
+            rgba[i + 3] = 255;
         }
     }
     tray_icon::Icon::from_rgba_with_scale(rgba, SIZE, SIZE, 2.0)
+}
+
+/// 一个像素的颜色；`None` = 透明。红点压过斜杠，斜杠压过铃铛。
+fn bell_color(x: u32, y: u32, unread: bool, muted: bool) -> Option<(u8, u8, u8)> {
+    const BELL: (u8, u8, u8) = (0x25, 0x63, 0xeb);
+    const DOT: (u8, u8, u8) = (0xe5, 0x48, 0x4d);
+    const SLASH: (u8, u8, u8) = (0x6b, 0x72, 0x80);
+
+    if unread && unread_dot(x, y) {
+        return Some(DOT);
+    }
+    if muted && slash_pixel(x, y) {
+        return Some(SLASH);
+    }
+    bell_pixel(x, y).then_some(BELL)
 }
 
 fn bell_pixel(x: u32, y: u32) -> bool {
@@ -133,9 +280,44 @@ fn bell_pixel(x: u32, y: u32) -> bool {
     row.as_bytes().get((x / 2) as usize) == Some(&b'#')
 }
 
+/// 右上角的红点：圆心 (25, 7)，半径 4。
+fn unread_dot(x: u32, y: u32) -> bool {
+    let (dx, dy) = (x as i32 - 25, y as i32 - 7);
+    dx * dx + dy * dy <= 16
+}
+
+/// 从左上到右下的一道斜杠。
+fn slash_pixel(x: u32, y: u32) -> bool {
+    let (x, y) = (x as i32, y as i32);
+    (x - y).abs() <= 2 && (3..=28).contains(&x)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state(unread: usize, silenced: bool, groups: &[(&str, bool)]) -> TrayState {
+        TrayState {
+            unread,
+            silenced,
+            groups: groups
+                .iter()
+                .map(|(name, silenced)| TrayGroup {
+                    name: (*name).to_owned(),
+                    silenced: *silenced,
+                })
+                .collect(),
+        }
+    }
+
+    fn labels(rows: &[TrayRow]) -> Vec<&str> {
+        rows.iter()
+            .filter_map(|row| match row {
+                TrayRow::Item { label, .. } => Some(label.as_str()),
+                TrayRow::Separator => None,
+            })
+            .collect()
+    }
 
     #[test]
     fn history_is_opened_only_by_its_menu_item() {
@@ -146,18 +328,72 @@ mod tests {
         );
         assert_eq!(command_for_menu_id(QUIT_ID), Some(TrayCommand::Quit));
         assert_eq!(command_for_menu_id("other"), None);
-        assert!(TRAY_MENU.iter().any(|entry| matches!(
-            entry,
-            TrayEntry::Item("历史记录", HISTORY_ID, TrayCommand::History)
-        )));
-        assert!(TRAY_MENU.iter().any(|entry| matches!(
-            entry,
-            TrayEntry::Item("设置", SETTINGS_ID, TrayCommand::Settings)
-        )));
     }
 
     #[test]
-    fn bell_icon_builds() {
-        assert!(bell_icon().is_ok());
+    fn the_menu_follows_the_state() {
+        let idle = menu_rows(&state(0, false, &[]));
+        assert!(labels(&idle).contains(&"静音 1 小时"));
+        let read_all = idle
+            .iter()
+            .find(|row| matches!(row, TrayRow::Item { id, .. } if id == MARK_ALL_READ_ID))
+            .unwrap();
+        assert!(
+            matches!(read_all, TrayRow::Item { enabled: false, .. }),
+            "没有未读时「全部标为已读」点不动"
+        );
+
+        let busy = menu_rows(&state(3, true, &[("ci", true), ("deploy", false)]));
+        assert!(labels(&busy).contains(&"全部标为已读（3）"));
+        assert!(labels(&busy).contains(&"解除静默"));
+        assert!(labels(&busy).contains(&"解除「ci」的静音"));
+        assert!(labels(&busy).contains(&"静音「deploy」1 小时"));
+    }
+
+    #[test]
+    fn group_ids_carry_the_name_back() {
+        let rows = menu_rows(&state(0, false, &[("ci", false)]));
+        let id = rows
+            .iter()
+            .find_map(|row| match row {
+                TrayRow::Item { id, label, .. } if label.contains("ci") => Some(id.clone()),
+                _ => None,
+            })
+            .expect("分组行");
+        assert_eq!(
+            command_for_menu_id(&id),
+            Some(TrayCommand::SilenceGroup("ci".into()))
+        );
+        // 组名里带冒号也不会被截断——前缀之后原样取回。
+        assert_eq!(
+            command_for_menu_id(&format!("{SILENCE_GROUP_PREFIX}a:b")),
+            Some(TrayCommand::SilenceGroup("a:b".into()))
+        );
+    }
+
+    #[test]
+    fn the_tooltip_says_what_matters() {
+        assert_eq!(tooltip(&state(0, false, &[])), "通知中心");
+        assert_eq!(tooltip(&state(2, false, &[])), "通知中心 · 2 条未读");
+        assert_eq!(tooltip(&state(0, true, &[])), "通知中心 · 已静默");
+        assert_eq!(
+            tooltip(&state(2, true, &[])),
+            "通知中心 · 2 条未读 · 已静默"
+        );
+    }
+
+    #[test]
+    fn bell_icon_builds_in_every_combination() {
+        for unread in [false, true] {
+            for muted in [false, true] {
+                assert!(bell_icon(unread, muted).is_ok());
+            }
+        }
+        // 红点与斜杠真的画上去了，铃铛本体还在。
+        assert!(unread_dot(25, 7) && !unread_dot(2, 2));
+        assert!(slash_pixel(10, 10) && !slash_pixel(28, 4));
+        assert!(bell_pixel(8, 8));
+        assert_eq!(bell_color(25, 7, true, false), Some((0xe5, 0x48, 0x4d)));
+        assert!(bell_color(2, 2, false, false).is_none(), "空白处仍透明");
     }
 }

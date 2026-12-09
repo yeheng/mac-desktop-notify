@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::model::{CardPayload, truncate, valid_script};
+use crate::model::{ActionOption, CardPayload, truncate, valid_script};
 use crate::validator::{self, MAX_BODY_LENGTH};
 
 /// 回填和按钮钩子的预算。
@@ -42,6 +42,15 @@ pub fn scripts_dir() -> PathBuf {
     }
     let home = std::env::var("HOME").unwrap_or_default();
     PathBuf::from(home).join("Library/Application Support/MacDesktopNotify/scripts")
+}
+
+/// kv 存储的位置：脚本目录**外面**的 `kv.json`（`MacDesktopNotify/kv.json`）。
+/// 脚本目录是客户端契约（别人也往里放 `.js`），kv 不混进去。
+pub fn kv_path(scripts_dir: &Path) -> PathBuf {
+    match scripts_dir.parent() {
+        Some(parent) => parent.join("kv.json"),
+        None => scripts_dir.join("kv.json"),
+    }
 }
 
 /// 一次执行的结果。`value` 只在成功时有意义。
@@ -75,10 +84,27 @@ impl ScriptOutput {
     }
 }
 
+/// 不做任何事的宿主。工坊里「只跑一遍看看结果」用这个：脚本能 `console.log`
+/// 和 `fetch`，但推不了通知（推了也无处可推——没有桥）。
+pub struct NullHost;
+
+impl ScriptHost for NullHost {
+    fn push(&mut self, _fields: Value) -> String {
+        "rejected: 试运行不能推送".into()
+    }
+
+    fn clear(&mut self, _group: Option<String>) {}
+}
+
 /// 脚本里的 `notify.*`。`push` 的返回值原样交回 JavaScript。
 pub trait ScriptHost {
     fn push(&mut self, fields: Value) -> String;
     fn clear(&mut self, group: Option<String>);
+    /// 改一张已在屏上的卡（`notify.update`）。默认不支持：宿主没实现就
+    /// 如实说「不支持」，不假装成功。
+    fn update(&mut self, _id: &str, _fields: Value) -> String {
+        "rejected: 不支持原地更新".into()
+    }
 }
 
 /// 回填入参：`{id, title, body, urgency, timeout?, group?, actions?}`。
@@ -101,10 +127,11 @@ pub fn backfill_input(item: &CardPayload) -> Value {
     input
 }
 
-/// 按钮钩子入参：`{label, comment?, args?, notification}`。
+/// 按钮钩子入参：`{label, comment?, option?, args?, notification}`。
 pub fn hook_input(
     label: &str,
     comment: Option<&str>,
+    option: Option<&ActionOption>,
     args: Option<&Value>,
     notification: &CardPayload,
 ) -> Value {
@@ -114,6 +141,9 @@ pub fn hook_input(
     });
     if let Some(comment) = comment {
         input["comment"] = json!(comment);
+    }
+    if let Some(option) = option {
+        input["option"] = json!({"label": option.label, "value": option.value});
     }
     if let Some(args) = args {
         input["args"] = args.clone();
@@ -125,6 +155,16 @@ pub fn hook_input(
 /// `clickUrl` 是例外：缺席就清掉。覆盖后的字段再走一遍入口归一化。
 /// 卡片的 id、时间戳、已读、出现次数和 withheld 不动。
 pub fn apply_backfill(original: &CardPayload, returned: &Value) -> Result<CardPayload, String> {
+    apply_overlay(original, returned, false)
+}
+
+/// 盖字段。`keep_click_url` = 缺席时**不**清掉 `clickUrl`——入口钩子不该
+/// 因为没提到链接就把链接弄丢（回填脚本则是「重写整条消息」，缺席即清）。
+pub fn apply_overlay(
+    original: &CardPayload,
+    returned: &Value,
+    keep_click_url: bool,
+) -> Result<CardPayload, String> {
     let Some(overlay) = returned.as_object() else {
         return Err("脚本必须返回对象".into());
     };
@@ -159,7 +199,7 @@ pub fn apply_backfill(original: &CardPayload, returned: &Value) -> Result<CardPa
             push[*key] = overlay[*key].clone();
         }
     }
-    if !overlay.contains_key("clickUrl") {
+    if !keep_click_url && !overlay.contains_key("clickUrl") {
         push.as_object_mut().map(|obj| obj.remove("clickUrl"));
     }
     let bytes = serde_json::to_vec(&push).map_err(|_| "回填无法编码".to_owned())?;
@@ -170,6 +210,9 @@ pub fn apply_backfill(original: &CardPayload, returned: &Value) -> Result<CardPa
     item.read = original.read;
     item.occurrences = original.occurrences;
     item.withheld = original.withheld;
+    item.pinned = original.pinned;
+    item.resolution = original.resolution.clone();
+    item.retry_of = original.retry_of;
     item.script = None;
     Ok(item)
 }
@@ -222,14 +265,35 @@ impl Drop for Permit {
 pub struct ScriptEngine {
     dir: PathBuf,
     inflight: Arc<Mutex<usize>>,
+    /// 脚本的键值存储。`Arc`：一次执行里拿到的和下一次执行里拿到的��是同一份。
+    kv: Arc<crate::kv::KvStore>,
 }
 
 impl ScriptEngine {
+    /// kv 放在脚本目录里（`dir/kv.json`）。测试用这个：每个临时目录一份，
+    /// 不会几个测试共用一个文件。
     pub fn new(dir: PathBuf) -> Self {
+        let kv = crate::kv::KvStore::open(dir.join("kv.json"));
+        Self::with_kv(dir, kv)
+    }
+
+    /// kv 放在指定路径（生产：脚本目录的旁边）。
+    pub fn with_kv_path(dir: PathBuf, kv_path: PathBuf) -> Self {
+        Self::with_kv(dir, crate::kv::KvStore::open(kv_path))
+    }
+
+    /// 自带 kv 存储（测试用：临时目录，不碰用户的真实文件）。
+    pub fn with_kv(dir: PathBuf, kv: crate::kv::KvStore) -> Self {
         Self {
             dir,
             inflight: Arc::new(Mutex::new(0)),
+            kv: Arc::new(kv),
         }
+    }
+
+    /// 键值存储。脚本里的 `kv.*` 就是它。
+    pub fn kv(&self) -> &crate::kv::KvStore {
+        &self.kv
     }
 
     fn try_acquire(&self) -> Option<Permit> {
@@ -245,6 +309,12 @@ impl ScriptEngine {
         Some(Permit {
             inflight: self.inflight.clone(),
         })
+    }
+
+    /// 脚本文件在不在。入口钩子用它判断「要不要跑」——文件不在就安静跳过，
+    /// 不必每次推送都报一次「找不到脚本」。
+    pub fn exists(&self, name: &str) -> bool {
+        valid_script(name) && self.dir.join(format!("{name}.js")).is_file()
     }
 
     /// 读脚本、占一个名额、跑完。文件不存在不占名额。
@@ -266,7 +336,7 @@ impl ScriptEngine {
         let Some(_permit) = self.try_acquire() else {
             return ScriptOutput::failure("busy");
         };
-        evaluate(&source, &input, timeout, host)
+        evaluate(&source, &input, timeout, host, self.kv.clone())
     }
 }
 
@@ -316,6 +386,7 @@ fn evaluate(
     input: &Value,
     timeout: Duration,
     host: &mut dyn ScriptHost,
+    kv: Arc<crate::kv::KvStore>,
 ) -> ScriptOutput {
     let runtime = match rquickjs::Runtime::new() {
         Ok(runtime) => runtime,
@@ -333,7 +404,7 @@ fn evaluate(
     let erased = erase_host(host);
     SCRIPT_HOST.with(|slot| *slot.borrow_mut() = Some(erased));
     SCRIPT_LOGS.with(|slot| slot.borrow_mut().clear());
-    let run = context.with(|ctx| bind_and_run(ctx, source, input, deadline));
+    let run = context.with(|ctx| bind_and_run(ctx, source, input, deadline, kv.clone()));
     SCRIPT_HOST.with(|slot| *slot.borrow_mut() = None);
     let logs = SCRIPT_LOGS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
     match run {
@@ -365,6 +436,7 @@ fn bind_and_run(
     source: &str,
     input: &Value,
     deadline: Instant,
+    kv: Arc<crate::kv::KvStore>,
 ) -> Result<Value, String> {
     use rquickjs::CatchResultExt as _;
     let globals = ctx.globals();
@@ -394,6 +466,59 @@ fn bind_and_run(
             rquickjs::Function::new(ctx.clone(), |group: String| {
                 let group = if group.is_empty() { None } else { Some(group) };
                 call_host(|host| host.clear(group));
+            })
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+    globals
+        .set(
+            "__update",
+            rquickjs::Function::new(ctx.clone(), |id: String, payload: String| -> String {
+                let fields = serde_json::from_str(&payload).unwrap_or(Value::Null);
+                call_host(|host| host.update(&id, fields))
+                    .unwrap_or_else(|| "rejected: 通知中心不可用".into())
+            })
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+    globals
+        .set(
+            "__kvGet",
+            rquickjs::Function::new(ctx.clone(), {
+                let kv = kv.clone();
+                move |key: String| -> String { crate::kv::kv_get(&kv, &key).to_string() }
+            })
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+    globals
+        .set(
+            "__kvSet",
+            rquickjs::Function::new(ctx.clone(), {
+                let kv = kv.clone();
+                move |key: String, value: String| -> String {
+                    let parsed = serde_json::from_str(&value).unwrap_or(Value::Null);
+                    crate::kv::kv_set(&kv, &key, parsed).to_string()
+                }
+            })
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+    globals
+        .set(
+            "__kvDel",
+            rquickjs::Function::new(ctx.clone(), {
+                let kv = kv.clone();
+                move |key: String| -> String { crate::kv::kv_del(&kv, &key).to_string() }
+            })
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+    globals
+        .set(
+            "__kvKeys",
+            rquickjs::Function::new(ctx.clone(), move || -> String {
+                crate::kv::kv_keys(&kv).to_string()
             })
             .map_err(|error| error.to_string())?,
         )
@@ -454,6 +579,23 @@ fn wrap(source: &str) -> String {
     }},
     clear: function(group) {{
       __clear(group === undefined || group === null ? "" : String(group));
+    }},
+    update: function(id, fields) {{
+      return __update(String(id), JSON.stringify(fields === undefined ? null : fields));
+    }}
+  }};
+  const kv = {{
+    get: function(key) {{
+      return JSON.parse(__kvGet(String(key)));
+    }},
+    set: function(key, value) {{
+      return JSON.parse(__kvSet(String(key), JSON.stringify(value === undefined ? null : value)));
+    }},
+    del: function(key) {{
+      return JSON.parse(__kvDel(String(key)));
+    }},
+    keys: function() {{
+      return JSON.parse(__kvKeys());
     }}
   }};
   function fetch(url, options) {{
@@ -561,6 +703,8 @@ mod tests {
         pushed: Vec<Value>,
         cleared: Vec<Option<String>>,
         push_result: String,
+        updated: Vec<(String, Value)>,
+        update_result: String,
     }
 
     impl RecordingHost {
@@ -569,6 +713,8 @@ mod tests {
                 pushed: Vec::new(),
                 cleared: Vec::new(),
                 push_result: "displayed".into(),
+                updated: Vec::new(),
+                update_result: "updated".into(),
             }
         }
     }
@@ -582,13 +728,21 @@ mod tests {
         fn clear(&mut self, group: Option<String>) {
             self.cleared.push(group);
         }
+
+        fn update(&mut self, id: &str, fields: Value) -> String {
+            self.updated.push((id.to_owned(), fields));
+            self.update_result.clone()
+        }
     }
 
     fn engine_with(source_name: &str, source: &str) -> (ScriptEngine, PathBuf) {
         let dir = std::env::temp_dir().join(format!("gpui-nc-script-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(format!("{source_name}.js")), source).unwrap();
-        (ScriptEngine::new(dir.clone()), dir)
+        // kv 显式给临时路径：默认路径在脚本目录的旁边，测试里那是 /tmp——
+        // 几个测试会共用同一个 kv 文件。
+        let kv = crate::kv::KvStore::open(dir.join("kv.json"));
+        (ScriptEngine::with_kv(dir.clone(), kv), dir)
     }
 
     #[test]
@@ -614,6 +768,72 @@ mod tests {
         assert!(output.value.get("keep").is_some());
         assert_eq!(output.logs[0], r#"a {"k":1}"#);
         assert_eq!(output.logs[1].chars().count(), MAX_LOG_CHARS);
+    }
+
+    #[test]
+    fn kv_reads_and_writes_across_executions() {
+        let (engine, _dir) = engine_with(
+            "state",
+            r#"
+            const seen = kv.get("seen");
+            const count = (seen || 0) + 1;
+            kv.set("seen", count);
+            kv.set("last", { at: "now", n: count });
+            return { count, keys: kv.keys(), last: kv.get("last") };
+            "#,
+        );
+        let mut host = RecordingHost::ok();
+        let first = engine.execute("state", json!({}), Duration::from_secs(2), &mut host);
+        assert!(first.ok, "{:?}", first.error);
+        assert_eq!(first.value["count"], 1);
+        assert_eq!(first.value["last"]["n"], 1);
+
+        // 第二次跑：状态还在（同一个存储）。
+        let second = engine.execute("state", json!({}), Duration::from_secs(2), &mut host);
+        assert_eq!(second.value["count"], 2);
+        assert_eq!(second.value["last"]["n"], 2);
+        assert_eq!(second.value["keys"], json!(["last", "seen"]));
+    }
+
+    #[test]
+    fn kv_deletes_and_reports_errors() {
+        let (engine, _dir) = engine_with(
+            "state",
+            r#"
+            kv.set("a", 1);
+            const removed = kv.del("a");
+            const missing = kv.del("a");
+            const bad = kv.set("", 1);
+            return { removed, missing, bad, value: kv.get("a") };
+            "#,
+        );
+        let mut host = RecordingHost::ok();
+        let output = engine.execute("state", json!({}), Duration::from_secs(2), &mut host);
+        assert!(output.ok, "{:?}", output.error);
+        assert_eq!(output.value["removed"], true);
+        assert_eq!(output.value["missing"], false);
+        assert_eq!(output.value["bad"]["ok"], false);
+        assert_eq!(output.value["value"], Value::Null);
+    }
+
+    #[test]
+    fn notify_update_passes_the_id_and_the_patch_through() {
+        let (engine, _dir) = engine_with(
+            "upd",
+            r#"
+            const outcome = notify.update("11111111-2222-3333-4444-555555555555", {
+              island: { text: "60%", progress: 0.6 }
+            });
+            return outcome;
+            "#,
+        );
+        let mut host = RecordingHost::ok();
+        let output = engine.execute("upd", json!({}), Duration::from_secs(2), &mut host);
+        assert!(output.ok, "{:?}", output.error);
+        assert_eq!(output.value, "updated");
+        assert_eq!(host.updated.len(), 1);
+        assert_eq!(host.updated[0].0, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(host.updated[0].1["island"]["progress"], 0.6);
     }
 
     #[test]
@@ -798,5 +1018,57 @@ mod tests {
         assert!(text.starts_with("⚠️ 脚本失败：爆炸"));
         assert!(text.contains("2\n3\n4"));
         assert!(!text.contains("1\n"));
+    }
+
+    #[test]
+    fn hook_input_carries_the_chosen_option_next_to_the_comment() {
+        let notification = CardPayload::minimal("部署");
+        let option = ActionOption {
+            label: "生产".into(),
+            value: "prod".into(),
+        };
+        let input = hook_input(
+            "部署",
+            Some("走灰度"),
+            Some(&option),
+            Some(&json!({"env": "prod"})),
+            &notification,
+        );
+        assert_eq!(input["label"], "部署");
+        assert_eq!(input["comment"], "走灰度");
+        assert_eq!(input["option"]["label"], "生产");
+        assert_eq!(input["option"]["value"], "prod");
+        assert_eq!(input["args"]["env"], "prod");
+        assert_eq!(input["notification"]["id"], notification.id.to_string());
+
+        // 没挑选项、没写批注：这两个键不出现，老脚本不受影响。
+        let bare = hook_input("部署", None, None, None, &notification);
+        assert!(bare.get("option").is_none() && bare.get("comment").is_none());
+    }
+
+    #[test]
+    fn backfill_keeps_the_users_marks_and_the_decision() {
+        let mut original = CardPayload::minimal("待定");
+        original.pinned = true;
+        original.retry_of = Some(uuid::Uuid::new_v4());
+        original.resolution = Some(crate::model::ActionResolution::recorded(
+            crate::model::Decision {
+                action: 0,
+                comment: None,
+                option: Some(ActionOption {
+                    label: "生产".into(),
+                    value: "prod".into(),
+                }),
+                decided_at: 1_700_000_000.0,
+            },
+            "部署".into(),
+            crate::model::DeliveryState::Failed {
+                reason: "HTTP 502".into(),
+            },
+        ));
+        let updated = apply_backfill(&original, &json!({"title": "完成"})).unwrap();
+        assert!(updated.pinned);
+        assert_eq!(updated.retry_of, original.retry_of);
+        assert_eq!(updated.resolution, original.resolution);
     }
 }

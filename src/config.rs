@@ -17,6 +17,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::dwell::DwellTiming;
+use crate::ingress::IngressConfig;
+use crate::schedule::Schedule;
 use crate::validator::norm_timeout;
 
 /// 卡片锚点（Swift toastPosition）。wire 名与 Tauri 版一致。
@@ -239,6 +241,197 @@ pub struct ThemeColors {
     pub warning_foreground: Option<String>,
 }
 
+/// 全局热键。默认**一个都不注册**：`cmd+shift+n` 在很多应用里是「新建窗口」，
+/// 通知中心不该默认抢它。写法见 `hotkey::parse`（`cmd+shift+n`）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HotkeySettings {
+    /// 打开历史面板。
+    pub history: Option<String>,
+    /// 全局静默开 / 关。
+    pub silence: Option<String>,
+}
+
+/// 隐私：屏幕正在被录制 / 共享时，卡片内容不上屏（标题、正文、状态行换成
+/// 一句说明；动作按钮保留，不然录屏时连「稍后」都点不了）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PrivacySettings {
+    pub redact_when_captured: bool,
+}
+
+impl Default for PrivacySettings {
+    fn default() -> Self {
+        Self {
+            // 默认开：录屏 / 共享时通知里可能带着令牌、内网地址、客户名。
+            redact_when_captured: true,
+        }
+    }
+}
+
+/// 定时静默：每天的 `[start, end)` 不上屏。跨午夜也算（`22:00`–`08:00`）。
+/// 与手动静默是**或**的关系：任何一条成立都不上屏。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuietHours {
+    pub enabled: bool,
+    /// `HH:MM`，24 小时制。
+    pub start: String,
+    pub end: String,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start: "22:00".into(),
+            end: "08:00".into(),
+        }
+    }
+}
+
+/// `HH:MM` → 当天的分钟数。格式不对返回 `None`（设置文件是手写的）。
+fn parse_clock(raw: &str) -> Option<u32> {
+    let (hour, minute) = raw.trim().split_once(':')?;
+    let hour: u32 = hour.trim().parse().ok()?;
+    let minute: u32 = minute.trim().parse().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+impl QuietHours {
+    /// 这一分钟在不在静默窗口里。写坏的钟点当没开——宁可出声，别把通知吞了。
+    pub fn contains(&self, minute_of_day: u32) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let (Some(start), Some(end)) = (parse_clock(&self.start), parse_clock(&self.end)) else {
+            return false;
+        };
+        if start == end {
+            return false;
+        }
+        if start < end {
+            (start..end).contains(&minute_of_day)
+        } else {
+            minute_of_day >= start || minute_of_day < end
+        }
+    }
+
+    /// 写坏的钟点收回缺省值，免得设置面板显示一串没人看得懂的东西。
+    fn sanitized(mut self) -> Self {
+        let fallback = Self::default();
+        if parse_clock(&self.start).is_none() {
+            self.start = fallback.start;
+        }
+        if parse_clock(&self.end).is_none() {
+            self.end = fallback.end;
+        }
+        self
+    }
+}
+
+/// 升级转发：critical 的通知挂了太久没人理，转发到别处（短信、值班、
+/// 另一个机器上的通知中心）。
+///
+/// 触发条件：critical 的卡在屏上超过 `after_seconds` 仍**没有决策**。
+/// 转发的地址是一个 webhook（`POST` JSON）。缺省关闭。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EscalationSettings {
+    pub enabled: bool,
+    /// 挂多久没人理就转发（秒）。缺省 300。
+    pub after_seconds: u32,
+    /// 转发到哪（`POST` JSON 的 webhook）。`None` = 不转发（等于没开）。
+    pub webhook: Option<String>,
+    /// webhook 要带的 `Authorization: Bearer <令牌>`。
+    pub token: Option<String>,
+}
+
+impl Default for EscalationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            after_seconds: 300,
+            webhook: None,
+            token: None,
+        }
+    }
+}
+
+impl EscalationSettings {
+    /// 这条通知该不该被转发出去。没配 webhook 等于没开。
+    pub fn target(&self) -> Option<(&str, Option<&str>)> {
+        if !self.enabled {
+            return None;
+        }
+        let webhook = self
+            .webhook
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())?;
+        // 只认 http/https：`file://` 转发等于让通知中心去读本地文件。
+        let parsed = url::Url::parse(webhook).ok()?;
+        matches!(parsed.scheme(), "http" | "https").then_some((
+            webhook,
+            self.token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty()),
+        ))
+    }
+}
+
+/// 提示音。缺省**不出声**——通知中心默认该安静；打开后按紧急度挑一个系统
+/// 声音，某一组想用别的声音就写进 `groups`。
+///
+/// 声音名是 `/System/Library/Sounds/<名字>.aiff` 的名字（`Ping`、`Sosumi`、
+/// `Blow`、`Glass`…），认不出的名字不会出声，也不会报错。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SoundSettings {
+    pub enabled: bool,
+    pub low: Option<String>,
+    pub normal: Option<String>,
+    pub critical: Option<String>,
+    /// 组名 → 声音名。压过紧急度那一档。
+    pub groups: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            low: None,
+            normal: Some("Ping".into()),
+            critical: Some("Sosumi".into()),
+            groups: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl SoundSettings {
+    /// 这条消息该放哪个声音：组覆盖优先，其次紧急度。`None` = 不出声。
+    pub fn sound_for(&self, group: Option<&str>, urgency: crate::model::Urgency) -> Option<&str> {
+        if !self.enabled {
+            return None;
+        }
+        if let Some(name) = group.and_then(|key| self.groups.get(key)) {
+            return Some(name.as_str());
+        }
+        match urgency {
+            crate::model::Urgency::Low => self.low.as_deref(),
+            crate::model::Urgency::Normal => self.normal.as_deref(),
+            crate::model::Urgency::Critical => self.critical.as_deref(),
+        }
+    }
+}
+
+/// 设置面板与文档里列的系统声音。
+pub const SYSTEM_SOUNDS: [&str; 12] = [
+    "Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr",
+    "Sosumi",
+];
+
 /// 自定义主题。没写的字段保持组件库当前值，避免缺省 `mode=light` 把系统暗色整表换掉。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -282,6 +475,16 @@ pub struct Config {
     /// `NC_HTTP=0` / `NC_HTTP_PORT`（0 = 自动分配）。
     pub http_enabled: bool,
     pub http_port: u16,
+    /// HTTP 监听的地址。缺省 `127.0.0.1`（只本机）。
+    ///
+    /// 改成别的地址 = 把接口开到网络上。**那必须有令牌**（`http_token`），
+    /// 否则启动时直接拒绝——没有鉴权的远程接口等于把桌面通知送给全网。
+    pub http_bind: String,
+    /// 远程访问用的 Bearer 令牌。设了之后每个 HTTP 请求都要带
+    /// `Authorization: Bearer <令牌>`。
+    ///
+    /// 只在 `http_bind` 不是回环地址时**必须**有；本机监听时可选（带了也生效）。
+    pub http_token: Option<String>,
     /// `NC_SOCKET=0`。
     pub socket_enabled: bool,
     /// 系统通知中心镜像档位。
@@ -296,6 +499,27 @@ pub struct Config {
     pub history_window: HistoryWindowSettings,
     /// 自定义主题。缺省跟随系统，不覆盖组件库颜色。
     pub theme: ThemeSettings,
+    /// 提示音。缺省不出声。
+    pub sound: SoundSettings,
+    /// 定时静默（每天的固定时间段不上屏）。
+    pub quiet_hours: QuietHours,
+    /// 隐私（录屏时脱敏）。
+    pub privacy: PrivacySettings,
+    /// 开机自启（`SMAppService`；裸二进制注册不上，会静默失败）。
+    pub launch_at_login: bool,
+    /// 全局热键（默认不注册）。
+    pub hotkeys: HotkeySettings,
+    /// 升级转发（critical 挂太久没人理就转发出去）。
+    pub escalation: EscalationSettings,
+    /// 入口规则与 `on_ingress.js` 钩子。
+    pub ingress: IngressConfig,
+    /// 定时探针：按计划跑用户脚本。
+    #[serde(default)]
+    pub schedules: Vec<Schedule>,
+    /// 额外放行的 URL scheme（`vscode`、`slack`…）。空 = 只有
+    /// http/https/mailto 与 `notch-notify://ack` 能点开。`file` /
+    /// `javascript` / `data` 之类永远放行不了（见 `model.rs`）。
+    pub allowed_url_schemes: Vec<String>,
 }
 
 impl Default for Config {
@@ -308,6 +532,8 @@ impl Default for Config {
             visible_card_limit: 3,
             http_enabled: true,
             http_port: 4770,
+            http_bind: "127.0.0.1".into(),
+            http_token: None,
             socket_enabled: true,
             system_notification_mode: SystemNotificationMode::Off,
             history_limit: 50,
@@ -315,6 +541,15 @@ impl Default for Config {
             timing: TimingSettings::default(),
             history_window: HistoryWindowSettings::default(),
             theme: ThemeSettings::default(),
+            sound: SoundSettings::default(),
+            quiet_hours: QuietHours::default(),
+            privacy: PrivacySettings::default(),
+            launch_at_login: false,
+            hotkeys: HotkeySettings::default(),
+            escalation: EscalationSettings::default(),
+            ingress: IngressConfig::default(),
+            schedules: Vec::new(),
+            allowed_url_schemes: Vec::new(),
         }
     }
 }
@@ -394,6 +629,24 @@ impl Config {
         {
             self.dwell_seconds = dwell;
         }
+        if let Some(raw) = env("NC_HTTP_BIND") {
+            let bind = raw.trim().to_owned();
+            if !bind.is_empty() {
+                self.http_bind = bind;
+            }
+        }
+        if let Some(raw) = env("NC_HTTP_TOKEN") {
+            let token = raw.trim().to_owned();
+            // 空串 = 显式清除：出事时用它把令牌拿掉。
+            self.http_token = if token.is_empty() { None } else { Some(token) };
+        }
+        if let Some(raw) = env("NC_ALLOWED_URL_SCHEMES") {
+            self.allowed_url_schemes = raw
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
     }
 
     /// 文件只覆盖它写出来的字段；`silenced` 永不从文件来。
@@ -468,6 +721,18 @@ impl Config {
             timing,
             history_window,
             theme,
+            quiet_hours: self.quiet_hours.sanitized(),
+            // 钩子名要像个脚本名；不像就不跑（规则照跑）。
+            ingress: self.ingress.sanitized(),
+            // 真正的过滤（黑名单、上限）在 `model::set_extra_url_schemes`：
+            // 那里是唯一的闸，配置只负责把人写的原样带过去。
+            allowed_url_schemes: self
+                .allowed_url_schemes
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .take(32)
+                .collect(),
             ..self
         }
     }
@@ -559,6 +824,164 @@ mod tests {
         assert_eq!(config.visible_card_limit, 10);
     }
 
+    /// 放行的 scheme：文件里写、环境变量里盖，写进文件的原样保留
+    /// （黑名单过滤在 `model::set_extra_url_schemes` 那道闸上）。
+    #[test]
+    fn allowed_url_schemes_come_from_file_and_env() {
+        assert!(Config::default().allowed_url_schemes.is_empty());
+
+        let loaded: Config =
+            serde_json::from_str(r#"{"allowedUrlSchemes": [" vscode ", "", "slack"]}"#).unwrap();
+        assert_eq!(loaded.allowed_url_schemes, [" vscode ", "", "slack"]);
+        let sanitized = loaded.sanitize();
+        assert_eq!(sanitized.allowed_url_schemes, ["vscode", "slack"]);
+
+        let mut config = Config::default();
+        config.apply_env_with(&|name| match name {
+            "NC_ALLOWED_URL_SCHEMES" => Some("vscode, slack ,".to_owned()),
+            "NC_HTTP_BIND" => Some(" 0.0.0.0 ".to_owned()),
+            "NC_HTTP_TOKEN" => Some(" secret ".to_owned()),
+            _ => None,
+        });
+        assert_eq!(config.allowed_url_schemes, ["vscode", "slack"]);
+        assert_eq!(config.http_bind, "0.0.0.0");
+        assert_eq!(config.http_token.as_deref(), Some("secret"));
+        // 空串 = 显式清除。
+        config.apply_env_with(&|name| (name == "NC_HTTP_TOKEN").then(String::new));
+        assert_eq!(config.http_token, None);
+    }
+
+    /// 升级转发：没配 webhook 等于没开；只认 http/https。
+    #[test]
+    fn escalation_targets_must_be_http_webhooks() {
+        use crate::model::Urgency as _Urgency;
+        let _ = _Urgency::Low;
+
+        let off = EscalationSettings::default();
+        assert_eq!(off.target(), None, "缺省关闭");
+
+        let mut on = EscalationSettings {
+            enabled: true,
+            webhook: Some("  https://ops.example/hook  ".into()),
+            token: Some("  secret  ".into()),
+            ..EscalationSettings::default()
+        };
+        let (webhook, token) = on.target().unwrap();
+        assert_eq!(webhook, "https://ops.example/hook");
+        assert_eq!(token, Some("secret"));
+
+        on.webhook = None;
+        assert_eq!(on.target(), None, "开了但没地址");
+        on.webhook = Some("file:///etc/passwd".into());
+        assert_eq!(on.target(), None, "file:// 不许转发");
+        on.webhook = Some("   ".into());
+        assert_eq!(on.target(), None, "空白地址");
+    }
+
+    /// 声音：缺省安静；打开后按紧急度挑，组覆盖压过紧急度。
+    #[test]
+    fn sounds_are_quiet_by_default_and_groups_override_urgency() {
+        use crate::model::Urgency;
+
+        let quiet = SoundSettings::default();
+        assert!(!quiet.enabled);
+        assert_eq!(
+            quiet.sound_for(None, Urgency::Critical),
+            None,
+            "关着就不出声"
+        );
+        assert_eq!(quiet.sound_for(Some("ci"), Urgency::Normal), None);
+
+        let mut sound = SoundSettings {
+            enabled: true,
+            ..SoundSettings::default()
+        };
+        assert_eq!(sound.sound_for(None, Urgency::Critical), Some("Sosumi"));
+        assert_eq!(sound.sound_for(None, Urgency::Normal), Some("Ping"));
+        assert_eq!(sound.sound_for(None, Urgency::Low), None, "low 缺省无声");
+        assert_eq!(
+            sound.sound_for(Some("ci"), Urgency::Critical),
+            Some("Sosumi")
+        );
+
+        sound.groups.insert("ci".into(), "Blow".into());
+        assert_eq!(sound.sound_for(Some("ci"), Urgency::Critical), Some("Blow"));
+        assert_eq!(
+            sound.sound_for(Some("deploy"), Urgency::Normal),
+            Some("Ping")
+        );
+        assert_eq!(sound.sound_for(None, Urgency::Normal), Some("Ping"));
+
+        // 文件里写的就是文件里写的：组名不做归一化，和 group 字段的 trim 规则不同。
+        let loaded: Config = serde_json::from_str(
+            r#"{"sound":{"enabled":true,"low":"Frog","groups":{"ci":"Blow"}}}"#,
+        )
+        .unwrap();
+        assert!(loaded.sound.enabled);
+        assert_eq!(loaded.sound.sound_for(None, Urgency::Low), Some("Frog"));
+        assert_eq!(
+            loaded.sound.sound_for(Some("ci"), Urgency::Low),
+            Some("Blow")
+        );
+        assert!(SYSTEM_SOUNDS.contains(&"Blow"));
+    }
+
+    /// 定时静默：跨午夜的窗口、边界、坏钟点。
+    #[test]
+    fn quiet_hours_cover_midnight_and_refuse_to_swallow_on_bad_clocks() {
+        let off = QuietHours::default();
+        assert!(!off.enabled);
+        assert!(!off.contains(23 * 60), "没开就不静默");
+
+        let night = QuietHours {
+            enabled: true,
+            start: "22:00".into(),
+            end: "08:00".into(),
+        };
+        assert!(night.contains(22 * 60), "起点算在内");
+        assert!(night.contains(23 * 60 + 30));
+        assert!(night.contains(0), "跨午夜");
+        assert!(night.contains(7 * 60 + 59));
+        assert!(!night.contains(8 * 60), "终点不算");
+        assert!(!night.contains(12 * 60));
+
+        let day = QuietHours {
+            enabled: true,
+            start: "09:00".into(),
+            end: "18:00".into(),
+        };
+        assert!(day.contains(9 * 60) && day.contains(17 * 60 + 59));
+        assert!(!day.contains(8 * 60 + 59) && !day.contains(18 * 60));
+
+        // 起点等于终点 = 空窗口：一天都出声，而不是全天静默。
+        let empty = QuietHours {
+            enabled: true,
+            start: "10:00".into(),
+            end: "10:00".into(),
+        };
+        assert!(!empty.contains(10 * 60));
+
+        // 写坏的钟点当没开：宁可出声，别把通知吞了。
+        for (start, end) in [("25:00", "08:00"), ("22:00", "八点"), ("", "08:00")] {
+            let broken = QuietHours {
+                enabled: true,
+                start: start.into(),
+                end: end.into(),
+            };
+            assert!(!broken.contains(23 * 60), "{start}/{end} 不该静默");
+        }
+
+        // sanitize 把坏钟点收回缺省，面板上至少显示一对看得懂的时间。
+        let fixed = QuietHours {
+            enabled: true,
+            start: "乱写".into(),
+            end: "08:00".into(),
+        }
+        .sanitized();
+        assert_eq!(fixed.start, "22:00");
+        assert_eq!(fixed.end, "08:00");
+    }
+
     #[test]
     fn old_settings_file_keeps_new_defaults() {
         let loaded: Config = serde_json::from_str(
@@ -644,6 +1067,8 @@ mod tests {
         let seed = Config {
             http_enabled: true,
             http_port: 4770,
+            http_bind: "127.0.0.1".into(),
+            http_token: None,
             socket_enabled: true,
             dwell_seconds: 5.0,
             ..Config::default()

@@ -104,6 +104,43 @@ impl NotificationLog {
         self.read_ids.extend(ids);
     }
 
+    /// 按 id 取条目（历史面板与决策记录共用）。
+    pub fn get(&self, id: Uuid) -> Option<&CardPayload> {
+        self.history.iter().find(|message| message.id == id)
+    }
+
+    /// 按 id 拿可变引用（更新置顶或决策状态等就地字段）。
+    pub fn get_mut(&mut self, id: Uuid) -> Option<&mut CardPayload> {
+        self.history.iter_mut().find(|message| message.id == id)
+    }
+
+    /// 撤销删除：把刚删掉的条目按时间戳插回合适位置并恢复已读态，遵守容量上限。
+    pub fn restore_entries(&mut self, entries: Vec<(CardPayload, bool)>) -> usize {
+        let mut restored = 0;
+        for (item, was_read) in entries {
+            if self.contains(item.id) {
+                continue;
+            }
+            let id = item.id;
+            let pos = self
+                .history
+                .iter()
+                .position(|existing| existing.timestamp > item.timestamp)
+                .unwrap_or(self.history.len());
+            self.history.insert(pos, item);
+            if was_read {
+                self.read_ids.insert(id);
+            }
+            restored += 1;
+        }
+        let overflow = self.history.len().saturating_sub(self.limit);
+        if overflow > 0 {
+            self.history.drain(0..overflow);
+            self.prune_read_state();
+        }
+        restored
+    }
+
     /// 按 id 换掉内容，位置和已读标记不动。id 对不上或已不在册则不动。
     pub fn replace(&mut self, id: Uuid, item: CardPayload) -> bool {
         if item.id != id {

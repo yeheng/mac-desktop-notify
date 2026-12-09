@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::model::ActionOption;
+
 /// 批注是单行输入框里的东西：理由是一句话，不是一篇文章。
 pub const MAX_COMMENT_LENGTH: usize = 500;
 
@@ -30,6 +32,9 @@ pub struct NotificationAck {
     /// 未要求批注或用户留空时缺席（旧档可解码）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// 用户在下拉列表里挑中的那一项；没挑过就缺席（与老 Swift 回执字节兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<ActionOption>,
 }
 
 pub fn epoch_to_reference(epoch_secs: f64) -> f64 {
@@ -119,11 +124,28 @@ mod tests {
             notification_id: id,
             decided_at: epoch_to_reference(1_700_000_000.0),
             comment: Some("staging 还没回归".into()),
+            option: None,
         };
         store.write(&ack).unwrap();
         let text = std::fs::read_to_string(store.file_url("approve-123")).unwrap();
         assert!(text.contains(r#""notificationID":"11111111-2222-3333-4444-555555555555""#));
         assert!(text.contains(r#""decidedAt":721692800.0"#));
+        assert!(
+            !text.contains(r#""option""#),
+            "没选选项时不能写出 option 键"
+        );
+
+        let with_opt = NotificationAck {
+            token: "approve-opt".into(),
+            option: Some(ActionOption {
+                label: "生产".into(),
+                value: "prod".into(),
+            }),
+            ..ack.clone()
+        };
+        store.write(&with_opt).unwrap();
+        let text_opt = std::fs::read_to_string(store.file_url("approve-opt")).unwrap();
+        assert!(text_opt.contains(r#""option":{"label":"生产","value":"prod"}"#));
         // 坏 token 静默不写。
         let bad = NotificationAck {
             token: "../escape".into(),

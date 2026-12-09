@@ -40,8 +40,10 @@ impl Hub {
         });
     }
 
+    /// 在线会话数。只有测试用，所以不外露——库里的 `pub fn len` 会被要求
+    /// 配一个 `is_empty`，而这里没人需要它。
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.sessions.lock().unwrap().len()
     }
 }

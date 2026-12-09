@@ -26,9 +26,13 @@ use gpui_kit::{
     *,
 };
 
-use crate::center::{ConfigSaveState, NotificationCenter, refresh_appearance};
+use crate::center::{Command, ConfigSaveState, NotificationCenter, refresh_appearance};
 use crate::config::{
-    Config, SystemNotificationMode, ThemeAppearance, ThemeColors, ThemeSettings, ToastPosition,
+    Config, SYSTEM_SOUNDS, SystemNotificationMode, ThemeAppearance, ThemeColors, ThemeSettings,
+    ToastPosition,
+};
+use crate::model::{
+    ActionKind, ActionOption, ActionStyle, CardPayload, NotificationAction, StatusLine, Urgency,
 };
 
 pub struct SettingsView {
@@ -39,6 +43,8 @@ pub struct SettingsView {
     font_names: Vec<String>,
     /// 与 [`COLOR_FIELDS`] 对齐。色盘状态放在视图上，翻页和重绘都不丢。
     color_pickers: Vec<Entity<ColorPickerState>>,
+    /// 脚本工坊的编辑器状态。放在视图上，切页回来内容还在。
+    workshop: Entity<crate::workshop_view::WorkshopState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -82,11 +88,13 @@ impl SettingsView {
             );
             color_pickers.push(picker);
         }
+        let workshop = cx.new(|cx| crate::workshop_view::WorkshopState::new(window, cx));
         Self {
             center,
             state,
             font_names,
             color_pickers,
+            workshop,
             _subscriptions: subscriptions,
         }
     }
@@ -135,7 +143,8 @@ impl Render for SettingsView {
                             &self.color_pickers,
                             cx,
                         ))
-                        .page(api_page(&center)),
+                        .page(api_page(&center))
+                        .page(workshop_page(&self.workshop)),
                 ),
             )
             .child(self.footer(cx))
@@ -220,6 +229,262 @@ fn general_page(center: &Entity<NotificationCenter>) -> SettingPage {
                 .description("历史列表最多留多少条；屏上的卡片不受这个数限制"),
             ),
         )
+        .group(
+            SettingGroup::new()
+                .title("测试")
+                .description("发一条通知看看横幅和历史面板的样子，不用敲 curl。静默时它只会进历史")
+                .item(SettingItem::render({
+                    let center = center.clone();
+                    move |_, _, _| test_cards(&center)
+                })),
+        )
+        .group(
+            SettingGroup::new().title("链接").item(
+                SettingItem::new(
+                    "额外放行的 URL scheme",
+                    text_field(
+                        center,
+                        |c| c.allowed_url_schemes.join(", "),
+                        |c, v| {
+                            c.allowed_url_schemes = v
+                                .split(',')
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                        },
+                    ),
+                )
+                .description(
+                    "逗号分隔，例如 vscode, slack。默认只有 http/https/mailto 与回执按钮能点开；file、javascript、data 永远放行不了",
+                ),
+            ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("声音")
+                .description("默认安静。打开后按紧急度放一声系统提示音；卡片没上屏（静默拦下）时不出声")
+                .item(SettingItem::new(
+                    "播放提示音",
+                    switch_field(center, |c| c.sound.enabled, |c, v| c.sound.enabled = v),
+                ))
+                .item(
+                    SettingItem::new(
+                        "关键通知",
+                        dropdown_field(
+                            center,
+                            sound_options(),
+                            |c| c.sound.critical.clone().unwrap_or_else(|| "无".into()),
+                            |c, v| c.sound.critical = (v != "无").then_some(v),
+                        ),
+                    )
+                    .description("critical 的声音"),
+                )
+                .item(
+                    SettingItem::new(
+                        "普通通知",
+                        dropdown_field(
+                            center,
+                            sound_options(),
+                            |c| c.sound.normal.clone().unwrap_or_else(|| "无".into()),
+                            |c, v| c.sound.normal = (v != "无").then_some(v),
+                        ),
+                    )
+                    .description("normal 的声音"),
+                )
+                .item(
+                    SettingItem::new(
+                        "低优先级",
+                        dropdown_field(
+                            center,
+                            sound_options(),
+                            |c| c.sound.low.clone().unwrap_or_else(|| "无".into()),
+                            |c, v| c.sound.low = (v != "无").then_some(v),
+                        ),
+                    )
+                    .description("low 的声音；缺省无声"),
+                ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("定时静默")
+                .description("每天的固定时间段不上屏（只进历史）。跨午夜也算，比如 22:00 到 08:00")
+                .item(SettingItem::new(
+                    "启用",
+                    switch_field(
+                        center,
+                        |c| c.quiet_hours.enabled,
+                        |c, v| c.quiet_hours.enabled = v,
+                    ),
+                ))
+                .item(
+                    SettingItem::new(
+                        "开始",
+                        text_field(
+                            center,
+                            |c| c.quiet_hours.start.clone(),
+                            |c, v| c.quiet_hours.start = v,
+                        ),
+                    )
+                    .description("HH:MM，24 小时制"),
+                )
+                .item(
+                    SettingItem::new(
+                        "结束",
+                        text_field(
+                            center,
+                            |c| c.quiet_hours.end.clone(),
+                            |c, v| c.quiet_hours.end = v,
+                        ),
+                    )
+                    .description("HH:MM，24 小时制；写坏了会收回缺省值"),
+                ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("隐私与启动")
+                .item(
+                    SettingItem::new(
+                        "录屏时隐藏内容",
+                        switch_field(
+                            center,
+                            |c| c.privacy.redact_when_captured,
+                            |c, v| c.privacy.redact_when_captured = v,
+                        ),
+                    )
+                    .description(
+                        "屏幕正在被录制或共享时，新上屏的卡片只显示「内容已隐藏」；历史里仍是原文。已经在屏上的卡不追溯改写",
+                    ),
+                )
+                .item(
+                    SettingItem::new(
+                        "开机自启",
+                        switch_field(
+                            center,
+                            |c| c.launch_at_login,
+                            |c, v| c.launch_at_login = v,
+                        ),
+                    )
+                    .description("需要打成 .app 才有 bundle；`cargo run` 的裸二进制注册不上"),
+                ),
+        )
+}
+
+/// 设置页「测试」能发的几种卡。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestCard {
+    Plain,
+    Progress,
+    Approval,
+    Choice,
+}
+
+/// 回执按钮：点了写 `acks/<token>.json`，不打开任何链接，也不发任何网络请求。
+fn ack_action(
+    label: &str,
+    token: &str,
+    wants_comment: bool,
+    style: ActionStyle,
+    options: Vec<ActionOption>,
+) -> NotificationAction {
+    let url = if wants_comment {
+        format!("notch-notify://ack?token={token}&input=1")
+    } else {
+        format!("notch-notify://ack?token={token}")
+    };
+    NotificationAction {
+        label: label.into(),
+        kind: ActionKind::Url { url },
+        wants_comment,
+        options,
+        style,
+    }
+}
+
+fn test_card(kind: TestCard) -> CardPayload {
+    match kind {
+        TestCard::Plain => CardPayload {
+            body_markdown: "这是一条测试通知，8 秒后自己离开。".into(),
+            timeout: Some(8.0),
+            ..CardPayload::minimal("测试通知")
+        },
+        TestCard::Progress => CardPayload {
+            body_markdown: "第 42 次构建，正在编译。".into(),
+            group: Some("demo".into()),
+            tags: vec!["demo".into()],
+            island: Some(StatusLine {
+                text: Some("构建中".into()),
+                icon: Some("rocket".into()),
+                progress: Some(0.42),
+            }),
+            timeout: Some(20.0),
+            ..CardPayload::minimal("构建进度")
+        },
+        TestCard::Approval => CardPayload {
+            body_markdown: "关键通知会一直留着，直到你点一个动作、点「稍后」或关掉它。".into(),
+            urgency: Urgency::Critical,
+            group: Some("demo".into()),
+            tags: vec!["demo".into()],
+            actions: vec![
+                ack_action(
+                    "允许",
+                    "demo-approve",
+                    false,
+                    ActionStyle::Primary,
+                    Vec::new(),
+                ),
+                ack_action("驳回", "demo-reject", true, ActionStyle::Danger, Vec::new()),
+            ],
+            ..CardPayload::minimal("发布审批")
+        },
+        TestCard::Choice => CardPayload {
+            body_markdown:
+                "带选项的动作是下拉：挑一项，需要的话写一句批注，选择和批注一起写进回执。".into(),
+            group: Some("demo".into()),
+            tags: vec!["demo".into()],
+            timeout: Some(60.0),
+            actions: vec![ack_action(
+                "部署",
+                "demo-deploy",
+                true,
+                ActionStyle::Primary,
+                vec![
+                    ActionOption {
+                        label: "预发".into(),
+                        value: "staging".into(),
+                    },
+                    ActionOption {
+                        label: "生产".into(),
+                        value: "prod".into(),
+                    },
+                ],
+            )],
+            ..CardPayload::minimal("部署到哪个环境？")
+        },
+    }
+}
+
+/// 设置页「测试」的四个按钮。卡片走和 API 一样的投递入口，所以横幅、历史、
+/// 决策记录看到的都是真实行为。
+fn test_cards(center: &Entity<NotificationCenter>) -> gpui_kit::Div {
+    let button = |id: &'static str, label: &'static str, kind: TestCard| {
+        let center = center.clone();
+        Button::new(id)
+            .small()
+            .outline()
+            .label(label)
+            .on_click(move |_, _, cx| {
+                center.update(cx, |center, cx| {
+                    center.handle_command(Command::Deliver(Box::new(test_card(kind)), None), cx)
+                });
+            })
+    };
+    h_flex()
+        .flex_wrap()
+        .gap_2()
+        .child(button("test-plain", "普通", TestCard::Plain))
+        .child(button("test-progress", "带进度", TestCard::Progress))
+        .child(button("test-approval", "关键审批", TestCard::Approval))
+        .child(button("test-choice", "带选项", TestCard::Choice))
 }
 
 fn toast_page(center: &Entity<NotificationCenter>) -> SettingPage {
@@ -392,6 +657,23 @@ fn appearance_page(
     page
 }
 
+/// 脚本工坊那一页。
+fn workshop_page(workshop: &Entity<crate::workshop_view::WorkshopState>) -> SettingPage {
+    SettingPage::new("脚本")
+        .icon(IconName::Code)
+        .group(
+            SettingGroup::new()
+                .title("工坊")
+                .description(
+                    "脚本是本机文件（MacDesktopNotify/scripts）。在这里写、跑一遍、存回去；跑的时候推不了通知，只看日志与返回值",
+                )
+                .item(SettingItem::render({
+                    let workshop = workshop.clone();
+                    move |_, _window, cx| crate::workshop_view::render(&workshop, cx)
+                })),
+        )
+}
+
 fn api_page(center: &Entity<NotificationCenter>) -> SettingPage {
     SettingPage::new("接口")
         .icon(IconName::Settings)
@@ -510,7 +792,7 @@ fn apply(center: &Entity<NotificationCenter>, edit: impl FnOnce(&mut Config), cx
     let mut config = center.read(cx).config.clone();
     edit(&mut config);
     center.update(cx, |center, cx| center.set_config(config, cx));
-    crate::sync_window_config(cx);
+    crate::app::sync_window_config(cx);
 }
 
 fn switch_field(
@@ -551,6 +833,22 @@ fn dropdown_field(
     let writer = center.clone();
     SettingField::dropdown(
         options,
+        move |cx: &App| SharedString::from(get(&reader.read(cx).config)),
+        move |value: SharedString, cx: &mut App| {
+            apply(&writer, |config| set(config, value.to_string()), cx)
+        },
+    )
+}
+
+/// 一行自由文本。逗号分隔的列表也走它——设置面板不做语法解析。
+fn text_field(
+    center: &Entity<NotificationCenter>,
+    get: fn(&Config) -> String,
+    set: fn(&mut Config, String),
+) -> SettingField<SharedString> {
+    let reader = center.clone();
+    let writer = center.clone();
+    SettingField::input(
         move |cx: &App| SharedString::from(get(&reader.read(cx).config)),
         move |value: SharedString, cx: &mut App| {
             apply(&writer, |config| set(config, value.to_string()), cx)
@@ -851,6 +1149,14 @@ fn system_mode_options() -> Vec<(SharedString, SharedString)> {
     .collect()
 }
 
+/// 提示音下拉：「无」+ 系统声音名。名字写错不会出声，所以这里只列真的有的。
+fn sound_options() -> Vec<(SharedString, SharedString)> {
+    std::iter::once("无".to_owned())
+        .chain(SYSTEM_SOUNDS.iter().map(|name| (*name).to_owned()))
+        .map(|name| (SharedString::from(name.clone()), SharedString::from(name)))
+        .collect()
+}
+
 fn appearance_options() -> Vec<(SharedString, SharedString)> {
     [
         (ThemeAppearance::System, "跟随系统"),
@@ -1002,6 +1308,98 @@ mod tests {
                 .any(|(value, _)| value.as_ref() == "NotARealFont"),
             "配置里的字体不在本机列表时也要能选到"
         );
+    }
+
+    #[test]
+    fn test_cards_cover_the_shapes_the_panel_can_show() {
+        let plain = test_card(TestCard::Plain);
+        assert_eq!(plain.urgency, Urgency::Normal);
+        assert!(plain.actions.is_empty());
+
+        let progress = test_card(TestCard::Progress);
+        assert_eq!(
+            progress.island.as_ref().and_then(|i| i.progress),
+            Some(0.42)
+        );
+        assert_eq!(progress.group.as_deref(), Some("demo"));
+
+        let approval = test_card(TestCard::Approval);
+        assert_eq!(approval.urgency, Urgency::Critical);
+        let styles: Vec<ActionStyle> = approval.actions.iter().map(|a| a.style).collect();
+        assert_eq!(styles, [ActionStyle::Primary, ActionStyle::Danger]);
+        assert!(
+            approval
+                .actions
+                .iter()
+                .all(|a| matches!(&a.kind, ActionKind::Url { url } if url.starts_with("notch-notify://ack"))),
+            "测试卡只能写本机回执，不能往外部发请求"
+        );
+        assert!(!approval.actions[0].wants_comment && approval.actions[1].wants_comment);
+
+        let choice = test_card(TestCard::Choice);
+        assert_eq!(choice.actions[0].options.len(), 2);
+        assert!(choice.actions[0].wants_comment);
+        // 选项只挂在决策上：回执按钮得真的是决策，选项才留得住。
+        assert!(choice.actions[0].kind.is_decision());
+    }
+
+    /// 设置页的测试按钮走真实投递入口：点一下，通知中心里就有这张卡。
+    #[gpui_kit::test]
+    fn test_buttons_deliver_cards_through_the_real_entry(cx: &mut TestAppContext) {
+        use crate::center::NotificationCenter;
+        use crate::history_store::NotificationHistoryStore;
+        use crate::hub::Hub;
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = std::env::temp_dir().join(format!("nc-test-cards-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        cx.update(gpui_kit::init);
+        let center = cx.update(|cx| {
+            let store = NotificationHistoryStore::new(dir.join("history.json"));
+            let scripts =
+                std::sync::Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
+            cx.new(|cx| {
+                NotificationCenter::new(
+                    cx,
+                    Config::default(),
+                    std::sync::Arc::new(Hub::new()),
+                    store,
+                    dir.join("settings.json"),
+                    scripts,
+                )
+            })
+        });
+        let for_window = center.clone();
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(900.), px(700.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| SettingsView::new(for_window.clone(), window, cx)),
+            )
+            .expect("open settings window")
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("test-approval", cx);
+        })
+        .expect("settings window closed");
+        cx.update(|cx| {
+            let center = center.read(cx);
+            assert_eq!(center.history().len(), 1);
+            let card = &center.history()[0];
+            assert_eq!(card.title, "发布审批");
+            assert_eq!(card.urgency, Urgency::Critical);
+            assert_eq!(card.actions.len(), 2);
+            assert_eq!(center.live().len(), 1, "没静默，卡要上屏");
+        });
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// 外观页在 `SettingsView::render` 里的顺序。
