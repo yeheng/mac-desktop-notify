@@ -12,6 +12,7 @@
 //! 默认值兜底；面板只显示生效值，不擅自把默认值写死进文件。
 //! 字体从本机字体列表里选，颜色用色盘选。两项都有「跟随默认」，选它等于写回 `None`。
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -57,6 +58,7 @@ const SECTION_BREAKS: [usize; 1] = [4];
 type Reader<T> = Rc<dyn Fn(&App) -> T>;
 type Writer<T> = Rc<dyn Fn(T, &mut App)>;
 type RenderFn = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+type OptionsFn = Rc<dyn Fn(&App) -> Vec<(SharedString, SharedString)>>;
 
 /// 行右侧的控件。读取和写入都是闭包：读 actor 的配置，写经 `apply` 交给 actor。
 pub(crate) enum Field {
@@ -74,7 +76,8 @@ pub(crate) enum Field {
         write: Writer<SharedString>,
     },
     Dropdown {
-        options: Vec<(SharedString, SharedString)>,
+        /// 下拉选项在每次渲染时求值：字体列表这类昂贵数据首次打开对应页才枚举。
+        options: OptionsFn,
         scrollable: bool,
         read: Reader<SharedString>,
         write: Writer<SharedString>,
@@ -198,6 +201,7 @@ impl Page {
         self
     }
 
+    #[cfg(test)]
     fn matches(&self, query: &str) -> bool {
         self.groups
             .iter()
@@ -302,25 +306,74 @@ impl Palette {
     }
 }
 
+type MatchedGroup<'a> = (usize, &'a Group, Vec<(usize, &'a Row)>);
+
+/// 上一次查询的过滤结果：查询不变时逐帧复用，不重复做小写化和逐行匹配。
+struct Filter {
+    query: String,
+    /// pages[页][组] = 命中的原始行号；空组和空页由调用方跳过。
+    pages: Vec<Vec<Vec<usize>>>,
+}
+
+impl Filter {
+    fn build(pages: &[Page], query: &str) -> Self {
+        let pages = pages
+            .iter()
+            .map(|page| {
+                page.groups
+                    .iter()
+                    .map(|group| {
+                        group
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(ix, row)| row.matches(query).then_some(ix))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            query: query.to_owned(),
+            pages,
+        }
+    }
+
+    fn visible(&self) -> Vec<usize> {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, groups)| groups.iter().any(|rows| !rows.is_empty()))
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+}
+
 pub struct SettingsView {
     center: Entity<NotificationCenter>,
     /// 页面是数据：行里的闭包每次渲染都读 actor，所以建一次就够。
     pages: Vec<Page>,
     selected: usize,
     query: Entity<InputState>,
-    content_scroll: ScrollHandle,
-    /// 下面几个实体由页面里的闭包持有（建页时克隆进去），字段本身只给测试按
-    /// 索引取色盘用——所以非测试构建里没人读它们。
-    /// 与 [`COLOR_FIELDS`] 对齐的色盘状态，放在视图上，翻页和重绘都不丢。
+    /// 上一次查询的过滤结果，查询值变化才重建。
+    filter: Option<Filter>,
+    /// 每页一个滚动句柄，切页和清空搜索都保留各自的滚动位置。
+    scrolls: Vec<ScrollHandle>,
+    /// 以下资源首次进入对应页面时才创建：色盘、字体列表、工坊编辑器。
+    palette_slots: Vec<PickerSlot>,
+    picker_slots: Vec<PickerSlot>,
+    font_names: Rc<RefCell<Option<Rc<Vec<String>>>>>,
+    workshop_slot: Rc<RefCell<Option<Entity<crate::workshop_view::WorkshopState>>>>,
+    /// 与 [`COLOR_FIELDS`] 对齐的色盘状态，供测试按索引取用。
     #[allow(dead_code)]
-    color_pickers: Vec<Entity<ColorPickerState>>,
-    /// 脚本工坊的编辑器状态。切页回来内容还在。
-    #[allow(dead_code)]
-    workshop: Entity<crate::workshop_view::WorkshopState>,
+    color_pickers: Vec<Option<Entity<ColorPickerState>>>,
     preview: Entity<TestCard>,
     draft: Entity<Config>,
     preview_plain: bool,
     trial: Option<AnyWindowHandle>,
+    /// 面板根焦点：接收 ⌘F 这类窗口级快捷键，首次出现后接管焦点。
+    panel_focus: FocusHandle,
+    focused_once: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -347,87 +400,181 @@ impl SettingsView {
             let config = appearance_center.read(cx).config.clone();
             refresh_appearance(&config, Some(window), cx);
         });
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
-        // 搜索框每敲一个字都要重算过滤，自己得跟着重绘。
-        let query_events = cx.subscribe(&query, |_, _, _: &InputEvent, cx| cx.notify());
-        let font_names = cx.text_system().all_font_names();
+        // Esc 先让输入框退出组合输入，再按 clean_on_escape 清空搜索。
+        let query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索")
+                .clean_on_escape()
+        });
+        // 只有值真的变了才重绘并重算过滤；光标移动、选区变化不触发整页重绘。
+        let query_events = cx.subscribe(&query, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let mut subscriptions = vec![observe, appearance, query_events];
-        let mut color_pickers = Vec::with_capacity(COLOR_FIELDS.len());
-        for field in COLOR_FIELDS {
-            let parsed = {
-                let raw = (field.get)(&center.read(cx).config.theme.colors);
-                raw.as_deref().and_then(|text| try_parse_color(text).ok())
-            };
-            let picker = cx.new(|cx| {
-                let picker = ColorPickerState::new(window, cx);
-                match parsed {
-                    Some(color) => picker.default_value(color),
-                    None => picker,
-                }
-            });
-            let writer = center.clone();
-            let get = field.get;
-            let set = field.set;
-            subscriptions.push(
-                cx.subscribe(&picker, move |_, _, event: &ColorPickerEvent, cx| {
-                    let ColorPickerEvent::Change(color) = event;
-                    assign_color(&writer, get, set, color.map(|color| color.to_hex()), cx);
-                }),
-            );
-            color_pickers.push(picker);
-        }
-        let workshop = cx.new(|cx| crate::workshop_view::WorkshopState::new(window, cx));
         let preview = cx.new(|_| TestCard::Progress);
         let snapshot = center.read(cx).config.clone();
         let draft = cx.new(|_| snapshot);
         subscriptions.push(cx.observe(&draft, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&preview, |_, _, cx| cx.notify()));
-        let mut palette = Vec::new();
-        for index in 0..4 {
-            let picker = cx.new(|cx| ColorPickerState::new(window, cx));
-            let writer = draft.clone();
-            let sample = preview.clone();
-            subscriptions.push(
-                cx.subscribe(&picker, move |_, _, event: &ColorPickerEvent, cx| {
-                    let ColorPickerEvent::Change(color) = event;
-                    let dark = cx.theme().is_dark();
-                    writer.update(cx, |d, cx| {
-                        let p = &mut d.toast.profiles[d.toast.style.index()];
-                        let colors = if dark { &mut p.dark } else { &mut p.light };
-                        colors[index] = color.map(|c| c.to_hex());
-                        cx.notify();
-                    });
-                    if index == 3 {
-                        sample.update(cx, |v, cx| {
-                            *v = TestCard::Progress;
-                            cx.notify();
-                        });
-                    }
-                }),
-            );
-            palette.push(picker);
-        }
+        let palette_slots: Vec<PickerSlot> =
+            (0..4).map(|_| Rc::new(RefCell::new(None))).collect();
+        let picker_slots: Vec<PickerSlot> = COLOR_FIELDS
+            .iter()
+            .map(|_| Rc::new(RefCell::new(None)))
+            .collect();
+        let font_names = Rc::new(RefCell::new(None));
+        let workshop_slot = Rc::new(RefCell::new(None));
         let pages = vec![
             general_page(&center),
             notify_page(&center),
-            banner_page(&draft, &palette),
-            appearance_page(&center, &font_names, &color_pickers, cx),
+            banner_page(&draft, &palette_slots),
+            appearance_page(&center, font_names.clone(), &picker_slots),
             api_page(&center),
-            workshop_page(&workshop),
+            workshop_page(&workshop_slot),
         ];
         Self {
             center,
             pages,
             selected: 0,
             query,
-            content_scroll: ScrollHandle::new(),
-            color_pickers,
-            workshop,
+            filter: None,
+            scrolls: (0..6).map(|_| ScrollHandle::new()).collect(),
+            palette_slots,
+            picker_slots,
+            font_names,
+            workshop_slot,
+            color_pickers: vec![None; COLOR_FIELDS.len()],
             preview,
             draft,
             preview_plain: false,
             trial: None,
+            panel_focus: cx.focus_handle(),
+            focused_once: false,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// 首次进入需要重资源的页面时才创建色盘、工坊编辑器；字体列表在首次渲染
+    /// 字体那一行时再枚举。未打开过的页面只有静态标题和关键词，搜索照样能用。
+    fn ensure_page_resources(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ix {
+            2 => {
+                for index in 0..self.palette_slots.len() {
+                    if self.palette_slots[index].borrow().is_some() {
+                        continue;
+                    }
+                    let picker = cx.new(|cx| ColorPickerState::new(window, cx));
+                    let writer = self.draft.clone();
+                    let sample = self.preview.clone();
+                    let subscription = cx.subscribe(
+                        &picker,
+                        move |_, _, event: &ColorPickerEvent, cx| {
+                            let ColorPickerEvent::Change(color) = event;
+                            let dark = cx.theme().is_dark();
+                            writer.update(cx, |d, cx| {
+                                let p = &mut d.toast.profiles[d.toast.style.index()];
+                                let colors = if dark { &mut p.dark } else { &mut p.light };
+                                colors[index] = color.map(|c| c.to_hex());
+                                cx.notify();
+                            });
+                            if index == 3 {
+                                sample.update(cx, |v, cx| {
+                                    *v = TestCard::Progress;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    );
+                    self._subscriptions.push(subscription);
+                    *self.palette_slots[index].borrow_mut() = Some(picker);
+                }
+            }
+            3 => {
+                for (slot_ix, field) in COLOR_FIELDS.iter().enumerate() {
+                    if self.picker_slots[slot_ix].borrow().is_some() {
+                        continue;
+                    }
+                    let parsed = {
+                        let raw = (field.get)(&self.center.read(cx).config.theme.colors);
+                        raw.as_deref().and_then(|text| try_parse_color(text).ok())
+                    };
+                    let picker = cx.new(|cx| {
+                        let picker = ColorPickerState::new(window, cx);
+                        match parsed {
+                            Some(color) => picker.default_value(color),
+                            None => picker,
+                        }
+                    });
+                    let writer = self.center.clone();
+                    let get = field.get;
+                    let set = field.set;
+                    // 连续拖色时同一帧只落最后一个值，避免每个中间色都触发一次全量 set_config。
+                    let pending: Rc<RefCell<Option<Option<String>>>> =
+                        Rc::new(RefCell::new(None));
+                    let scheduled = Rc::new(Cell::new(false));
+                    let subscription = cx.subscribe(
+                        &picker,
+                        move |_, _, event: &ColorPickerEvent, cx| {
+                            let ColorPickerEvent::Change(color) = event;
+                            *pending.borrow_mut() = Some(color.map(|color| color.to_hex()));
+                            if scheduled.replace(true) {
+                                return;
+                            }
+                            let pending = pending.clone();
+                            let scheduled = scheduled.clone();
+                            let writer = writer.clone();
+                            cx.defer(move |cx| {
+                                scheduled.set(false);
+                                let next = pending.borrow_mut().take();
+                                if let Some(next) = next {
+                                    assign_color(&writer, get, set, next, cx);
+                                }
+                            });
+                        },
+                    );
+                    self._subscriptions.push(subscription);
+                    self.color_pickers[slot_ix] = Some(picker.clone());
+                    *self.picker_slots[slot_ix].borrow_mut() = Some(picker);
+                }
+                if self.font_names.borrow().is_none() {
+                    let names = Rc::new(cx.text_system().all_font_names());
+                    *self.font_names.borrow_mut() = Some(names);
+                }
+            }
+            5 if self.workshop_slot.borrow().is_none() => {
+                let workshop = cx.new(|cx| crate::workshop_view::WorkshopState::new(window, cx));
+                *self.workshop_slot.borrow_mut() = Some(workshop);
+            }
+            _ => {}
+        }
+    }
+
+    /// 键盘交回搜索框。
+    pub(crate) fn focus_search(&self, window: &mut Window, cx: &mut App) {
+        let handle = self.query.focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    /// 面板级快捷键：⌘F 聚焦搜索；单独的 Esc 交给输入框或弹层处理。
+    fn on_panel_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = &keystroke.modifiers;
+        if keystroke.key == "f"
+            && modifiers.platform
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.function
+        {
+            self.focus_search(window, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -515,9 +662,9 @@ impl SettingsView {
     }
 
     fn content(
-        &mut self,
+        &self,
         selected: Option<usize>,
-        query: &str,
+        filter: &Filter,
         p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -537,18 +684,22 @@ impl SettingsView {
                 .into_any_element();
         };
         let page = &self.pages[ix];
-        let groups: Vec<(usize, &Group, Vec<&Row>)> = page
+        let groups: Vec<MatchedGroup<'_>> = page
             .groups
             .iter()
             .enumerate()
             .filter_map(|(group_ix, group)| {
-                let rows: Vec<&Row> = group.rows.iter().filter(|row| row.matches(query)).collect();
+                let rows: Vec<(usize, &Row)> = filter.pages[ix][group_ix]
+                    .iter()
+                    .map(|&row_ix| (row_ix, &group.rows[row_ix]))
+                    .collect();
                 (!rows.is_empty()).then_some((group_ix, group, rows))
             })
             .collect();
-        let scroll = self.content_scroll.clone();
+        let scroll = self.scrolls[ix].clone();
         let header_title = page.title.clone();
-        // 输入框的 keyed state 按页和组分开：同一行号在不同页里是不同的输入框。
+        // 输入框的 keyed state 按页、组和原始行号分开：搜索过滤改变的是可见行，
+        // 不改变行的身份，不会把光标和输入状态挪到另一项上。
         let cards: Vec<AnyElement> = groups
             .into_iter()
             .map(|(group_ix, group, rows)| {
@@ -604,7 +755,7 @@ impl SettingsView {
         key: &str,
         group_ix: usize,
         group: &Group,
-        rows: Vec<&Row>,
+        rows: Vec<(usize, &Row)>,
         p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -613,7 +764,9 @@ impl SettingsView {
         let rows: Vec<AnyElement> = rows
             .into_iter()
             .enumerate()
-            .map(|(row_ix, row)| self.row(key, row_ix, row, row_ix + 1 == count, p, window, cx))
+            .map(|(position, (row_ix, row))| {
+                self.row(key, row_ix, row, position + 1 == count, p, window, cx)
+            })
             .collect();
         v_flex()
             .w_full()
@@ -729,7 +882,7 @@ impl SettingsView {
                 write,
             } => {
                 let value = read(cx);
-                let options = options.clone();
+                let options = options(cx);
                 let scrollable = *scrollable;
                 let label = options
                     .iter()
@@ -1185,21 +1338,40 @@ impl Render for SettingsView {
         });
         let p = Palette::for_theme(cx.theme());
         let query = self.query.read(cx).value().to_lowercase();
-        let visible: Vec<usize> = (0..self.pages.len())
-            .filter(|&ix| self.pages[ix].matches(&query))
-            .collect();
+        if self
+            .filter
+            .as_ref()
+            .is_none_or(|filter| filter.query != query)
+        {
+            self.filter = Some(Filter::build(&self.pages, &query));
+        }
+        let visible = self.filter.as_ref().map(Filter::visible).unwrap_or_default();
         // 搜索把当前页过滤掉时先显示第一个匹配页，选择本身留着，清空搜索就回来。
         let selected = if visible.contains(&self.selected) {
             Some(self.selected)
         } else {
             visible.first().copied()
         };
+        if let Some(ix) = selected {
+            self.ensure_page_resources(ix, window, cx);
+        }
+        if !self.focused_once {
+            self.focused_once = true;
+            let focus = self.panel_focus.clone();
+            window.on_next_frame(move |window, cx| window.focus(&focus, cx));
+        }
+        let filter = self.filter.as_ref().expect("filter just built");
         h_flex()
+            .id("settings-panel")
+            .track_focus(&self.panel_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_panel_key(event, window, cx);
+            }))
             .size_full()
             .text_size(px(13.))
             .text_color(p.label)
             .child(self.sidebar(&visible, selected, &p, cx))
-            .child(self.content(selected, &query, &p, window, cx))
+            .child(self.content(selected, filter, &p, window, cx))
     }
 }
 
@@ -1490,7 +1662,7 @@ fn draft_choice(
     let reader = draft.clone();
     let writer = draft.clone();
     Field::Dropdown {
-        options,
+        options: Rc::new(move |_| options.clone()),
         scrollable: false,
         read: Rc::new(move |cx| get(reader.read(cx)).into()),
         write: Rc::new(move |v, cx| {
@@ -1539,7 +1711,9 @@ fn restore_layout(d: &mut Config, style: ToastStyle) {
         ToastPosition::TopRight
     };
 }
-fn banner_page(center: &Entity<Config>, palette: &[Entity<ColorPickerState>]) -> Page {
+type PickerSlot = Rc<RefCell<Option<Entity<ColorPickerState>>>>;
+
+fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
     let mut skin = Group::new()
         .title("横幅样式")
         .footer("配色按明暗模式分别保存。可在外观页切换明暗模式。")
@@ -1609,11 +1783,14 @@ fn banner_page(center: &Entity<Config>, palette: &[Entity<ColorPickerState>]) ->
         .into_iter()
         .enumerate()
     {
-        let picker = palette[index].clone();
+        let slot = palette[index].clone();
         let draft = center.clone();
         skin = skin.row(Row::new(
             title,
             Field::Element(Rc::new(move |window, cx| {
+                let Some(picker) = slot.borrow().clone() else {
+                    return div().into_any_element();
+                };
                 let style = BannerStyle::resolve(&draft.read(cx).toast, cx.theme());
                 let mut color = [style.background, style.ink, style.secondary, style.accent][index];
                 if index == 0 {
@@ -1721,11 +1898,9 @@ fn banner_page(center: &Entity<Config>, palette: &[Entity<ColorPickerState>]) ->
 
 fn appearance_page(
     center: &Entity<NotificationCenter>,
-    font_names: &[String],
-    color_pickers: &[Entity<ColorPickerState>],
-    cx: &App,
+    font_names: Rc<RefCell<Option<Rc<Vec<String>>>>>,
+    color_pickers: &[PickerSlot],
 ) -> Page {
-    let current_font = center.read(cx).config.theme.font_family.clone();
     let mut page = Page::new("外观", IconName::Palette, (0xD08CFF, 0x8E3BD9)).group(
         Group::new()
             .title("主题")
@@ -1748,7 +1923,7 @@ fn appearance_page(
             .row(
                 Row::new(
                     "字体",
-                    font_family_field(center, font_names, current_font.as_deref()),
+                    font_family_field(center, font_names),
                 )
                 .description("从本机已安装的字体里选。跟随默认用组件库的字体")
                 .keywords(["字体", "font"]),
@@ -1791,8 +1966,8 @@ fn appearance_page(
     let mut colors = Group::new()
         .title("配色")
         .footer("不选则沿用组件库默认。每一项的「默认」只清掉这一项。");
-    for (field, picker) in COLOR_FIELDS.iter().zip(color_pickers.iter()) {
-        colors = colors.row(color_item(center, field, picker));
+    for (field, slot) in COLOR_FIELDS.iter().zip(color_pickers.iter()) {
+        colors = colors.row(color_item(center, field, slot.clone()));
     }
     page = page.group(colors);
 
@@ -1800,7 +1975,8 @@ fn appearance_page(
 }
 
 /// 脚本工坊那一页。
-fn workshop_page(workshop: &Entity<crate::workshop_view::WorkshopState>) -> Page {
+fn workshop_page(slot: &Rc<RefCell<Option<Entity<crate::workshop_view::WorkshopState>>>>) -> Page {
+    let slot = slot.clone();
     Page::new("脚本", IconName::Code, (0xFFB65C, 0xF08C00)).group(
         Group::new()
             .title("脚本工坊")
@@ -1808,9 +1984,11 @@ fn workshop_page(workshop: &Entity<crate::workshop_view::WorkshopState>) -> Page
                 "脚本是本机文件（MacDesktopNotify/scripts）。在这里写、跑一遍、存回去；跑的时候推不了通知，只看日志与返回值",
             )
             .row(
-                Row::element({
-                    let workshop = workshop.clone();
-                    move |_, cx| crate::workshop_view::render(&workshop, cx).into_any_element()
+                Row::element(move |_, cx| {
+                    let Some(workshop) = slot.borrow().clone() else {
+                        return div().into_any_element();
+                    };
+                    crate::workshop_view::render(&workshop, cx).into_any_element()
                 })
                 .keywords(["脚本", "script", "工坊"]),
             ),
@@ -1951,7 +2129,7 @@ impl Render for TrialBanner {
             allow_tap: false,
             stack_count: 0,
             full_text: style.omitted(&self.sample, &d.toast),
-            opacity: 0.24 + 0.76 * t,
+            opacity: crate::toast::enter_opacity(t),
         }
         .render(cx);
         let pad = px(d.toast.shadow_pad);
@@ -2228,7 +2406,7 @@ fn dropdown_field(
     let reader = center.clone();
     let writer = center.clone();
     Field::Dropdown {
-        options,
+        options: Rc::new(move |_| options.clone()),
         scrollable: false,
         read: Rc::new(move |cx: &App| SharedString::from(get(&reader.read(cx).config))),
         write: Rc::new(move |value: SharedString, cx: &mut App| {
@@ -2280,15 +2458,30 @@ fn theme_number_field(
     }
 }
 
+/// 字体下拉：本机字体列表第一次渲染这一行时才枚举，按当前配置补上缺失的已存字体。
 fn font_family_field(
     center: &Entity<NotificationCenter>,
-    font_names: &[String],
-    current: Option<&str>,
+    font_names: Rc<RefCell<Option<Rc<Vec<String>>>>>,
 ) -> Field {
     let reader = center.clone();
+    let options_reader = center.clone();
     let writer = center.clone();
     Field::Dropdown {
-        options: font_menu_options(font_names, current),
+        options: Rc::new(move |cx: &App| {
+            let names = {
+                let cached = font_names.borrow().clone();
+                match cached {
+                    Some(names) => names,
+                    None => {
+                        let names = Rc::new(cx.text_system().all_font_names());
+                        *font_names.borrow_mut() = Some(names.clone());
+                        names
+                    }
+                }
+            };
+            let current = options_reader.read(cx).config.theme.font_family.clone();
+            font_menu_options(&names, current.as_deref())
+        }),
         scrollable: true,
         read: Rc::new(move |cx: &App| {
             SharedString::from(
@@ -2320,15 +2513,17 @@ fn font_family_field(
 fn color_item(
     center: &Entity<NotificationCenter>,
     field: &ColorField,
-    picker: &Entity<ColorPickerState>,
+    picker: PickerSlot,
 ) -> Row {
     let title = SharedString::from(field.title);
     let get = field.get;
     let set = field.set;
-    let picker_render = picker.clone();
     let center_dirty = center.clone();
     let render_title = title.clone();
     let render: RenderFn = Rc::new(move |_window, cx| {
+        let Some(picker_render) = picker.borrow().clone() else {
+            return div().into_any_element();
+        };
         let dirty = get(&center_dirty.read(cx).config.theme.colors).is_some();
         let picker_click = picker_render.clone();
         let center_click = center_dirty.clone();
@@ -2853,7 +3048,8 @@ mod tests {
                 .iter()
                 .position(|field| field.title == "主色")
                 .unwrap()]
-            .clone();
+            .clone()
+            .expect("进入外观页后色盘才懒建，此时应已存在");
             picker.update(cx, |state, cx| {
                 state.select_color(hsla(0., 1., 0.5, 1.), window, cx);
             });
@@ -2946,6 +3142,182 @@ mod tests {
             assert_eq!(center.read(cx).config.toast.style, ToastStyle::Windows11);
             assert_eq!(center.read(cx).config.position, ToastPosition::BottomRight);
             assert!(center.read(cx).history().is_empty());
+        });
+    }
+
+    /// 打开面板不预建字体菜单、色盘和工作坊；进入对应页面才初始化。
+    #[gpui_kit::test]
+    fn heavy_page_resources_initialize_lazily(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_center, handle, view) =
+            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            view.read_with(cx, |view, _| {
+                assert!(view.font_names.borrow().is_none(), "打开面板不枚举本机字体");
+                assert!(view.color_pickers.iter().all(Option::is_none));
+                assert!(view.palette_slots.iter().all(|slot| slot.borrow().is_none()));
+                assert!(view.workshop_slot.borrow().is_none());
+            });
+
+            view.update(cx, |view, cx| view.select_page(2, cx));
+            window.render_frame(cx);
+            view.read_with(cx, |view, _| {
+                assert!(view.palette_slots.iter().all(|slot| slot.borrow().is_some()));
+                assert!(view.color_pickers.iter().all(Option::is_none), "外观色盘还没建");
+                assert!(view.font_names.borrow().is_none(), "字体列表还没枚举");
+                assert!(view.workshop_slot.borrow().is_none());
+            });
+
+            view.update(cx, |view, cx| view.select_page(APPEARANCE_PAGE_IX, cx));
+            window.render_frame(cx);
+            view.read_with(cx, |view, _| {
+                assert!(view.color_pickers.iter().all(Option::is_some));
+                assert!(view.font_names.borrow().is_some(), "进外观页才枚举字体");
+                assert!(view.workshop_slot.borrow().is_none());
+            });
+
+            view.update(cx, |view, cx| view.select_page(5, cx));
+            window.render_frame(cx);
+            view.read_with(cx, |view, _| {
+                assert!(view.workshop_slot.borrow().is_some());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// 搜索过滤不改写原选择；清空查询回到原页，过滤结果按查询值缓存。
+    #[gpui_kit::test]
+    fn clearing_search_returns_to_the_selected_page(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let (_center, handle, view) =
+            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.select_page(2, cx));
+            window.render_frame(cx);
+            view.update(cx, |view, cx| {
+                view.query
+                    .update(cx, |query, cx| query.set_value("字体", window, cx));
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.filter.as_ref().unwrap().query, "字体");
+                assert_eq!(view.filter.as_ref().unwrap().visible(), vec![APPEARANCE_PAGE_IX]);
+                assert_eq!(view.selected, 2, "过滤只影响显示，不改写选择");
+            });
+            let nav = |window: &mut Window| window.find_all_by_role(Role::TreeItem).len();
+            assert_eq!(nav(window), 1);
+            view.update(cx, |view, cx| {
+                view.query.update(cx, |query, cx| query.clean(window, cx));
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.filter.as_ref().unwrap().query, "");
+                assert_eq!(view.filter.as_ref().unwrap().visible().len(), 6);
+                assert_eq!(view.selected, 2, "清空搜索回到原来的横幅页");
+            });
+            assert_eq!(nav(window), 6);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// ⌘F 把焦点交给搜索框；Esc 清空查询并恢复所有页。
+    #[gpui_kit::test]
+    fn cmd_f_focuses_search_and_escape_clears_it(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let (_center, handle, view) =
+            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle, "cmd-f");
+        for key in ["f", "o", "n", "t"] {
+            cx.simulate_keystrokes(handle, key);
+        }
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).query.read(cx).value(), "font");
+            assert_eq!(window.find_all_by_role(Role::TreeItem).len(), 1);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, "escape");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).query.read(cx).value(), "", "Esc 清空搜索");
+            assert_eq!(window.find_all_by_role(Role::TreeItem).len(), 6);
+        })
+        .unwrap();
+    }
+
+    /// 应用横幅草稿只合并位置与横幅字段，不覆盖编辑期间在别的页做的修改。
+    #[gpui_kit::test]
+    fn banner_apply_preserves_cross_page_edits(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (center, handle, view) =
+            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.select_page(2, cx);
+                view.draft.update(cx, |d, cx| {
+                    choose_style(d, ToastStyle::Windows11);
+                    cx.notify();
+                });
+            });
+            window.render_frame(cx);
+            // 编辑横幅草稿期间，另一页改了主题明暗。
+            center.update(cx, |center, cx| {
+                let mut config = center.config.clone();
+                config.theme.mode = ThemeAppearance::Dark;
+                center.set_config(config, cx);
+            });
+            window.render_frame(cx);
+            window.click("toast-apply", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let config = &center.read(cx).config;
+            assert_eq!(config.toast.style, ToastStyle::Windows11, "横幅草稿生效");
+            assert_eq!(config.theme.mode, ThemeAppearance::Dark, "别页的修改不被旧草稿覆盖");
+        });
+    }
+
+    /// 连续拖色只落最后一个值。
+    #[gpui_kit::test]
+    fn rapid_color_changes_keep_the_last_value(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (center, handle, view) =
+            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.select_page(APPEARANCE_PAGE_IX, cx));
+            window.render_frame(cx);
+            let picker = view.read(cx).color_pickers[COLOR_FIELDS
+                .iter()
+                .position(|field| field.title == "主色")
+                .unwrap()]
+            .clone()
+            .unwrap();
+            picker.update(cx, |state, cx| {
+                state.select_color(hsla(0., 1., 0.5, 1.), window, cx);
+                state.select_color(hsla(1. / 3., 1., 0.5, 1.), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                center.read(cx).config.theme.colors.primary.as_deref(),
+                Some("#00FF00"),
+                "同一帧的中间色不覆盖最后一个值"
+            );
         });
     }
 
