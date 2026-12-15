@@ -6,10 +6,9 @@
 //! 状态迁移。
 //!
 //! 三条与早先实现不同的语义（都写在这里，免得当成 bug）：
-//! 1. 悬停暂停作用于**整叠**卡片（鼠标在横幅窗口内即暂停），不是单张。
+//! 1. 鼠标悬停在卡片堆上时，暂停整叠倒计时。
 //!    悬停只暂停寿命，不把层叠拉开成一列：收起时后面的卡片只上移一条 peek；
-//! 2. 卡片本体被点击 = 已读 + 关闭（组件库的 `on_click` 语义），没有
-//!    「只标已读不关闭」的中间态；
+//! 2. 点击横幅正文打开链接并标为已读，横幅另有收起并标为未读的入口；
 //! 3. 脚本在 QuickJS 里跑，不堵 actor：推送先落地，回填和按钮钩子在后台完成。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,11 +19,9 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::{
-    assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Theme, ThemeMode, WindowExt, h_flex,
+        ActiveTheme as _, Theme, ThemeMode, h_flex,
         input::{InputEvent, InputState},
-        notification::Notification,
         v_flex,
     },
     *,
@@ -35,7 +32,7 @@ use uuid::Uuid;
 use crate::ack_store::{self, AckStore, NotificationAck};
 use crate::card::{
     CommentEntry, action_buttons_row, action_row_count, action_row_width, group_silence_button,
-    island_view, later_button, retry_button, toast_card_height, toast_copy,
+    later_button, retry_button, toast_card_height, toast_copy,
 };
 use crate::config::{Config, SystemNotificationMode, ThemeAppearance, ThemeSettings};
 use crate::dwell::{DwellPolicy, DwellTiming};
@@ -48,10 +45,7 @@ use crate::script::{self, ScriptEngine, ScriptHost, ScriptOutput};
 use crate::toast::{ToastRoot, primary_visible_bounds, toast_window_bounds, toast_window_options};
 use crate::url_ingress::parse_ack;
 
-/// 横幅 toast 的 `NotificationId` 类型标签；与 `ElementId::Uuid` 组合成唯一键。
-pub struct ToastKind;
-
-/// 寿命时钟步长。倒计时精度对用户不可见（横幅不画进度条），250ms 足够。
+/// 寿命与调度检查步长。横幅用当前截止时间绘制倒计时。
 const TICK: Duration = Duration::from_millis(250);
 
 /// 横幅窗口几何的运行时值在 `settings.json` 的 `toast` 里。这里只留
@@ -59,18 +53,8 @@ const TICK: Duration = Duration::from_millis(250);
 /// 层数和一条 peek。后两者必须和组件库的 Sonner 折叠栈一致，配成别的
 /// 数窗口和卡片会对不齐。
 pub const TOAST_HIDDEN_H: f32 = 2.0;
-/// 层叠时露出来的层数，与 `ToastMotion::sonner` 的 `collapsed_visible` 一致。
-const LAYERED_VISIBLE: usize = 3;
-/// 组件一帧要排版的卡数。折叠堆本来就只露 `LAYERED_VISIBLE` 张，
-/// 再多的卡只占着队尾。组件的 `max_items` 取「保留最后 N 条」，
-/// 所以 N = 可见层数时，画出来的那一堆与之前一模一样。
-///
-/// 之前这里是 `usize::MAX`：每一帧都要给**全部**在屏的卡建元素、排文本、
-/// 测高度，测完还要 `refresh_windows()` 重来一遍——推送一多就是平方级的
-/// 代价（实测 300 张时单次推送要 ~800ms，界面变成幻灯片）。历史与
-/// `live` 队列不受这个数限制：卡片照样留在历史里，只是超过可见层数的
-/// 那几张不占渲染预算。
-const VISIBLE_STACK: usize = LAYERED_VISIBLE;
+/// 折叠堆最多可见的层数。
+pub(crate) const VISIBLE_STACK: usize = 3;
 /// 层与层之间露出的一条，与 Sonner `collapsed_peek` 一致。
 const STACK_PEEK: f32 = 14.0;
 /// 收起后窗口先保持原高度。一格弹簧大约 500ms 落定，这里多留一点，
@@ -93,13 +77,13 @@ struct LayeredHeight {
 }
 
 /// 可见层叠的高度。最新一张 rank 0，更旧的往下错一条 peek。
-/// rank ≥ `LAYERED_VISIBLE` 的卡完全藏住，不计入。
+/// rank ≥ `VISIBLE_STACK` 的卡完全藏住，不计入。
 fn layered_stack_extent(card_heights: &[f32]) -> f32 {
     let count = card_heights.len();
     let mut extent = 0.0_f32;
     for (index, height) in card_heights.iter().copied().enumerate() {
         let rank = count - 1 - index;
-        if rank >= LAYERED_VISIBLE {
+        if rank >= VISIBLE_STACK {
             continue;
         }
         extent = extent.max(STACK_PEEK * rank as f32 + height);
@@ -174,7 +158,9 @@ fn resolve_layered_height(
 /// 一张活卡：消息 + 寿命簿记（Swift `Presentation`）。
 #[derive(Clone, Debug)]
 pub struct LiveCard {
+    is_ask: bool,
     pub item: CardPayload,
+    pub(crate) view: Entity<crate::toast::BannerView>,
     pub policy: DwellPolicy,
     /// 暂停时冻结的剩余预算；None = 阻塞（critical）。
     pub remaining: Option<Duration>,
@@ -193,9 +179,38 @@ pub struct LiveCard {
 struct CommentDraft {
     card: Uuid,
     action: usize,
+    expected: NotificationAction,
     /// 用户在下拉列表里挑的那一项。随批注一起送出去。
     option: Option<ActionOption>,
     input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+impl LiveCard {
+    fn refresh_view(&self, cx: &mut App) {
+        self.view.update(cx, |view, cx| {
+            view.set_item(&self.item);
+            cx.notify();
+        });
+    }
+
+    fn pause_countdown(&mut self, now: Instant) {
+        if let Some(deadline) = self.deadline.take() {
+            self.remaining = Some(
+                deadline
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(100)),
+            );
+        }
+    }
+
+    fn countdown(&self) -> (Option<Instant>, Option<Duration>) {
+        if self.hold_until.is_some() {
+            (None, None)
+        } else {
+            (self.deadline, self.remaining)
+        }
+    }
 }
 
 /// `/v1/ask` 的等待结局（HTTP 应答体与 WS `askResult` 帧共用一套形状）。
@@ -357,6 +372,7 @@ pub struct StatusSnapshot {
 /// 设置文件落盘的状态。设置面板用它显示「已保存 / 保存失败」。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ConfigSaveState {
+    Saving,
     /// 还没改过设置，或改动还在防抖窗口里。
     #[default]
     Idle,
@@ -526,6 +542,10 @@ pub struct NotificationCenter {
     ack_store: AckStore,
     live: Vec<LiveCard>,
     stack_hovered: bool,
+    pub(crate) expanded_stack: bool,
+    pub(crate) pending_toasts: HashSet<Uuid>,
+    pub(crate) toast_menu: Option<Uuid>,
+    capture_active: bool,
     silenced_until: Option<Instant>,
     /// 按组的静默租约。运行时状态，进程退出即消失，不进 settings.json。
     group_silence: BTreeMap<String, Instant>,
@@ -533,6 +553,7 @@ pub struct NotificationCenter {
     /// 横幅窗口（Root 包着 `ToastRoot`，所以这里只拿 Any 句柄）。
     toast_window: Option<AnyWindowHandle>,
     toast_height: Option<f32>,
+    measured_toast: Option<(Uuid, f32)>,
     /// 收缩先按住更高的一档，到点再把窗口收短。
     toast_shrink: Option<ShrinkHold>,
     /// 哪张卡的哪个下拉菜单正开着。开着时横幅窗口要长高，菜单才不会被裁掉。
@@ -596,11 +617,16 @@ impl NotificationCenter {
             ack_store: AckStore::new(AckStore::default_dir()),
             live: Vec::new(),
             stack_hovered: false,
+            expanded_stack: false,
+            pending_toasts: HashSet::new(),
+            toast_menu: None,
+            capture_active: false,
             silenced_until: None,
             group_silence: BTreeMap::new(),
             timing,
             toast_window: None,
             toast_height: None,
+            measured_toast: None,
             toast_shrink: None,
             option_menu_open: None,
             hub,
@@ -653,6 +679,10 @@ impl NotificationCenter {
             || self.quiet_hours_active()
     }
 
+    pub fn is_manually_silenced(&self, now: Instant) -> bool {
+        self.config.silenced || self.silenced_until.is_some_and(|until| until > now)
+    }
+
     /// 现在是不是在定时静默窗口里。钟点取本地时间——用户说的是「晚上十点」，
     /// 不是 UTC 的晚上十点。
     pub fn quiet_hours_active(&self) -> bool {
@@ -661,10 +691,7 @@ impl NotificationCenter {
             .contains(crate::timefmt::local_minute_of_day())
     }
 
-    /// 这条卡上屏前要不要脱敏：设置开着，且此刻有屏幕在被录制 / 共享。
-    ///
-    /// 只在**上屏那一刻**判定——已经在屏上的卡不追溯改写（重推会重播入场
-    /// 动画，录屏的人反而会看到内容闪一下）。
+    /// 设置开启时，录制或共享期间的横幅用脱敏副本绘制。
     pub fn redact_for_capture(&self) -> bool {
         self.config.privacy.redact_when_captured && crate::platform::screen_is_captured()
     }
@@ -735,7 +762,10 @@ impl NotificationCenter {
         self.timing = self.config.dwell_timing();
         // 主题：先跟系统（或切到固定明暗），再把配置盖上去。
         refresh_appearance(&self.config, None, cx);
-        if previous.position != self.config.position {
+        if previous.position != self.config.position
+            || previous.toast.width != self.config.toast.width
+            || previous.toast.margin != self.config.toast.margin
+        {
             // gpui 不能编程移动窗口：位置变了只能关掉旧的开个新的。
             self.rebuild_toast_window(cx);
         } else {
@@ -759,36 +789,49 @@ impl NotificationCenter {
         std::mem::take(&mut self.history_window_dirty)
     }
 
-    /// 位置变了：关掉旧横幅窗口，按新位置开一个新的，卡片重新推一遍。
+    /// 位置变了：关掉旧横幅窗口，按新位置开一个新的。
+    ///
+    /// 开窗不能在 actor 的 update 里做：`open_window` 会同步画一帧，
+    /// `ToastRoot::render` 要读 actor——读一个正在被更新的实体会 panic。
+    /// 所以这里只摘掉旧窗口，关旧窗、开新窗、挂接都推到本轮 effect 之后，
+    /// 那时 actor 已经归还。中间这段时间 `toast_window` 是空的：同一轮里
+    /// 到达的投递靠 `attach_toast_window` 重新贴合，不会漏。
     fn rebuild_toast_window(&mut self, cx: &mut Context<Self>) {
-        if let Some(window) = self.toast_window.take() {
-            let _ = window.update(cx, |_, window, _| window.remove_window());
-        }
-        let bounds = toast_window_bounds(
-            self.config.position,
-            primary_visible_bounds(cx),
-            &self.config.toast,
-        );
+        let old = self.toast_window.take();
+        self.toast_height = None;
+        self.measured_toast = None;
+        self.toast_shrink = None;
+        self.stack_hovered = false;
+        let position = self.config.position;
+        let toast = self.config.toast.clone();
         let weak = cx.weak_entity();
-        let (handle, _) =
-            gpui_kit::open_window(toast_window_options(bounds), cx, move |window, cx| {
-                cx.new(|cx| ToastRoot::new(weak, window, cx))
-            })
-            .expect("failed to open toast window");
-        self.toast_window = Some(handle);
-        // 新窗口是空的：屏上的卡要重新推一遍。
-        for card in self.live.clone() {
-            self.push_toast(&card.item, cx);
-        }
-        self.fit_toast_window(cx);
+        let weak_for_view = weak.clone();
+        cx.defer(move |cx| {
+            if let Some(old) = old {
+                let _ = old.update(cx, |_, window, _| window.remove_window());
+            }
+            let bounds = toast_window_bounds(position, primary_visible_bounds(cx), &toast);
+            let (handle, _) =
+                gpui_kit::open_window(toast_window_options(bounds), cx, move |window, cx| {
+                    cx.new(|cx| ToastRoot::new(weak_for_view, window, cx))
+                })
+                .expect("failed to open toast window");
+            let _ = weak.update(cx, |center, cx| center.attach_toast_window(handle, cx));
+        });
     }
 
     /// 防抖落盘：连着改几个设置只写一次文件。
+    pub(crate) fn retry_config_save(&mut self, cx: &mut Context<Self>) {
+        self.schedule_config_save(cx);
+    }
+
     fn schedule_config_save(&mut self, cx: &mut Context<Self>) {
         if self.config_save_pending {
             return;
         }
         self.config_save_pending = true;
+        self.config_save_state = ConfigSaveState::Saving;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
@@ -812,7 +855,8 @@ impl NotificationCenter {
 
     /// 层叠堆要占的窗口高度。空栈是隐藏线。有卡时只算露出来的三层：
     /// 最新的一张在最上面，更旧的往下错一条 peek，第四张起完全藏住，不把窗口撑高。
-    /// 再加上沿圆角留白和阴影垫，并且不超过屏幕可见高度。
+    /// 窗口顶到可见区边缘，所以先留卡片离边的 margin，再留圆角 clearance 和
+    /// 阴影垫，并且不超过屏幕可见高度。
     fn fitted_toast_height(
         card_heights: &[f32],
         screen_height: f32,
@@ -824,43 +868,50 @@ impl NotificationCenter {
         }
         let stack = layered_stack_extent(card_heights);
         let limit = screen_height.max(TOAST_HIDDEN_H);
-        (stack + toast.corner_clearance(radius_lg) + toast.shadow_pad).min(limit)
+        (stack + toast.margin + toast.corner_clearance(radius_lg) + toast.shadow_pad).min(limit)
     }
 
-    /// 只有顶部 `VISIBLE_STACK` 张参与窗口高度计算：更旧的卡完全藏住，
-    /// 算它们的高度是白算的 O(n)。
-    ///
-    /// 切片取的是**队尾**，`layered_stack_extent` 里的 rank = count-1-index
-    /// 在切片前后算出来是同一个值，可见堆的高度不受影响。
+    /// 背后的卡只露叠层边缘，每层和最前面那张等高。
     fn pending_card_heights(&self) -> Vec<f32> {
-        let start = self.live.len().saturating_sub(VISIBLE_STACK);
+        let Some(card) = self.live.last() else {
+            return Vec::new();
+        };
+        let commenting = self
+            .comment
+            .as_ref()
+            .is_some_and(|draft| draft.card == card.item.id);
         let row_width = action_row_width(self.config.toast.width);
-        self.live[start..]
-            .iter()
-            .map(|card| {
-                let commenting = self
-                    .comment
-                    .as_ref()
-                    .is_some_and(|draft| draft.card == card.item.id);
-                // 批注草稿开着时动作按钮让位给输入行。
-                let action_rows = if commenting {
-                    0
-                } else {
-                    action_row_count(&card.item.actions, row_width)
-                };
-                // 「稍后」「静音此组」「重试」并排在 content 槽的最后一行。
-                let system_row = card.item.urgency == Urgency::Critical
-                    || card.item.grouping_key().is_some()
-                    || card.item.retry_of.is_some();
-                toast_card_height(
-                    &toast_copy(&card.item, self.config.toast.body_max_lines),
-                    action_rows,
-                    commenting,
-                    card.item.island.is_some(),
-                    system_row,
-                )
-            })
-            .collect()
+        let action_rows = action_row_count(&card.item.actions, row_width);
+        let system_rows = usize::from(card.item.retry_of.is_some());
+        let copy = toast_copy(&card.item);
+        let extra = if self.live.len() > 1
+            || crate::card::body_overflows(&copy.body, row_width, self.config.toast.body_max_lines)
+        {
+            28.
+        } else {
+            0.
+        };
+        let wait_status_height = if self.ask_has_ended(card.item.id) {
+            24.0
+        } else {
+            0.0
+        };
+        let skin = crate::card::BannerStyle::metrics(&self.config.toast);
+        let height = extra
+            + (skin.0 - 14.).max(0.) * 2.
+            + (skin.1 - 13.).max(0.) * (self.config.toast.body_max_lines + 4) as f32 * 1.6
+            + if self.toast_menu.is_some() { 74. } else { 0. }
+            + wait_status_height
+            + toast_card_height(
+                &copy,
+                self.config.toast.width,
+                self.config.toast.body_max_lines,
+                action_rows,
+                commenting,
+                card.item.island.is_some(),
+                system_rows,
+            );
+        vec![height; self.live.len().min(VISIBLE_STACK)]
     }
 
     pub fn comment_input_for(&self, card: Uuid) -> Option<Entity<InputState>> {
@@ -952,7 +1003,7 @@ impl NotificationCenter {
             Command::Snooze(id) => self.snooze(id, cx),
             Command::RetryAction(id) => self.retry_action(id, cx),
             Command::ToggleSilence => {
-                if self.is_silenced(cx.background_executor().now()) {
+                if self.is_manually_silenced(cx.background_executor().now()) {
                     self.set_silence(None, cx);
                 } else {
                     self.set_silence(Some(60.0), cx);
@@ -981,11 +1032,9 @@ impl NotificationCenter {
     pub fn attach_toast_window(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.toast_window = Some(window);
         self.toast_height = None;
+        self.measured_toast = None;
         self.toast_shrink = None;
-        // 启动前就已在 live 里的卡（窗口开得晚）补推一次。
-        for card in self.live.clone() {
-            self.push_toast(&card.item, cx);
-        }
+        self.stack_hovered = false;
         self.fit_toast_window(cx);
     }
 
@@ -1035,12 +1084,7 @@ impl NotificationCenter {
             self.after_history_change(cx);
             PushOutcome::Withheld
         } else {
-            // 上屏的是脱敏后的副本：历史里留原文，屏幕上不漏。
-            let mut shown = item.clone();
-            if self.redact_for_capture() {
-                redact(&mut shown);
-            }
-            self.present(shown, cx);
+            self.present(item.clone(), cx);
             self.after_history_change(cx);
             PushOutcome::Displayed
         };
@@ -1074,6 +1118,9 @@ impl NotificationCenter {
         if self.deliver(item, cx) == PushOutcome::Withheld {
             self.answer(id, sink, &AskOutcome::Withheld);
             return;
+        }
+        if let Some(card) = self.live.iter_mut().find(|card| card.item.id == id) {
+            card.is_ask = true;
         }
         let deadline = cx.background_executor().now() + wait;
         self.waiters
@@ -1292,43 +1339,23 @@ impl NotificationCenter {
             .map(|card| card.id)
             .collect();
         self.delete_entries(&diagnostics, false, cx);
-        self.dispatch_action(id, decision, cx);
+        self.dispatch_action(id, decision, true, cx);
     }
 
-    /// 同一张卡换内容。还在屏上的话寿命按新字段重算，横幅拆掉再挂。
+    /// 同一张卡换内容，横幅在原来的位置按新字段重算寿命。
     fn rewrite(&mut self, item: CardPayload, cx: &mut Context<Self>) {
         let id = item.id;
-        let live = self.live.iter().any(|card| card.item.id == id);
-        if live {
+        if let Some(index) = self.live.iter().position(|card| card.item.id == id) {
             let policy = self.resolve_policy(&item);
             let now = cx.background_executor().now();
-            let has_actions = !item.actions.is_empty();
-            let mut index = None;
-            if let Some(position) = self.live.iter().position(|card| card.item.id == id) {
-                index = Some(position);
-                let card = &mut self.live[position];
-                card.policy = policy;
-                card.remaining = policy.budget;
-                card.deadline = None;
-                card.hold_until = policy
-                    .hold_release_after
-                    .filter(|_| has_actions)
-                    .map(|duration| now + duration);
-                card.age_out_at = policy.age_out_after.map(|duration| now + duration);
-                card.item = item.clone();
-            }
-            self.remove_toast(id, cx);
-            // 组件的 push 总是插到队尾（= 最新），单独重推一张会把旧卡
-            // 顶到堆顶。所以从它开始把后面的一段按时间顺序重推一遍，
-            // 顺序才回来。代价是这一段的入场动画重放一次。
-            //
-            // 已经不在可见堆里的卡不用重推：它本来就不在屏上，重推反而
-            // 让它冒到最上面（组件只画最新 `VISIBLE_STACK` 张）。
-            if let Some(index) = index
-                && index >= self.live.len().saturating_sub(VISIBLE_STACK)
-            {
-                self.repush_from(index, cx);
-            }
+            let card = &mut self.live[index];
+            card.policy = policy;
+            card.remaining = policy.budget;
+            card.deadline = None;
+            card.hold_until = policy.hold_release_after.map(|duration| now + duration);
+            card.age_out_at = policy.age_out_after.map(|duration| now + duration);
+            card.item = item.clone();
+            card.refresh_view(cx);
             self.fit_toast_window(cx);
             self.start_ticker(cx);
         }
@@ -1344,16 +1371,7 @@ impl NotificationCenter {
         let index = self.live.iter().position(|card| card.item.id == id);
         if let Some(index) = index {
             patch.apply(&mut self.live[index].item);
-            if patch.needs_repush() {
-                self.remove_toast(id, cx);
-                // 组件的 push 永远插到队尾：只重推这一张会把顺序弄乱，从它开始
-                // 按时间顺序重推。已经在可见堆之外的卡不重推。
-                if index >= self.live.len().saturating_sub(VISIBLE_STACK) {
-                    self.repush_from(index, cx);
-                }
-            } else {
-                self.refresh_toast_window(cx);
-            }
+            self.live[index].refresh_view(cx);
             self.fit_toast_window(cx);
         }
         let mut touched = index.is_some();
@@ -1377,9 +1395,7 @@ impl NotificationCenter {
 
     /// 原地改这一组**最新的一张在屏卡**，历史里的同一条一并改。返回有没有改到。
     ///
-    /// 寿命不动：进度条刷新十次也不该把倒计时重置回满。改标题/正文要摘掉重推
-    /// （组件的标题与正文是推入时定死的），其余字段画在 content 闭包里，刷一下
-    /// 窗口就够——入场动画不重播。
+    /// 原地更新，不重置寿命，也不重播入场动画。
     fn update_live(&mut self, group: &str, patch: LivePatch, cx: &mut Context<Self>) -> bool {
         let Some(index) = self
             .live
@@ -1390,18 +1406,9 @@ impl NotificationCenter {
         };
         let id = self.live[index].item.id;
         patch.apply(&mut self.live[index].item);
+        self.live[index].refresh_view(cx);
         if let Some(stored) = self.log.get_mut(id) {
             patch.apply(stored);
-        }
-        if patch.needs_repush() {
-            self.remove_toast(id, cx);
-            // 组件的 push 永远插到队尾：只重推这一张会把顺序弄乱，从它开始按
-            // 时间顺序重推。已经在可见堆之外的卡不重推——它本来就不在屏上。
-            if index >= self.live.len().saturating_sub(VISIBLE_STACK) {
-                self.repush_from(index, cx);
-            }
-        } else {
-            self.refresh_toast_window(cx);
         }
         self.fit_toast_window(cx);
         self.hub.send(
@@ -1466,104 +1473,111 @@ impl NotificationCenter {
         let policy = self.resolve_policy(&item);
         let now = cx.background_executor().now();
         let has_actions = !item.actions.is_empty();
-        self.live.push(LiveCard {
-            item: item.clone(),
-            policy,
-            remaining: policy.budget,
-            deadline: None,
-            hold_until: policy
-                .hold_release_after
-                .filter(|_| has_actions)
-                .map(|d| now + d),
-            age_out_at: policy.age_out_after.map(|d| now + d),
-            shown_at: now,
-            escalated: false,
+        if self.expanded_stack {
+            self.pending_toasts.insert(item.id);
+        }
+        let insert = self.live.last().map_or(0, |front| {
+            let interacting = self.toast_menu.is_some()
+                || self.stack_hovered
+                || self
+                    .comment
+                    .as_ref()
+                    .is_some_and(|draft| draft.card == front.item.id)
+                || self
+                    .option_menu_open
+                    .is_some_and(|(id, _)| id == front.item.id);
+            self.live.len() - usize::from(interacting && !self.expanded_stack)
         });
-        self.push_toast(&item, cx);
+        let weak = cx.weak_entity();
+        let view = cx.new(|_| crate::toast::BannerView::new(weak, &item));
+        self.live.insert(
+            insert,
+            LiveCard {
+                is_ask: false,
+                view,
+                item,
+                policy,
+                remaining: policy.budget,
+                deadline: None,
+                hold_until: policy
+                    .hold_release_after
+                    .filter(|_| has_actions)
+                    .map(|d| now + d),
+                age_out_at: policy.age_out_after.map(|d| now + d),
+                shown_at: now,
+                escalated: false,
+            },
+        );
         self.fit_toast_window(cx);
         self.start_ticker(cx);
     }
 
-    fn push_toast(&self, item: &CardPayload, cx: &mut Context<Self>) {
-        let Some(window) = self.toast_window else {
-            return;
-        };
-        let weak = cx.weak_entity();
-        let id = item.id;
-        let copy = toast_copy(item, self.config.toast.body_max_lines);
-        // 寿命由 actor 时钟退役。组件库的 autohide 到期会走 on_close，
-        // 那会被当成用户关闭并标已读。
-        let mut note = Notification::new()
-            .id1::<ToastKind>(ElementId::Uuid(id))
-            .autohide(false)
-            .title(copy.title);
-        if let Some(message) = copy.message {
-            note = note.message(message);
-        }
-        // 组件没有类型就不画图标、也不给正文留左边距。Low 没有类型，
-        // 挂一个灰铃铛占位——与 Normal 的蓝 i、critical 的红叉拉开层次。
-        note = match copy.kind {
-            Some(kind) => note.with_type(kind),
-            None => {
-                note.icon(Icon::new(IconName::Bell).text_color(Theme::global(cx).muted_foreground))
-            }
-        };
-        // 动作、状态行、批注输入和系统按钮都走 content 槽：组件的 action 槽
-        // 只收一个按钮，后面的动作只能藏进历史面板。闭包每帧现读 actor
-        // （见 `toast_content`），`refresh_toast_window` 就能原地刷新。
-        let has_content = !item.actions.is_empty()
-            || item.island.is_some()
-            || item.urgency == Urgency::Critical
-            || item.grouping_key().is_some()
-            || item.retry_of.is_some();
-        if has_content {
-            let center = weak.clone();
-            let snapshot = item.clone();
-            note = note.content(move |_, _, cx| {
-                let Some(actor) = center.upgrade() else {
-                    return div().into_any_element();
-                };
-                actor.read(cx).toast_content(id, &snapshot, &center, cx)
-            });
-        }
-        let note = note
-            .on_click({
-                let weak = weak.clone();
-                move |_, _, cx| {
-                    let _ = weak.update(cx, |center, cx| center.tap(id, cx));
-                }
-            })
-            .on_close(move |_, cx| {
-                let _ = weak.update(cx, |center, cx| center.toast_closed(id, cx));
-            });
-        let _ = window.update(cx, |_, window, cx| window.push_notification(note, cx));
-    }
-
-    /// 横幅卡片 content 槽里画的东西，自上而下：状态行与进度条（`island`）、
-    /// 全部动作按钮（批注草稿开着时让位给输入行）、系统按钮行（critical 的
-    /// 「稍后」、分组静音、诊断卡的「重试」）。每帧从 actor 现读，没有分组的
-    /// 卡片不挂静音按钮。
-    ///
-    /// `fallback` 是推卡时的快照。卡片退役后的退场动画还要画约 200ms，那时
-    /// actor 已经不认识它了——用快照把按钮画完这一段，卡片不会先瘪下去再消失。
-    /// 这期间点到按钮也没有副作用：执行时找不到条目就什么都不做。
-    fn toast_content(
+    pub(crate) fn management(
         &self,
-        id: Uuid,
-        fallback: &CardPayload,
+        item: &CardPayload,
         center: &WeakEntity<Self>,
         cx: &App,
     ) -> AnyElement {
-        let live = self.live.iter().find(|card| card.item.id == id);
-        let item = live.map_or(fallback, |card| &card.item);
+        let id = item.id;
+        let later = self
+            .live
+            .iter()
+            .find(|card| card.item.id == id)
+            .map_or(item.urgency == Urgency::Critical, |card| {
+                card.policy.budget.is_none() && item.urgency == Urgency::Critical
+            });
+        let group_key = item.grouping_key();
+        let now = cx.background_executor().now();
+        h_flex()
+            .gap_1()
+            .flex_wrap()
+            .child(crate::card::banner_control(id, center, true))
+            .children(
+                later.then(|| later_button(center, id, self.config.timing.critical_snooze_seconds)),
+            )
+            .children(
+                group_key.map(|key| {
+                    group_silence_button(center, id, key, self.is_group_silenced(key, now))
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 横幅正文下只保留状态、发送方动作、批注与失败重试。
+    pub(crate) fn toast_content(
+        &self,
+        item: &CardPayload,
+        center: &WeakEntity<Self>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let id = item.id;
+        let waiting_ended = self.ask_has_ended(id);
+        let has_system_row = item.retry_of.is_some();
+        if item.actions.is_empty() && item.island.is_none() && !has_system_row {
+            return None;
+        }
         let theme = cx.theme();
         let mut column = v_flex().gap_1();
-        if let Some(island) = &item.island {
-            column = column.child(island_view(island, theme));
+        if waiting_ended {
+            column = column.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("请求方已停止等待"),
+            );
         }
-        let commenting =
-            live.is_some() && self.comment.as_ref().is_some_and(|draft| draft.card == id);
-        if let Some(draft) = self.comment.as_ref().filter(|_| commenting) {
+        if let Some(island) = &item.island {
+            let style = crate::card::BannerStyle::resolve(&self.config.toast, theme);
+            column = column.child(crate::card::status_view(
+                island,
+                theme,
+                style.accent,
+                style.secondary,
+            ));
+        }
+        if let Some(draft) = self.comment.as_ref().filter(|draft| {
+            draft.card == id && !(waiting_ended && matches!(draft.expected.kind, ActionKind::Reply))
+        }) {
             column = column.child(CommentEntry {
                 card: id,
                 input: draft.input.clone(),
@@ -1578,54 +1592,62 @@ impl NotificationCenter {
             } else {
                 Anchor::TopRight
             };
-            column = column.child(action_buttons_row(center, id, &item.actions, anchor));
+            column = column.child(action_buttons_row(
+                center,
+                id,
+                &item.actions,
+                anchor,
+                waiting_ended,
+            ));
         }
-        let later = item.urgency == Urgency::Critical;
-        let group_key = item.grouping_key();
-        if later || group_key.is_some() || item.retry_of.is_some() {
-            let now = cx.background_executor().now();
-            let mut row = h_flex().flex_wrap().gap_1().mt_1();
-            if later {
-                row = row.child(later_button(center, id));
-            }
-            if let Some(key) = group_key {
-                let silenced = self.is_group_silenced(key, now);
-                row = row.child(group_silence_button(center, id, key, silenced));
-            }
-            if let Some(original) = item.retry_of {
-                row = row.child(retry_button(center, id, original));
-            }
-            column = column.child(row);
+        if let Some(original) = item.retry_of {
+            column = column.child(retry_button(center, id, original));
         }
-        column.into_any_element()
-    }
-
-    /// 从 `start` 开始把 `live` 里的卡按时间顺序重推一遍。
-    ///
-    /// 组件的 toast 管理器按插入顺序排队，`push` 永远插到队尾（= 最新）。
-    /// 摘掉一张再推，等于把它挪成最新——堆的顺序就错了。把从它开始的
-    /// 一段按时间顺序重推，顺序才回来。
-    fn repush_from(&self, start: usize, cx: &mut Context<Self>) {
-        for card in self.live[start..].iter() {
-            self.push_toast(&card.item, cx);
-        }
+        Some(column.into_any_element())
     }
 
     /// 退役：离开的只是对屏幕的占用，消息留在历史。
     /// `reason` 决定要不要标已读、WS 怎么说、以及等这张卡的人拿到什么。
     /// 决策（`Action`）自己会经 `announce_decision` 答复等待者，这里不重复。
     fn retire(&mut self, id: Uuid, reason: DismissReason, cx: &mut Context<Self>) {
+        self.retire_with_read_state(id, reason, false, cx);
+    }
+
+    fn retire_with_read_state(
+        &mut self,
+        id: Uuid,
+        reason: DismissReason,
+        mark_unread: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self.live.iter().position(|c| c.item.id == id) else {
             return;
         };
         self.live.remove(index);
+        self.pending_toasts.remove(&id);
+        if self.toast_menu == Some(id) {
+            self.toast_menu = None;
+        }
+        if self.live.len() == self.pending_toasts.len() {
+            self.pending_toasts.clear();
+        }
+        if self.live.is_empty() {
+            self.expanded_stack = false;
+        }
         if self.comment.as_ref().is_some_and(|draft| draft.card == id) {
             self.take_comment();
         }
-        if reason.marks_read() {
+        if self.option_menu_open.is_some_and(|(card, _)| card == id) {
+            self.option_menu_open = None;
+        }
+        if mark_unread {
+            self.log.mark_unread(id);
+        } else if reason.marks_read() {
             self.log.mark_read(id);
         }
-        self.remove_toast(id, cx);
+        if self.live.is_empty() {
+            self.stack_hovered = false;
+        }
         self.fit_toast_window(cx);
         self.after_history_change(cx);
         if reason == DismissReason::Action {
@@ -1642,28 +1664,101 @@ impl NotificationCenter {
         self.wake_waiters(id, AskOutcome::Dismissed(reason));
     }
 
-    fn remove_toast(&self, id: Uuid, cx: &mut Context<Self>) {
-        let Some(window) = self.toast_window else {
-            return;
-        };
-        let removed = window.update(cx, |_, window, cx| {
-            window.remove_notification1::<ToastKind>(ElementId::Uuid(id), cx)
-        });
-        if removed.is_err() {
-            // 事件回调里窗口正被 update 占用：推到本帧之后再摘这张卡。
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, cx| {
-                    window.remove_notification1::<ToastKind>(ElementId::Uuid(id), cx)
-                });
-            });
-        }
+    pub(crate) fn action_available(&self, item: &CardPayload, action: &NotificationAction) -> bool {
+        !action.kind.is_decision()
+            || (item.resolution.is_none()
+                && (!matches!(action.kind, ActionKind::Reply) || self.has_waiters(item.id)))
     }
 
-    /// 组件库关闭了这张 toast（关闭按钮 / 中键 / 本体点击后的 dismiss）：
-    /// 还在 live 里就是用户关的 → 标已读；已被我们退役的 → 什么都不做。
-    fn toast_closed(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    fn ask_has_ended(&self, id: Uuid) -> bool {
+        !self.has_waiters(id)
+            && self
+                .live
+                .iter()
+                .any(|card| card.item.id == id && card.is_ask)
+    }
+
+    pub(crate) fn has_waiters(&self, id: Uuid) -> bool {
+        self.waiters
+            .get(&id)
+            .is_some_and(|waiters| !waiters.is_empty())
+    }
+
+    pub(crate) fn request_close_banner(
+        &mut self,
+        id: Uuid,
+        mark_unread: bool,
+        open_link: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_live(id) || (open_link && self.redact_for_capture()) {
+            return;
+        }
+        if !self.has_waiters(id) {
+            if open_link {
+                self.click_banner(id, cx);
+            } else {
+                self.close_banner(id, mark_unread, cx);
+            }
+            return;
+        }
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            "关闭通知会结束本次等待",
+            Some("收起后仍可在通知中心查看记录。"),
+            &["取消", "确认关闭"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if reply.await == Ok(1) {
+                let _ = this.update(cx, |center, cx| {
+                    if center.is_live(id) && (!open_link || !center.redact_for_capture()) {
+                        if open_link {
+                            center.click_banner(id, cx);
+                        } else {
+                            center.close_banner(id, mark_unread, cx);
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn request_remove_history(
+        &mut self,
+        ids: Vec<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !ids.iter().any(|id| self.has_waiters(*id)) {
+            self.delete_entries(&ids, true, cx);
+            return;
+        }
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            "删除通知会结束本次等待",
+            Some("撤销删除只能恢复记录，无法恢复请求方的等待。"),
+            &["取消", "确认删除"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if reply.await == Ok(1) {
+                let _ = this.update(cx, |center, cx| center.delete_entries(&ids, true, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_banner(&mut self, id: Uuid, mark_unread: bool, cx: &mut Context<Self>) {
+        self.retire_with_read_state(id, DismissReason::Closed, mark_unread, cx);
+    }
+
+    pub(crate) fn click_banner(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if self.is_live(id) {
-            self.retire(id, DismissReason::Closed, cx);
+            self.tap(id, cx);
+            self.close_banner(id, false, cx);
         }
     }
 
@@ -1799,8 +1894,7 @@ impl NotificationCenter {
             }
         }
         self.start_ticker(cx);
-        // 按钮文案在横幅的 content 闭包里现读。横幅窗口不观察 actor，
-        // 这里直接叫它重画，标签才会从「静音此组」换成「解除此组」。
+        // 重画横幅，让系统按钮显示当前静音状态。
         self.refresh_toast_window(cx);
         self.broadcast_silence(cx);
         cx.notify();
@@ -1828,8 +1922,45 @@ impl NotificationCenter {
             return;
         }
         demote_live(card, now, timing);
+        self.refresh_toast_window(cx);
         self.start_ticker(cx);
         cx.notify();
+    }
+
+    pub(crate) fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.measured_toast = None;
+        self.expanded_stack = expanded && !self.live.is_empty();
+        self.pending_toasts.clear();
+        self.toast_menu = None;
+        self.set_stack_hovered(false, cx);
+        if self.expanded_stack {
+            let now = cx.background_executor().now();
+            for card in &mut self.live {
+                card.pause_countdown(now);
+            }
+        }
+        self.fit_toast_window(cx);
+    }
+
+    pub(crate) fn dismiss_management(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.toast_menu == Some(id) {
+            self.toast_menu = None;
+            self.fit_toast_window(cx);
+        }
+    }
+
+    pub(crate) fn toggle_toast_menu(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if !self.is_live(id) {
+            return;
+        }
+        self.toast_menu = (self.toast_menu != Some(id)).then_some(id);
+        if self.toast_menu.is_some() {
+            let now = cx.background_executor().now();
+            for card in &mut self.live {
+                card.pause_countdown(now);
+            }
+        }
+        self.fit_toast_window(cx);
     }
 
     pub fn set_stack_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
@@ -1837,25 +1968,107 @@ impl NotificationCenter {
             return;
         }
         self.stack_hovered = hovered;
-        self.fit_toast_window(cx);
-        cx.notify();
+        if hovered {
+            let now = cx.background_executor().now();
+            for card in &mut self.live {
+                card.pause_countdown(now);
+            }
+        }
+        self.refresh_toast_window(cx);
     }
 
     // ── 点击 / 动作 ─────────────────────────────────────────────────────
 
     fn tap(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let click_url = self
-            .live
-            .iter()
-            .find(|c| c.item.id == id)
-            .and_then(|c| c.item.click_url.clone());
+        let click_url = self.find_item(id).and_then(|item| item.click_url);
         if let Some(url) = click_url {
             cx.open_url(&url);
         }
         if self.log.mark_read(id) {
             self.after_history_change(cx);
         }
-        // 关闭由组件库的 on_click 完成：dismiss → on_close → retire(read)。
+    }
+
+    /// 界面上的动作先核对它仍是用户看到的版本，再打开确认或批注。
+    pub(crate) fn request_action(
+        &mut self,
+        card: Uuid,
+        index: usize,
+        expected: &NotificationAction,
+        option: Option<ActionOption>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.find_item(card) else {
+            return;
+        };
+        if self.redact_for_capture()
+            && self
+                .toast_window
+                .is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
+        {
+            return;
+        }
+        if item.actions.get(index) != Some(expected)
+            || (expected.kind.is_decision()
+                && self
+                    .log
+                    .get(card)
+                    .is_some_and(|item| item.resolution.is_some()))
+        {
+            return;
+        }
+        if expected.style == crate::model::ActionStyle::Danger
+            || (option.is_some() && expected.kind.is_decision())
+        {
+            let label = option.as_ref().map_or_else(
+                || expected.label.clone(),
+                |option| format!("{} · {}", expected.label, option.label),
+            );
+            let reply = window.prompt(
+                PromptLevel::Warning,
+                &label,
+                Some(&item.title),
+                &["取消", "确认"],
+                cx,
+            );
+            let expected = expected.clone();
+            window
+                .spawn(cx, {
+                    let center = cx.entity().downgrade();
+                    async move |cx| {
+                        if reply.await != Ok(1) {
+                            return;
+                        }
+                        let _ = cx.update(|window, cx| {
+                            let _ = center.update(cx, |center, cx| {
+                                let capture_hidden = center.redact_for_capture()
+                                    && center.toast_window.is_some_and(|handle| {
+                                        handle.window_id() == window.window_handle().window_id()
+                                    });
+                                if !capture_hidden
+                                    && center.find_item(card).is_some_and(|current| {
+                                        current.title == item.title
+                                            && current.body_markdown == item.body_markdown
+                                            && current.actions.get(index) == Some(&expected)
+                                    })
+                                {
+                                    if let Some(option) = option {
+                                        center.select_option(card, index, option, window, cx);
+                                    } else {
+                                        center.action_clicked(card, index, window, cx);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                })
+                .detach();
+        } else if let Some(option) = option {
+            self.select_option(card, index, option, window, cx);
+        } else {
+            self.action_clicked(card, index, window, cx);
+        }
     }
 
     /// 横幅按钮被点：要批注的先开输入框，否则直接执行。
@@ -1924,13 +2137,20 @@ impl NotificationCenter {
                 option,
                 decided_at: ack_store::now_epoch(),
             },
+            false,
             cx,
         )
     }
 
     /// `decided_at` 是决策发生的时刻。重试沿用原时刻：发送方才能按
     /// (notificationID, decidedAt) 认出这是同一次决策的重发，而不是又一次批准。
-    fn dispatch_action(&mut self, card: Uuid, decision: Decision, cx: &mut Context<Self>) {
+    fn dispatch_action(
+        &mut self,
+        card: Uuid,
+        decision: Decision,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some((item, action)) = self.find_item(card).and_then(|item| {
             item.actions
                 .get(decision.action)
@@ -1939,6 +2159,18 @@ impl NotificationCenter {
         }) else {
             return;
         };
+        if matches!(action.kind, ActionKind::Reply) && self.ask_has_ended(card) {
+            return;
+        }
+        if action.kind.is_decision()
+            && !retry
+            && self
+                .log
+                .get(card)
+                .is_some_and(|item| item.resolution.is_some())
+        {
+            return;
+        }
         let decision = Decision {
             // 批注先归一（trim，空 = 没有）再发、再记。
             comment: ack_store::normalize_comment(decision.comment),
@@ -2117,11 +2349,23 @@ impl NotificationCenter {
         cx: &mut Context<Self>,
         option: Option<ActionOption>,
     ) {
+        let Some(expected) = self
+            .find_item(card)
+            .and_then(|item| item.actions.get(action).cloned())
+        else {
+            return;
+        };
         self.take_comment();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("写一句批注…"));
         let subscription = cx.subscribe_in(&input, window, {
             move |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        ..
+                    }
+                ) {
                     this.submit_comment(card, window, cx);
                 }
             }
@@ -2130,35 +2374,52 @@ impl NotificationCenter {
         self.comment = Some(CommentDraft {
             card,
             action,
+            expected,
             option,
             input,
+            _subscription: subscription,
         });
-        self._subscriptions.push(subscription);
         self.fit_toast_window(cx);
-        // 卡片是组件库的实体，不是我们的：它不观察 actor，只能整窗重绘。
-        cx.refresh_windows();
+        cx.notify();
     }
 
     pub fn submit_comment(&mut self, card: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comment.as_ref().is_none_or(|draft| draft.card != card) {
+            return;
+        }
         let Some(draft) = self.comment.take() else {
             return;
         };
         let comment = draft.input.read(cx).value().to_string();
-        let _ = window;
-        self.perform_action(card, draft.action, Some(comment), draft.option, cx);
+        let capture_hidden = self.redact_for_capture()
+            && self
+                .toast_window
+                .is_some_and(|handle| handle.window_id() == window.window_handle().window_id());
+        if !capture_hidden
+            && self
+                .find_item(card)
+                .is_some_and(|item| item.actions.get(draft.action) == Some(&draft.expected))
+        {
+            self.perform_action(card, draft.action, Some(comment), draft.option, cx);
+        }
         self.fit_toast_window(cx);
-        cx.refresh_windows();
+        cx.notify();
     }
 
     pub fn cancel_comment(&mut self, cx: &mut Context<Self>) {
         self.take_comment();
         self.fit_toast_window(cx);
-        cx.refresh_windows();
+        cx.notify();
     }
 
     fn take_comment(&mut self) {
-        // 订阅存在 `_subscriptions` 里，随 actor 一起走；这里只收起草稿。
         self.comment = None;
+    }
+
+    pub(crate) fn comment_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.comment
+            .as_ref()
+            .is_some_and(|draft| draft.input.focus_handle(cx).is_focused(window))
     }
 
     // ── 寿命时钟 ────────────────────────────────────────────────────────
@@ -2170,6 +2431,7 @@ impl NotificationCenter {
             // 定时静默的边界要有人盯着：到点得告诉订阅者状态变了。
             || self.config.quiet_hours.enabled
             || self.scheduler.is_active()
+            || (self.config.privacy.redact_when_captured && !self.live.is_empty())
             || self.live.iter().any(|card| {
                 card.remaining.is_some() || card.age_out_at.is_some() || card.hold_until.is_some()
             })
@@ -2198,6 +2460,13 @@ impl NotificationCenter {
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         // 时钟来自执行器：测试里是假钟，可以拨快；生产里就是 Instant::now()。
         let now = cx.background_executor().now();
+        let captured = self.redact_for_capture();
+        if self.capture_active != captured {
+            self.capture_active = captured;
+            self.fit_toast_window(cx);
+            self.refresh_toast_window(cx);
+            cx.notify();
+        }
         let mut silence_changed = false;
         if self.silenced_until.is_some_and(|t| t <= now) {
             self.silenced_until = None;
@@ -2212,13 +2481,18 @@ impl NotificationCenter {
             silence_changed = true;
         }
         if silence_changed || self.group_silence.len() != before {
+            self.refresh_toast_window(cx);
             self.broadcast_unread();
             self.broadcast_silence(cx);
             cx.notify();
         }
-        let stack_hovered = self.stack_hovered;
+        let stack_hovered = self.stack_hovered || self.expanded_stack || self.toast_menu.is_some();
         let comment_card = self.comment.as_ref().map(|draft| draft.card);
-        let held_by_stack = |card: &LiveCard| stack_hovered || comment_card == Some(card.item.id);
+        let option_card = self.option_menu_open.map(|(card, _)| card);
+        let held_by_stack = |card: &LiveCard| {
+            stack_hovered || comment_card == Some(card.item.id) || option_card == Some(card.item.id)
+        };
+        let before = self.live.last().map(LiveCard::countdown);
         let mut expired = Vec::new();
         for card in &mut self.live {
             // 1. critical 老化：阻塞卡有了倒计时，动作随之挂住它。
@@ -2235,13 +2509,7 @@ impl NotificationCenter {
                 continue;
             };
             if held {
-                if let Some(deadline) = card.deadline.take() {
-                    card.remaining = Some(
-                        deadline
-                            .saturating_duration_since(now)
-                            .max(Duration::from_millis(100)),
-                    );
-                }
+                card.pause_countdown(now);
             } else {
                 if card.deadline.is_none() {
                     card.deadline = Some(now + remaining);
@@ -2250,6 +2518,11 @@ impl NotificationCenter {
                     expired.push(card.item.id);
                 }
             }
+        }
+        if before != self.live.last().map(LiveCard::countdown)
+            || self.live.last().is_some_and(|card| card.deadline.is_some())
+        {
+            self.refresh_toast_window(cx);
         }
         for id in expired {
             self.retire(id, DismissReason::TimedOut, cx);
@@ -2268,6 +2541,16 @@ impl NotificationCenter {
             }
         }
         self.waiters.retain(|_, waiters| !waiters.is_empty());
+        if !timed_out.is_empty() {
+            if self.comment.as_ref().is_some_and(|draft| {
+                matches!(draft.expected.kind, ActionKind::Reply) && self.ask_has_ended(draft.card)
+            }) {
+                self.take_comment();
+            }
+            self.fit_toast_window(cx);
+            self.refresh_toast_window(cx);
+            cx.notify();
+        }
         for (id, waiters) in timed_out {
             for waiter in waiters {
                 self.answer(id, waiter.sink, &AskOutcome::TimedOut);
@@ -2483,6 +2766,17 @@ impl NotificationCenter {
             + crate::card::MENU_MARGIN
     }
 
+    pub(crate) fn record_toast_height(&mut self, id: Uuid, height: f32, cx: &mut Context<Self>) {
+        if self.expanded_stack || self.live.last().is_none_or(|c| c.item.id != id) || height <= 0. {
+            return;
+        }
+        if self.measured_toast == Some((id, height)) {
+            return;
+        }
+        self.measured_toast = Some((id, height));
+        self.fit_toast_window(cx);
+    }
+
     /// 没卡 = 隐藏线。有卡 = 层叠堆露出的高度，并且不超过屏幕可见高度。
     /// 变矮先按住 `TOAST_SHRINK_HOLD`，让后面的卡片先升一格，窗口再跟着收。
     /// 变高（新卡、选项菜单）立刻生效。底部锚点例外：gpui 不能移动窗口，
@@ -2492,9 +2786,7 @@ impl NotificationCenter {
             return;
         };
         let screen = window
-            .update(cx, |_, window, cx| {
-                toast_screen_limit(window, cx, self.config.toast.margin)
-            })
+            .update(cx, |_, window, cx| toast_screen_limit(window, cx))
             .unwrap_or(900.0);
         let radius_lg = window
             .update(cx, |_, _, cx| f32::from(Theme::global(cx).radius_lg))
@@ -2503,18 +2795,25 @@ impl NotificationCenter {
             TOAST_HIDDEN_H
         } else if self.config.position.is_bottom() {
             screen
+        } else if self.expanded_stack {
+            let count = self.live.len() - self.pending_toasts.len();
+            (90. + count as f32 * 160.).min(screen * 0.8)
         } else {
             // 菜单开着就长高一点：菜单画在窗口里，窗口不够高会被裁掉。
             let extra = self.option_menu_extra_height();
-            let fitted = Self::fitted_toast_height(
-                &self.pending_card_heights(),
-                screen,
-                &self.config.toast,
-                radius_lg,
-            );
+            let heights = match self.measured_toast {
+                Some((id, h)) if self.live.last().is_some_and(|c| c.item.id == id) => {
+                    vec![h; self.live.len().min(VISIBLE_STACK)]
+                }
+                _ => self.pending_card_heights(),
+            };
+            let fitted = Self::fitted_toast_height(&heights, screen, &self.config.toast, radius_lg);
             (fitted + extra).min(screen)
         };
-        let decision = if self.config.position.is_bottom() {
+        let decision = if self.expanded_stack
+            || cx.reduce_motion()
+            || (self.config.position.is_bottom() && raw != TOAST_HIDDEN_H)
+        {
             self.toast_shrink = None;
             LayeredHeight {
                 height: raw,
@@ -2536,6 +2835,7 @@ impl NotificationCenter {
             if height_changed {
                 window.resize(size(px(width), px(height)));
             }
+            window.refresh();
         });
         if updated.is_ok() {
             self.toast_height = Some(height);
@@ -2622,10 +2922,16 @@ impl EventEmitter<()> for NotificationCenter {}
 
 /// 录屏 / 共享时的脱敏：标题、正文、状态行换成一句说明，动作按钮留着
 /// （不然录屏时连「稍后」「驳回」都点不了）。历史里仍是原文。
-fn redact(item: &mut CardPayload) {
+pub(crate) fn redact(item: &mut CardPayload) {
     item.title = "通知（屏幕录制中，内容已隐藏）".into();
     item.body_markdown.clear();
     item.island = None;
+    item.actions.clear();
+    item.group = None;
+    item.script = None;
+    item.tags.clear();
+    item.click_url = None;
+    item.retry_of = None;
 }
 
 /// 阻塞卡变成稍后倒计时：还在屏上，只是不再占死屏幕。
@@ -2723,13 +3029,15 @@ fn failed_script_card(original: &CardPayload, error: &str, logs: &[String]) -> C
     item
 }
 
-fn toast_screen_limit(window: &Window, cx: &App, margin: f32) -> f32 {
-    let height = window
+/// 横幅窗口从可见区上沿能长到的高度。窗口顶到菜单栏下沿、下沿贴 Dock，
+/// 所以上限就是可见区高；卡片离边的 margin 由视图锚点留，不在这里扣。
+fn toast_screen_limit(window: &Window, cx: &App) -> f32 {
+    window
         .display(cx)
         .or_else(|| cx.primary_display())
         .map(|display| f32::from(display.visible_bounds().size.height))
-        .unwrap_or(900.0);
-    (height - margin * 2.0).max(TOAST_HIDDEN_H)
+        .unwrap_or(900.0)
+        .max(TOAST_HIDDEN_H)
 }
 
 /// callback 的请求体。用户在下拉列表里挑的那一项跟着决策一起送回去——
@@ -2923,11 +3231,11 @@ mod tests {
             NotificationCenter::fitted_toast_height(&[], 900.0, &toast, 8.0),
             TOAST_HIDDEN_H
         );
-        // 三张 54：两条 peek + 一张卡高 + 上沿 12 + 阴影 16。
+        // 三张 54：两条 peek + 一张卡高 + 离边 8 + 上沿 12 + 阴影 16。
         let three = [54.0, 54.0, 54.0];
         assert_eq!(
             NotificationCenter::fitted_toast_height(&three, 900.0, &toast, 8.0),
-            14.0 * 2.0 + 54.0 + 12.0 + 16.0
+            14.0 * 2.0 + 54.0 + 8.0 + 12.0 + 16.0
         );
         // 第四张藏在堆里，窗口不长高。藏起来的高卡同样不算。
         let four = [54.0, 54.0, 54.0, 54.0];
@@ -3610,7 +3918,7 @@ mod tests {
             assert!(!center.read_ids().contains(&second.id));
             center.handle_command(Command::Tap(second.id), cx);
             assert!(center.read_ids().contains(&second.id), "tap 标已读");
-            assert_eq!(center.live().len(), 1, "tap 不退役（关闭由组件库完成）");
+            assert_eq!(center.live().len(), 1, "历史面板点正文不收横幅");
         });
     }
 
@@ -3840,7 +4148,7 @@ mod tests {
         });
         center.update(cx, |center, cx| center.attach_toast_window(handle, cx));
 
-        // 横幅卡片入场动画期间是隐藏的：把时钟推过入场时长。
+        // 把时钟推过入场时长。
         cx.background_executor
             .advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
@@ -3916,6 +4224,8 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.bounds_changed(cx);
             window.render_frame(cx);
+            window.click(SharedString::from(format!("toast-manage-{grouped}")), cx);
+            window.render_frame(cx);
             assert!(
                 window
                     .try_find(SharedString::from(format!("toast-silence-{grouped}")))
@@ -3950,6 +4260,9 @@ mod tests {
         });
         cx.update_window(handle, |_, window, cx| {
             window.bounds_changed(cx);
+            window.render_frame(cx);
+            assert!(window.find_all_by_label("解除此组").is_empty());
+            window.click(SharedString::from(format!("toast-manage-{grouped}")), cx);
             window.render_frame(cx);
             assert_eq!(
                 window.find_all_by_label("解除此组").len(),
@@ -4032,6 +4345,76 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn compact_history_keeps_actions_visible_and_recovers_from_an_empty_filter(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let center = center(cx);
+        let for_window = center.clone();
+        let (handle, _) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(280.), px(420.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| crate::history_view::HistoryView::new(for_window, window, cx))
+            })
+            .expect("open compact history")
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("history-test-notification", cx);
+        })
+        .expect("window closed");
+        let long = center.update(cx, |center, cx| {
+            assert_eq!(center.history()[0].title, "测试通知");
+            let mut note = item(&"一条很长的通知标题".repeat(8));
+            note.group = Some("很长的通知分组".repeat(8));
+            let id = note.id;
+            center.deliver(note, cx);
+            id
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("history-select", cx);
+            window.render_frame(cx);
+            window.click("select-visible", cx);
+            window.render_frame(cx);
+            let width = window.viewport_size().width;
+            for id in [
+                "clear-history".into(),
+                "clear-selection".into(),
+                format!("history-group-{long}"),
+                format!("history-expand-{long}"),
+            ] {
+                let bounds = window.find(SharedString::from(id.clone())).bounds();
+                assert!(bounds.size.width > px(0.));
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= width,
+                    "{id} {bounds:?} width {width:?}"
+                );
+            }
+            window.click("clear-selection", cx);
+            window.click("filter-withheld", cx);
+            window.render_frame(cx);
+            window.click("history-reset-filters", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("history-expand-{long}")))
+                    .is_some()
+            );
+        })
+        .expect("window closed");
+    }
+
+    #[gpui_kit::test]
     fn history_list_filters_and_deletes_the_selection(cx: &mut TestAppContext) {
         use gpui_kit::test::TestWindowExt as _;
 
@@ -4056,6 +4439,8 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.click("filter-unread", cx);
+            window.render_frame(cx);
+            window.click("history-select", cx);
             window.render_frame(cx);
             assert!(
                 window
@@ -4091,6 +4476,10 @@ mod tests {
             window.render_frame(cx);
             window.click("filter-all", cx);
             window.render_frame(cx);
+            window.click("history-select", cx);
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("history-expand-{keep}")), cx);
+            window.render_frame(cx);
             window.click(SharedString::from(format!("mark-unread-{keep}")), cx);
         })
         .expect("window closed");
@@ -4118,6 +4507,7 @@ mod tests {
             }],
             style: ActionStyle::Default,
         }];
+        let card_id = card_item.id;
         center.update(cx, |center, cx| center.deliver(card_item, cx));
 
         let for_window = center.clone();
@@ -4128,6 +4518,8 @@ mod tests {
             .expect("open history window")
         });
         cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("history-expand-{card_id}")), cx);
             window.render_frame(cx);
             window.click(ElementId::NamedInteger("option".into(), 0), cx);
             window.render_frame(cx);
@@ -4222,7 +4614,7 @@ mod tests {
         .expect("window closed");
     }
 
-    /// 回车等于点当前行。Delete 删勾选，没有勾选就删当前行，而且不标已读。
+    /// 单击展开，回车打开链接。Delete 删除勾选或当前行。
     /// Esc 先取消清空确认，再取消勾选。
     #[gpui_kit::test]
     fn history_keys_tap_delete_and_escape(cx: &mut TestAppContext) {
@@ -4248,8 +4640,19 @@ mod tests {
             .expect("open history window")
         });
 
-        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
-            .expect("window closed");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(ElementId::Uuid(linked), cx);
+            window.render_frame(cx);
+        })
+        .expect("window closed");
+        assert!(cx.opened_url().is_none(), "展开通知不会打开外链");
+        center.update(cx, |center, _| {
+            assert!(
+                !center.read_ids().contains(&linked),
+                "展开通知不改变未读状态"
+            );
+        });
         cx.simulate_keystrokes(handle, "enter");
         center.update(cx, |center, _| {
             assert!(center.read_ids().contains(&linked), "回车等于点这一行");
@@ -4278,6 +4681,8 @@ mod tests {
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
+            window.click("history-select", cx);
+            window.render_frame(cx);
             window.click(SharedString::from(format!("select-{keep}")), cx);
             window.render_frame(cx);
             assert!(window.try_find("delete-selected").is_some());
@@ -4298,6 +4703,8 @@ mod tests {
             window.click("clear-history", cx);
             window.render_frame(cx);
             assert!(window.try_find_by_label("确认清空").is_some());
+            window.click("history-select", cx);
+            window.render_frame(cx);
             window.click(SharedString::from(format!("select-{keep}")), cx);
         })
         .expect("window closed");
@@ -4416,13 +4823,13 @@ mod tests {
 
         let front = ids[2];
         cx.update_window(handle, |_, window, cx| {
-            window.remove_notification1::<ToastKind>(ElementId::Uuid(front), cx);
+            window.click(SharedString::from(format!("toast-close-{front}")), cx);
         })
         .expect("window");
 
         let mut last_ys = Vec::new();
         let mut saw_two = false;
-        for _ in 0..20 {
+        for frame in 1..=20 {
             cx.background_executor
                 .advance_clock(Duration::from_millis(40));
             cx.run_until_parked();
@@ -4439,7 +4846,7 @@ mod tests {
                     }
                     let live = center.read(cx).live().len();
                     let height = f32::from(window.viewport_size().height);
-                    if live == 2 {
+                    if live == 2 && frame * 40 < TOAST_SHRINK_HOLD.as_millis() {
                         saw_two = true;
                         assert!(
                             (height - piled_height).abs() < 0.5,
@@ -4860,16 +5267,295 @@ mod tests {
             .expect("open toast window")
         });
         center.update(cx, |center, cx| center.attach_toast_window(handle, cx));
-        // 横幅卡片入场动画期间是隐藏的：把时钟推过入场时长。
+        // 把时钟推过入场时长。
         cx.background_executor
             .advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         handle
     }
 
+    #[gpui_kit::test]
+    fn toast_geometry_and_motion_do_not_refresh_unrelated_windows(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        struct Probe(usize);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0 += 1;
+                div()
+            }
+        }
+        let center = center(cx);
+        let toast = open_toast(cx, &center);
+        let (_other, probe) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Probe(0)))
+                .unwrap()
+        });
+        cx.run_until_parked();
+        let initial = cx.update(|cx| probe.read(cx).0);
+        let id = center.update(cx, |c, cx| {
+            c.deliver(item("first"), cx);
+            c.deliver(item("second"), cx);
+            c.live.last().unwrap().item.id
+        });
+        for frame in 0..24 {
+            cx.background_executor
+                .advance_clock(Duration::from_millis(16));
+            cx.update_window(toast, |_, w, cx| {
+                if frame == 0 {
+                    w.bounds_changed(cx);
+                }
+                w.simulate_next_frame(cx);
+                if frame == 15 {
+                    w.click(SharedString::from(format!("toast-close-{id}")), cx);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        cx.update(|cx| {
+            assert_eq!(center.read(cx).live().len(), 1);
+            assert_eq!(probe.read(cx).0, initial, "横幅不应唤醒无关窗口");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn expanded_stack_holds_cards_and_queues_new_arrivals(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let center = center(cx);
+        center.update(cx, |c, cx| {
+            for i in 0..8 {
+                c.deliver(item(&format!("通知 {i}")), cx);
+            }
+        });
+        let handle = open_toast(cx, &center);
+        cx.update_window(handle, |_, w, cx| {
+            w.bounds_changed(cx);
+            w.render_frame(cx);
+            w.click("toast-expand", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.bounds_changed(cx);
+            w.render_frame(cx);
+            assert!(w.find_all("notification").len() > 3);
+            assert!(w.try_find("toast-collapse").is_some());
+        })
+        .unwrap();
+        let new = center.update(cx, |c, cx| {
+            assert!(c.expanded_stack);
+            let card = item("新到");
+            let id = card.id;
+            c.deliver(card, cx);
+            assert!(c.pending_toasts.contains(&id));
+            id
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let target = SharedString::from(format!("toast-close-{new}"));
+            assert!(w.try_find(target.clone()).is_none());
+            w.click("toast-new", cx);
+            w.render_frame(cx);
+            assert!(w.try_find(target).is_some());
+            w.click("toast-collapse", cx);
+        })
+        .unwrap();
+        center.update(cx, |c, _| {
+            assert!(!c.expanded_stack);
+            assert!(c.pending_toasts.is_empty());
+            assert_eq!(c.live.len(), 9);
+            assert!(c.read_ids().is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn history_only_builds_viewport_and_keyboard_reveals_last_row(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let center = center(cx);
+        let oldest = center.update(cx, |c, cx| {
+            for i in 0..50 {
+                c.deliver(item(&format!("历史 {i}")), cx);
+            }
+            c.history()[0].id
+        });
+        let handle = open_history(cx, &center);
+        let last = SharedString::from(format!("history-expand-{oldest}"));
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(last.clone()).is_none());
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, "end");
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(last).is_some());
+        })
+        .unwrap();
+    }
+
+    /// 改位置要换一个横幅窗口。开窗不能在 actor 的 update 里做：`open_window`
+    /// 会同步画一帧，`ToastRoot::render` 读正在更新的 actor 会 panic——设置面板
+    /// 里切一次位置，鼠标事件回调里整个进程直接 abort。
+    #[gpui_kit::test]
+    fn changing_position_rebuilds_the_toast_window_outside_the_actor(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let (center, _) = center_with_path(cx);
+        let card = center.update(cx, |center, cx| {
+            let card = item("换位置时还在屏上");
+            center.deliver(card.clone(), cx);
+            card.id
+        });
+        let old = open_toast(cx, &center);
+        cx.update_window(old, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            assert_eq!(window.find_all("notification").len(), 1, "旧窗口里有卡");
+        })
+        .expect("old toast window");
+
+        center.update(cx, |center, cx| {
+            let mut config = center.config.clone();
+            config.position = crate::config::ToastPosition::BottomLeft;
+            center.set_config(config, cx);
+            // 旧窗口当场摘掉；新窗口等本轮 effect 结束再开。
+            assert!(center.toast_window.is_none());
+        });
+        cx.run_until_parked();
+
+        let new = center
+            .read_with(cx, |center, _| center.toast_window)
+            .expect("新横幅窗口");
+        assert_ne!(new, old, "位置变了要换窗口：gpui 不能编程移动窗口");
+        assert!(cx.update_window(old, |_, _, _| ()).is_err(), "旧窗口要关掉");
+        cx.update_window(new, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            assert_eq!(window.find_all("notification").len(), 1, "卡要跟到新窗口");
+            // 底部锚点的窗口是整屏高（缩高会让栈底上浮）。
+            assert!(f32::from(window.viewport_size().height) > 2.0);
+        })
+        .expect("new toast window");
+        assert!(center.read_with(cx, |center, _| center.is_live(card)));
+    }
+
+    #[gpui_kit::test]
+    fn banner_controls_choose_read_state_without_opening_the_link(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let center = center(cx);
+        let (older, front) = center.update(cx, |center, cx| {
+            let older = item("较早通知");
+            let mut front = item("已读但还没处理完");
+            front.click_url = Some("https://example.test/details".into());
+            let ids = (older.id, front.id);
+            center.deliver(older, cx);
+            center.deliver(front, cx);
+            center.set_read(&[ids.1], true, cx);
+            ids
+        });
+        let handle = open_toast(cx, &center);
+        cx.update_window(handle, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("toast-close-{older}")))
+                    .is_none()
+            );
+            window.click(SharedString::from(format!("toast-manage-{front}")), cx);
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("toast-unread-{front}")), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("notification-exit").is_some());
+        })
+        .expect("window closed");
+
+        assert!(cx.opened_url().is_none());
+        center.update(cx, |center, _| {
+            assert!(!center.is_live(front));
+            assert!(center.history().iter().any(|item| item.id == front));
+            assert!(!center.read_ids().contains(&front));
+        });
+
+        cx.background_executor
+            .advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("notification-exit").is_none());
+            window.click(SharedString::from(format!("toast-close-{older}")), cx);
+        })
+        .expect("window closed");
+        assert!(center.read_with(cx, |center, _| center.read_ids().contains(&older)));
+    }
+
+    #[gpui_kit::test]
+    fn banner_countdown_freezes_on_hover_and_reduced_motion_skips_exit(cx: &mut TestAppContext) {
+        use gpui_kit::{InputEvent as _, test::TestWindowExt as _};
+
+        let center = center(cx);
+        let id = center.update(cx, |center, cx| {
+            cx.set_reduce_motion(true);
+            let card = item("倒计时");
+            let id = card.id;
+            center.deliver(card, cx);
+            id
+        });
+        let handle = open_toast(cx, &center);
+        let bar_width =
+            |window: &mut Window| window.find("toast-countdown-fill").bounds().size.width;
+        let paused = cx
+            .update_window(handle, |_, window, cx| {
+                window.bounds_changed(cx);
+                window.render_frame(cx);
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(100.), px(30.)),
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                bar_width(window)
+            })
+            .expect("window closed");
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(bar_width(window), paused);
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(100.), px(200.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .expect("window closed");
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(bar_width(window) < paused);
+            window.click(SharedString::from(format!("toast-close-{id}")), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("notification-exit").is_none());
+        })
+        .expect("window closed");
+    }
+
     /// 横幅上 1~3 个动作都画得出来，不再只有第一个；系统按钮照旧在最后一行。
     #[gpui_kit::test]
-    fn toast_shows_every_action_next_to_the_system_buttons(cx: &mut TestAppContext) {
+    fn toast_separates_actions_from_management(cx: &mut TestAppContext) {
         use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 
         let center = center(cx);
@@ -4881,11 +5567,16 @@ mod tests {
             callback_action("驳回", vec![]),
             callback_action("延期", vec![option("明天", "tomorrow")]),
         ];
+        let id = card.id;
         center.update(cx, |center, cx| center.deliver(card, cx));
         let handle = open_toast(cx, &center);
 
         cx.update_window(handle, |_, window, cx| {
             window.bounds_changed(cx);
+            window.render_frame(cx);
+            assert!(window.find_all_by_label("静音此组").is_empty());
+            assert!(window.find_all_by_label("稍后").is_empty());
+            window.click(SharedString::from(format!("toast-manage-{id}")), cx);
             window.render_frame(cx);
             for label in ["允许", "驳回", "延期", "稍后", "静音此组"] {
                 assert!(
@@ -4896,7 +5587,7 @@ mod tests {
         })
         .expect("window closed");
 
-        // 退场动画期间（还没过那 200ms）按钮要画完这一段，卡片不能先瘪下去。
+        // 退场动画期间按钮仍画在原处，卡片维持原来的高度。
         center.update(cx, |center, cx| {
             let id = center.history()[0].id;
             center.handle_command(Command::RemoveHistory(vec![id]), cx);
@@ -4904,7 +5595,7 @@ mod tests {
         });
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            for label in ["允许", "驳回", "延期", "稍后", "静音此组"] {
+            for label in ["允许", "驳回", "延期"] {
                 assert!(
                     !window.find_all_by_label(label).is_empty(),
                     "退场动画期间「{label}」还在"
@@ -5017,6 +5708,8 @@ mod tests {
             window.render_frame(cx);
             assert!(above(window, mail, ci));
             // 置顶：标记翻过去，条目排到列表第一行。
+            window.click(row(mail), cx);
+            window.render_frame(cx);
             window.click(SharedString::from(format!("history-pin-{mail}")), cx);
             window.render_frame(cx);
             assert!(above(window, mail, ci), "置顶的仍在最前");
@@ -5038,6 +5731,8 @@ mod tests {
 
         cx.update_window(handle, |_, window, cx| {
             // 把较旧的「构建」置顶：它要跳到「邮件」上面去。
+            window.click(row(ci), cx);
+            window.render_frame(cx);
             window.click(SharedString::from(format!("history-pin-{ci}")), cx);
             window.render_frame(cx);
             assert!(above(window, ci, mail), "置顶的跳到最前");
@@ -5045,9 +5740,7 @@ mod tests {
             window.render_frame(cx);
             assert!(above(window, mail, ci), "取消置顶回到时间顺序");
 
-            // 展开全文：出现「复制原文」，复制进去的是 Markdown 原文；收起后消失。
-            window.click(row(ci), cx);
-            window.render_frame(cx);
+            // 展开内容出现「复制原文」。
             assert!(!window.find_all_by_label("复制原文").is_empty());
             window.click(SharedString::from(format!("history-copy-{ci}")), cx);
             assert_eq!(
@@ -5071,6 +5764,8 @@ mod tests {
             assert!(window.try_find(row(mail)).is_some(), "清除筛选后两行都回来");
 
             // 删除后出现「撤销删除」；⌘Z 把它放回来。
+            window.click(row(ci), cx);
+            window.render_frame(cx);
             window.click(SharedString::from(format!("history-delete-{ci}")), cx);
             window.render_frame(cx);
             assert!(window.try_find(row(ci)).is_none());
@@ -5272,7 +5967,7 @@ mod tests {
             cx.set_http_client(gpui_kit::http_client::FakeHttpClient::with_200_response())
         });
         let center = center(cx);
-        center.update(cx, |center, cx| {
+        let id = center.update(cx, |center, cx| {
             let mut card = item("部署审批");
             card.actions = vec![
                 callback_action("批准", vec![]),
@@ -5289,10 +5984,13 @@ mod tests {
             center.deliver(card, cx);
             let id = center.history()[0].id;
             center.perform_action(id, 0, None, None, cx);
+            id
         });
         cx.run_until_parked();
         let handle = open_history(cx, &center);
         cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("history-expand-{id}")), cx);
             window.render_frame(cx);
             assert!(
                 window.find_all_by_label("批准").is_empty(),
@@ -5526,22 +6224,27 @@ mod tests {
     fn an_ask_times_out_on_the_actor_clock(cx: &mut TestAppContext) {
         let center = center(cx);
         let (tx, rx) = mpsc::channel();
-        center.update(cx, |center, cx| {
+        let id = center.update(cx, |center, cx| {
+            let mut card = item("部署?");
+            card.urgency = Urgency::Critical;
+            card.actions.push(reply_action("批准", vec![]));
+            let id = card.id;
             center.handle_command(
-                Command::Ask(
-                    Box::new(item("部署?")),
-                    Duration::from_secs(1),
-                    WaitSink::Reply(tx),
-                ),
+                Command::Ask(Box::new(card), Duration::from_secs(1), WaitSink::Reply(tx)),
                 cx,
             );
             assert!(center.needs_clock(), "有等待者，时钟不能停");
+            id
         });
         cx.background_executor.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         center.update(cx, |center, cx| {
             center.tick(cx);
             assert!(center.waiters.is_empty());
+            assert!(center.is_live(id));
+            assert!(center.ask_has_ended(id));
+            center.perform_action(id, 0, None, None, cx);
+            assert!(center.history()[0].resolution.is_none());
         });
         assert_eq!(rx.try_recv().unwrap(), AskOutcome::TimedOut);
     }
@@ -5749,11 +6452,13 @@ mod tests {
             card.actions = vec![reply_action("批准", Vec::new())];
             center.deliver(card, cx);
 
-            let live = &center.live()[0].item;
+            let mut live = center.live()[0].item.clone();
+            assert!(center.redact_for_capture());
+            redact(&mut live);
             assert!(live.title.contains("已隐藏"), "{}", live.title);
             assert!(live.body_markdown.is_empty());
             assert!(live.island.is_none());
-            assert_eq!(live.actions.len(), 1, "按钮留着，录屏时也点得了");
+            assert!(live.actions.is_empty(), "隐藏内容时禁止盲批");
 
             let stored = &center.history()[0];
             assert_eq!(stored.title, "部署到生产？");
@@ -5946,8 +6651,7 @@ mod tests {
         });
     }
 
-    /// 不重推的更新要真的画到横幅上：动作按钮是 content 闭包现读的，
-    /// 刷一下窗口就该出现。
+    /// 动作补丁应当直接出现在当前横幅上。
     #[gpui_kit::test]
     fn a_live_patch_shows_up_on_the_toast_without_a_repush(cx: &mut TestAppContext) {
         use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};

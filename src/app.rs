@@ -63,9 +63,12 @@ fn history_window_options(bounds: Bounds<Pixels>, window_size: Size<Pixels>) -> 
     }
 }
 
-/// 设置面板：普通窗口，可缩放。尺寸固定，不进配置——它自己就是设置的入口。
+/// 设置面板：macOS 系统设置的尺寸（715 宽），可缩放。尺寸不进配置——它自己就是设置的入口。
+///
+/// 标题栏透明：侧栏顶到红绿灯下面，页名由视图居中画在内容区上方，和系统设置
+/// 一样。窗口背景用毛玻璃，只让侧栏透出来（视图把 Root 底色抹掉、内容区画实色）。
 fn settings_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
-    let window_size = size(px(760.), px(620.));
+    let window_size = size(px(715.), px(620.));
     let origin = point(
         bounds.origin.x + (bounds.size.width - window_size.width) / 2.0,
         bounds.origin.y + (bounds.size.height - window_size.height) / 2.0,
@@ -75,15 +78,17 @@ fn settings_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
             origin,
             size: window_size,
         })),
+        window_min_size: Some(size(px(600.), px(440.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("设置".into()),
-            appears_transparent: false,
-            traffic_light_position: None,
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.), px(12.))),
         }),
         kind: WindowKind::Normal,
         is_resizable: true,
         is_minimizable: true,
         focus: true,
+        window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     }
 }
@@ -122,6 +127,43 @@ fn open_history_window(cx: &mut App) {
     slot.history_window = Some(handle);
     slot.history_view = Some(view);
     cx.set_global(slot);
+}
+
+pub(crate) fn show_notification_history(id: Option<uuid::Uuid>, window: &mut Window, cx: &mut App) {
+    let open = move |cx: &mut App| {
+        open_history_window(cx);
+        if let Some(slot) = cx.try_global::<AppWindows>().cloned()
+            && let (Some(handle), Some(view)) = (slot.history_window, slot.history_view)
+        {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| match id {
+                    Some(id) => view.reveal_notification(id, window, cx),
+                    None => view.reveal_all(window, cx),
+                });
+            });
+        }
+    };
+    let captured = cx
+        .try_global::<AppWindows>()
+        .is_some_and(|windows| windows.center.read(cx).redact_for_capture());
+    if captured {
+        let reply = window.prompt(
+            PromptLevel::Warning,
+            "通知中心包含原文",
+            Some("请先确认屏幕共享范围。"),
+            &["取消", "打开通知中心"],
+            cx,
+        );
+        window
+            .spawn(cx, async move |cx| {
+                if reply.await == Ok(1) {
+                    let _ = cx.update(|_, cx| open(cx));
+                }
+            })
+            .detach();
+    } else {
+        open(cx);
+    }
 }
 
 /// 打开或前置设置面板。
@@ -312,6 +354,12 @@ pub fn run() {
             center.attach_toast_window(toast_handle, cx)
         });
 
+        // 开发用：`NC_OPEN_SETTINGS=1` 启动时直接打开设置面板，实机验证和截图
+        // 不用去点托盘。正常启动不设这个变量，面板仍只从托盘进。
+        if std::env::var_os("NC_OPEN_SETTINGS").is_some() {
+            open_settings_window(cx);
+        }
+
         // 历史面板不在这里开。托盘「历史记录」才开。
         let (tray_tx, mut tray_rx) = futures::channel::mpsc::unbounded();
         if let Some(tray) = StatusTray::install(tray_tx) {
@@ -397,6 +445,10 @@ fn tray_state(center: &NotificationCenter, cx: &App) -> TrayState {
     TrayState {
         unread: center.unread_count(),
         silenced: center.is_silenced(now),
+        manually_silenced: center.is_manually_silenced(now),
+        scheduled_until: center
+            .quiet_hours_active()
+            .then(|| center.config.quiet_hours.end.clone()),
         groups,
     }
 }
@@ -433,15 +485,17 @@ fn handle_tray_command(command: TrayCommand, cx: &mut App) {
                 )
             });
         }
-        TrayCommand::TestCard => {
-            let card = model::CardPayload {
-                body_markdown: "托盘菜单发的测试通知，8 秒后自己离开。".into(),
-                timeout: Some(8.0),
-                ..model::CardPayload::minimal("测试通知")
-            };
-            center.update(cx, |center, cx| {
-                center.handle_command(center::Command::Deliver(Box::new(card), None), cx)
-            });
-        }
+        TrayCommand::TestCard => send_test_notification(&center, cx),
     }
+}
+
+pub(crate) fn send_test_notification(center: &Entity<NotificationCenter>, cx: &mut App) {
+    let card = model::CardPayload {
+        body_markdown: "这条测试通知的横幅将在 8 秒后收起。".into(),
+        timeout: Some(8.0),
+        ..model::CardPayload::minimal("测试通知")
+    };
+    center.update(cx, |center, cx| {
+        center.handle_command(center::Command::Deliver(Box::new(card), None), cx)
+    });
 }

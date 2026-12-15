@@ -1,0 +1,88 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>横幅外观 · MacDesktopNotify</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#e9ecf1;color:#20232a;font:14px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}main{max-width:1100px;margin:5vh auto;background:#fff;border:1px solid #0002;border-radius:18px;box-shadow:0 25px 70px #29364a21;overflow:hidden}
+header,footer,.row,nav,.bar,.actions{display:flex;align-items:center;gap:10px}header,footer{padding:16px 24px}header{border-bottom:1px solid #eee}footer{border-top:1px solid #ddd}strong{font-size:16px}small,#status{font-size:12px;color:#656974}.grow{flex:1}.lights{width:12px;height:12px;border-radius:50%;background:#ff605b;box-shadow:20px 0 #ffbd44,40px 0 #00ca4e;margin-right:54px}
+section{display:grid;grid-template-columns:335px 1fr}aside{padding:8px 22px 24px;background:#f8f9fb;border-right:1px solid #eee}article{min-width:0;padding:24px;position:sticky;top:0;align-self:start;background:white}
+h3{font-size:13px;margin:20px 0 10px}button,select{font:inherit;font-size:13px;color:inherit;background:white;border:1px solid #0002;padding:6px 11px;border-radius:7px;cursor:pointer}button:hover{filter:brightness(.95)}button:disabled{opacity:.5;cursor:default}nav{background:#e8eaef;padding:3px;gap:2px;border-radius:9px}nav button{flex:1;white-space:nowrap;background:transparent;border:0;color:#555b65}nav .on{background:white;color:#111;box-shadow:0 1px 4px #0002}.row{min-height:38px}.row span{width:58px}input[type=range]{min-width:0;flex:1;accent-color:#1675ef}output{font-variant-numeric:tabular-nums;text-align:right;width:50px;font-size:13px}input[type=color]{height:27px;width:38px;border:0;background:none;cursor:pointer}#colors{display:grid;grid-template-columns:1fr 1fr;gap:4px}.link{border:0;color:#0867cf;background:none;padding:4px}.primary{background:#0675ee;color:white;border-color:transparent}
+#desk{margin:16px 0 12px;overflow:auto;border-radius:12px;height:420px;background:radial-gradient(ellipse at 10% 110%,#192c60 0%,transparent 54%),radial-gradient(ellipse at 95% 120%,#e9a288 5%,transparent 58%),linear-gradient(155deg,#6093c4,#cedbec 44%,#948abb 45%,#595b99 62%,#384772 63%);display:flex;flex-direction:column;position:relative}
+#desk.plain{background:#a4a9b2}.bar{font-size:12px;padding:5px 14px;background:#ffffff66;flex:none}.win .bar{order:2;justify-content:center;background:#e5ecf6e6;height:40px}.ten .bar{order:2;background:#171717;color:white;height:40px}
+#area{display:flex;flex:1;min-height:min-content;padding:var(--edge);flex-direction:column;width:max-content;min-width:100%}
+#card{position:relative;flex:none;color:var(--ink);background:var(--bg);border-radius:var(--radius);padding:var(--pad);box-shadow:0 6px 24px #0002,0 1px 4px #0001,inset 0 0 0 1px #80808040;backdrop-filter:blur(22px) saturate(145%);font-size:var(--size);line-height:1.4;overflow-wrap:anywhere}
+#head{display:flex;align-items:center;gap:8px;font-size:.9em;color:var(--sub);margin-bottom:6px}.logo{display:grid;place-items:center;color:white;background:linear-gradient(145deg,#53adfe,#1854db);border-radius:24%;width:36px;height:36px;font:bold 18px monospace;flex:none}.content{display:flex;gap:12px;align-items:center}.copy{flex:1;min-width:0}#body{display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;-webkit-line-clamp:var(--lines);color:var(--sub)}#title{font-weight:600}.mac #head{margin:0;font-weight:500}.mac #body{color:inherit}.mac #close{position:absolute;left:-6px;top:-6px;border-radius:50%;background:var(--bg);opacity:0;box-shadow:0 1px 5px #0003}.mac #card:hover #close,#close:focus{opacity:1}.win #card{font-family:"Segoe UI",sans-serif}.win .logo{width:18px;height:18px;font-size:10px}.win #head{margin-bottom:12px}.ten .content{align-items:start}.ten #card{font-family:"Segoe UI",sans-serif;box-shadow:0 3px 12px #0003}.ten .logo{border-radius:50%}#close{background:none;border:0;font-size:16px;width:22px;height:22px;padding:0}.actions{margin-top:12px;gap:6px}.actions button{flex:1;background:#80808024;border:0;font-size:inherit}.mac .actions button{border-radius:30px}.ten .actions{border-top:1px solid #8885;padding-top:8px}.ten .actions button{background:none;font-weight:600}.meter{margin-top:8px;background:#8884;border-radius:6px;overflow:hidden}.meter div{height:4px;background:var(--accent);width:68%}#note{margin-top:14px;line-height:1.7;color:#636976;font-size:13px}#warn{color:#af4400;font-size:12px}
+@media(max-width:850px){main{margin:0;border:0}section{grid-template-columns:1fr}article{grid-row:1;z-index:2;padding:10px}#desk{height:32vh;margin:6px 0}#note{display:none}nav button{padding:5px}footer{flex-wrap:wrap}}
+</style>
+<main><header><i class="lights"></i><strong>横幅外观</strong><div class="grow"></div><a href="toast-stack.html">体验堆叠与动效 ↗</a></header>
+<section><aside>
+<h3>系统风格</h3><nav id="styleTabs"></nav>
+<h3>明暗模式</h3><nav id="mode"></nav>
+<h3>布局</h3><label class="row">弹出位置<div class="grow"></div><select id="pos"><option>右上</option><option>顶部居中</option><option>左上</option><option>右下</option><option>底部居中</option><option>左下</option></select></label>
+<div id="params"></div>
+<h3>配色　<small id="scheme"></small></h3><div id="colors"></div>
+<div id="warn" role="status"></div>
+</aside>
+<article><div class="row"><strong class="grow">实时预览</strong><button id="wall">切换背景</button><button id="replay">重播弹出</button></div>
+<div id="desk"><div class="bar" id="bar"></div><div id="area"><div id="card"></div></div></div>
+<div class="row"><small id="measure" class="grow"></small><small>1 : 1　逻辑尺寸</small></div>
+<nav id="samples"></nav><div id="note"></div></article></section>
+<footer><button class="link" id="reset">恢复此风格默认值</button><small class="grow" id="status">仅在本页模拟，不影响应用</small><button id="cancel">撤销更改</button><button class="primary" id="save">应用到样稿</button></footer></main>
+<script>
+const $=id=>document.getElementById(id), system=matchMedia('(prefers-color-scheme: dark)')
+const profiles=[
+ ['macOS','mac',356,18,13,14,0,12,88,'来源与标题紧凑排列，悬停显示关闭。半透明底色取自当前明暗模式。'],
+ ['Windows 11','win',364,8,14,16,3,12,96,'来源独占顶栏，操作按钮等宽。默认从任务栏上方的右侧滑入。'],
+ ['Windows 10','ten',360,0,14,16,3,12,100,'直角实色背景，左侧大图标与标题对齐，来源放在正文下方。默认从右下侧滑入。']]
+const fields={width:['宽度',260,560],radius:['圆角',0,48],size:['字号',10,24],pad:['内边距',8,24],edge:['边距',8,48],lines:['正文行数',1,6],alpha:['不透明度',60,100]}
+const colors={bg:'背景',ink:'标题',sub:'次要文字',accent:'进度条'}
+const palettes=[
+ [['#f7f7fa','#161619','#53545b','#007aff'],['#29292d','#ffffff','#d1d1d6','#409cff']],
+ [['#f3f3f3','#181818','#565656','#0067c0'],['#282828','#ffffff','#d6d6d6','#60cdff']],
+ [['#f2f2f2','#111111','#484848','#0078d4'],['#202020','#ffffff','#cccccc','#0078d4']]]
+function defaults(i){let [,,width,radius,size,pad,pos,edge,alpha]=profiles[i];return {width,radius,size,pad,pos,edge,alpha,lines:2,palette:structuredClone(palettes[i])}}
+let state={i:0,m:0,styles:profiles.map((_,i)=>defaults(i))},saved=structuredClone(state),sample=0
+const current=()=>state.styles[state.i],dark=()=>state.m===0?+system.matches:state.m-1
+function tabs(id,names,fn){names.forEach((name,i)=>{let b=document.createElement('button');b.textContent=name;b.onclick=()=>{fn(i);draw()};$(id).append(b)})}
+tabs('styleTabs',profiles.map(p=>p[0]),i=>state.i=i)
+tabs('mode',['跟随系统','浅色','深色'],i=>state.m=i)
+tabs('samples',['普通','长文本','进度','审批'],i=>sample=i)
+for(let [k,[label,min,max]] of Object.entries(fields)){
+ $('params').insertAdjacentHTML('beforeend', `<label class="row"><span>${label}</span><input type="range" id="${k}" min="${min}" max="${max}"><output id="v${k}"></output></label>`)
+ $(k).oninput=e=>{current()[k]=+e.target.value;draw()}
+}
+Object.entries(colors).forEach(([k,name],j)=>{
+ $('colors').insertAdjacentHTML('beforeend',`<label class="row"><input type="color" id="${k}">${name}</label>`)
+ $(k).oninput=e=>{current().palette[dark()][j]=e.target.value;if(k==='accent')sample=2;draw()}
+})
+$('pos').onchange=e=>{current().pos=e.target.selectedIndex;draw()}
+function draw(){
+ let {i,m}=state,s=current(),d=dark(),[name,cls]=profiles[i],card=$('card'),area=$('area')
+ for(let [id,n] of Object.entries({styleTabs:i,mode:m,samples:sample}))Array.from($(id).children).forEach((b,j)=>{b.classList.toggle('on',j===n);b.setAttribute('aria-pressed',j===n)})
+ $('pos').selectedIndex=s.pos
+ for(let k in fields){$(k).value=s[k];$('v'+k).value=s[k]+(k==='lines'?' 行':k==='alpha'?'%':' px');area.style.setProperty('--'+k,s[k]+(k==='lines'?'':'px'))}
+ Object.keys(colors).forEach((k,j)=>{let c=s.palette[d][j];$(k).value=c;area.style.setProperty('--'+k,c+(j?'':Math.round(s.alpha*2.55).toString(16)))})
+ $('scheme').textContent=d?'深色':'浅色'
+ $('desk').className=cls+($('desk').classList.contains('plain')?' plain':'')
+ $('bar').innerHTML=['<b>Finder</b><span class="grow"></span>◒　 10:24','⊞　　搜索　　 ▣　　◉','⊞　　搜索　　▣<span class="grow"></span>10:24'][i]
+ area.style.alignItems=['flex-end','center','flex-start'][s.pos%3];area.style.justifyContent=s.pos>2?'flex-end':'flex-start'
+ card.style.width=s.width+'px';card.hidden=false
+ let [title,body]=[['构建完成','main 分支的 42 项测试全部通过。'],['构建失败','集成测试在连接数据库时超时。已重试 3 次，仍有 2 项测试未通过。请检查测试环境的数据库连接配置和服务日志，再重新运行本次构建。'],['正在上传构建产物','68% · 136 MB / 200 MB'],['是否批准发布？','将 v2.8.0 部署到生产环境。']][sample]
+ const logo='<div class="logo">›_</div>',head=`<div id="head">${i===1?logo:''}BuildKit<span class="grow"></span><button id="close" aria-label="关闭">×</button></div>`
+ card.innerHTML=`${i===1?head:''}<div class="content">${i===1?'':logo}<div class="copy">${i===0?head:''}<div id="title">${title}</div><div id="body">${body}</div>${i===2?head:''}${sample===2?'<div class="meter"><div></div></div>':''}</div></div>${sample===3?'<div class="actions"><button>拒绝</button><button>批准</button></div>':''}`
+ $('close').onclick=()=>card.hidden=true
+ card.querySelectorAll('.actions button').forEach(b=>b.onclick=()=>{$('title').textContent='已'+b.textContent+'（模拟）';b.parentNode.remove();measure()})
+ $('note').textContent=profiles[i][9]
+ $('warn').textContent=s.alpha<75?'背景较透明，请在两种背景下检查可读性。':''
+ let dirty=JSON.stringify(state)!==JSON.stringify(saved)
+ $('save').disabled=$('cancel').disabled=!dirty
+ $('status').textContent=dirty?'有未应用的更改':'仅在本页模拟，不影响应用'
+ measure()
+}
+function measure(){$('measure').textContent=profiles[state.i][0]+'　'+$('card').offsetWidth+' × '+$('card').offsetHeight+' px'}
+$('wall').onclick=()=>$('desk').classList.toggle('plain')
+$('reset').onclick=()=>{state.styles[state.i]=defaults(state.i);draw()}
+$('cancel').onclick=()=>{state=structuredClone(saved);draw()}
+$('save').onclick=()=>{saved=structuredClone(state);draw();$('status').textContent='已应用到样稿，刷新后重置'}
+$('replay').onclick=()=>{draw();if(matchMedia('(prefers-reduced-motion: reduce)').matches)return
+let p=current().pos,from=state.i&&p%3===2?'translateX(-32px)':state.i&&p%3===0?'translateX(32px)':'translateY('+(p>2?'':'-')+'22px)'
+$('card').animate([{transform:from,opacity:.24},{transform:'none',opacity:1}],{duration:210,easing:'cubic-bezier(.2,.8,.25,1)'})}
+system.onchange=draw;draw()
+</script></html>

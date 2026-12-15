@@ -481,6 +481,9 @@ impl RenderOnce for ToastStack {
             window,
             cx,
         );
+        // All measurements in one pass target the same stack view.
+        let requested = Rc::new(std::cell::Cell::new(false));
+        let height_requested = requested.clone();
         let items = self
             .children
             .into_iter()
@@ -490,6 +493,7 @@ impl RenderOnce for ToastStack {
                     offsets.get(index).copied().unwrap_or((px(0.), px(0.)));
                 let measured = measured.clone();
                 let measured_id = item_id.clone();
+                let requested = height_requested.clone();
                 let rank = count.saturating_sub(1 + index);
                 let target_offset = if expanded {
                     expanded_offset
@@ -539,11 +543,13 @@ impl RenderOnce for ToastStack {
                     .when(!expanded && rank >= collapsed_visible, |this| {
                         this.invisible()
                     })
-                    .on_prepaint(move |bounds, _, cx| {
+                    .on_prepaint(move |bounds, window, _| {
                         let mut heights = measured.borrow_mut();
                         if heights.get(&measured_id).copied() != Some(bounds.size.height) {
                             heights.insert(measured_id.clone(), bounds.size.height);
-                            cx.refresh_windows();
+                            if !requested.replace(true) {
+                                window.request_animation_frame();
+                            }
                         }
                     })
                     .child(child)
@@ -558,9 +564,11 @@ impl RenderOnce for ToastStack {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |mut bounds, _, window, cx| {
+                    move |mut bounds, _, window, _| {
                         if measured_width.replace(bounds.size.width) != bounds.size.width {
-                            cx.refresh_windows();
+                            if !requested.replace(true) {
+                                window.request_animation_frame();
+                            }
                         }
                         if !expanded {
                             if anchored_bottom {
@@ -568,10 +576,10 @@ impl RenderOnce for ToastStack {
                             }
                             bounds.size.height = collapsed_height;
                         }
-                        window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
+                        window.on_mouse_event(move |event: &MouseMoveEvent, _, window, _| {
                             let hovered = bounds.contains(&event.position);
                             if hovered_state.replace(hovered) != hovered {
-                                cx.refresh_windows();
+                                window.refresh();
                             }
                         });
                     },

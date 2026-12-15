@@ -1,13 +1,13 @@
 //! 历史面板（通知中心）：按时间倒序列出历史，置顶的排在最前。
 //! 头部有未读数、静默开关、全部已读、清除全部。列表可以搜索、按状态筛选，
 //! 点行里的分组 / 标签 / 紧急度还能做精确筛选，勾选后改已读或删除。
-//! 点一行仍是打开链接并标已读；行尾的箭头展开全文（代码块等宽、可一键复制）。
+//! 单击展开全文，打开原文和已读状态由单独的按钮控制。
 //! 做过决策的条目写着当时选了什么、送没送到，失败的可以原样重试。
 //! 数据全部镜像自 actor（`cx.observe` 中心实体 → 重绘）。
 //! 面板自己只记清空确认、搜索、筛选、勾选、展开和键盘光标。
-//! 方向键移动光标，回车等于点当前行，空格展开或收起当前行，
+//! 方向键移动光标，回车打开原文，空格展开或收起当前行，
 //! Delete 删除勾选或当前行，⌘Z 撤销删除，⌘F 聚焦搜索。
-//! Esc 先取消清空确认、再取消勾选。搜索框有焦点时这些键不接管。
+//! Esc 逐层退出确认、选择、搜索与详情。编辑时，输入框保留编辑快捷键。
 
 use std::collections::HashSet;
 
@@ -15,12 +15,13 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
-        empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle},
+        empty::{Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         h_flex,
         input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         separator::Separator,
         v_flex,
     },
@@ -30,12 +31,12 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use crate::card::{
-    BodyBlock, CommentEntry, action_hint, apply_action_style, body_blocks, island_view,
-    option_button, plain_text, resolution_summary,
+    BodyBlock, CommentEntry, action_button, action_hint, body_blocks, island_view, option_button,
+    plain_text, resolution_summary,
 };
 use crate::center::{Command, NotificationCenter, refresh_appearance};
 use crate::model::{ActionResolution, CardPayload, DeliveryState, Urgency};
-use crate::timefmt::{format_timestamp, now_epoch, silence_label};
+use crate::timefmt::{format_timestamp, history_day, now_epoch, silence_label};
 
 /// `occurrences` 是顶替次数，不是还能展开的堆叠。1 次没有可顶替的旧卡片。
 pub fn replacement_label(occurrences: usize) -> Option<String> {
@@ -52,6 +53,15 @@ fn urgency_label(urgency: Urgency) -> &'static str {
         Urgency::Normal => "普通",
         Urgency::Critical => "关键",
     }
+}
+
+fn icon_button(id: impl Into<ElementId>, icon: IconName, label: &'static str) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .icon(icon)
+        .tooltip(label)
+        .accessibility_label(label)
 }
 
 /// 点行里的分组 / 标签 / 紧急度加进来的精确筛选。搜索框是子串匹配，
@@ -133,27 +143,27 @@ fn query_matches(item: &CardPayload, query: &str) -> bool {
 }
 
 /// 日志是旧的在前。列表置顶的最前、其余最新的在前，再套筛选和搜索。
-fn visible_history(
-    items: &[CardPayload],
+fn visible_history<'a>(
+    items: &'a [CardPayload],
     read: &HashSet<Uuid>,
     filter: HistoryFilter,
     facets: &[Facet],
     query: &str,
-) -> Vec<CardPayload> {
+) -> Vec<&'a CardPayload> {
     let mut pinned = Vec::new();
     let mut rest = Vec::new();
     for item in items.iter().rev().filter(|item| {
         let status_ok = match filter {
-            HistoryFilter::All => true,
+            HistoryFilter::All | HistoryFilter::Pending | HistoryFilter::Failed => true,
             HistoryFilter::Unread => !read.contains(&item.id),
             HistoryFilter::Withheld => item.withheld,
         };
         status_ok && facets_match(item, facets) && query_matches(item, query)
     }) {
         if item.pinned {
-            pinned.push(item.clone());
+            pinned.push(item);
         } else {
-            rest.push(item.clone());
+            rest.push(item);
         }
     }
     pinned.extend(rest);
@@ -166,6 +176,8 @@ enum HistoryFilter {
     All,
     Unread,
     Withheld,
+    Pending,
+    Failed,
 }
 
 pub struct HistoryView {
@@ -174,6 +186,12 @@ pub struct HistoryView {
     filter: HistoryFilter,
     facets: Vec<Facet>,
     selected: HashSet<Uuid>,
+    selecting: bool,
+    search_scope: Option<(HistoryFilter, Vec<Facet>, String)>,
+    shortcuts_open: bool,
+    known_ids: HashSet<Uuid>,
+    pending_arrivals: HashSet<Uuid>,
+    rendered_ids: Vec<Uuid>,
     /// 展开全文的行。
     expanded: HashSet<Uuid>,
     /// 第一次点「清除」只进入确认，再点才清空。
@@ -182,7 +200,8 @@ pub struct HistoryView {
     cursor: usize,
     /// 列表容器的焦点。键只在它或它的子节点上才到得了这里。
     list_focus: FocusHandle,
-    list_scroll: ScrollHandle,
+    list_scroll: ListState,
+    reveal_cursor: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -193,17 +212,36 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&center, |this, center, cx| {
-            let history = center.read(cx).history().to_vec();
-            let read = center.read(cx).read_ids().clone();
-            let query = this.query.read(cx).value().to_string();
-            let len = visible_history(&history, &read, this.filter, &this.facets, &query).len();
-            let ids: HashSet<Uuid> = history.iter().map(|item| item.id).collect();
-            this.selected.retain(|id| ids.contains(id));
-            this.expanded.retain(|id| ids.contains(id));
-            let before = this.cursor;
-            this.clamp_cursor(len);
-            if this.cursor != before {
-                this.list_scroll.scroll_to_item(this.cursor);
+            let ids: HashSet<_> = center
+                .read(cx)
+                .history()
+                .iter()
+                .map(|item| item.id)
+                .collect();
+            let cursor_id = this.rendered_ids.get(this.cursor).copied();
+            if this.list_scroll.logical_scroll_top().item_ix > 0
+                || this.list_scroll.logical_scroll_top().offset_in_item > px(2.)
+                || !this.expanded.is_empty()
+                || this.selecting
+            {
+                this.pending_arrivals
+                    .extend(ids.difference(&this.known_ids).copied());
+            }
+            this.known_ids = ids;
+            this.pending_arrivals
+                .retain(|id| this.known_ids.contains(id));
+            this.selected.retain(|id| this.known_ids.contains(id));
+            this.expanded.retain(|id| this.known_ids.contains(id));
+            if this.known_ids.is_empty() {
+                this.clear_armed = false;
+            }
+            let visible = this.visible_now(cx);
+            if let Some(index) =
+                cursor_id.and_then(|id| visible.iter().position(|item| item.id == id))
+            {
+                this.cursor = index;
+            } else {
+                this.clamp_cursor(visible.len());
             }
             cx.notify();
         });
@@ -211,8 +249,10 @@ impl HistoryView {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索标题、正文、分组或标签"));
         let query_events = cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.selected.clear();
+                this.pending_arrivals.clear();
                 this.cursor = 0;
-                this.list_scroll.scroll_to_item(0);
+                this.list_scroll.scroll_to(ListOffset::default());
                 cx.notify();
             }
         });
@@ -225,19 +265,76 @@ impl HistoryView {
         // 没人持有焦点时，键只发给窗口根，列表上的监听器收不到。
         // 打开面板就把焦点放在列表上，搜索框自己被点中之后会把焦点拿走。
         window.focus(&list_focus, cx);
+        let known_ids = center
+            .read(cx)
+            .history()
+            .iter()
+            .map(|item| item.id)
+            .collect();
         Self {
             center,
             query,
             filter: HistoryFilter::All,
             facets: Vec::new(),
             selected: HashSet::new(),
+            selecting: false,
+            search_scope: None,
+            shortcuts_open: false,
+            known_ids,
+            pending_arrivals: HashSet::new(),
+            rendered_ids: Vec::new(),
             expanded: HashSet::new(),
             clear_armed: false,
             cursor: 0,
             list_focus,
-            list_scroll: ScrollHandle::new(),
+            reveal_cursor: false,
+            list_scroll: ListState::new(0, ListAlignment::Top, px(96.)),
             _subscriptions: vec![observe, query_events, appearance],
         }
+    }
+
+    pub(crate) fn reveal_notification(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_arrivals.remove(&id);
+        if !self.visible_now(cx).iter().any(|item| item.id == id) {
+            if self.search_scope.is_none() {
+                self.search_scope = Some((
+                    self.filter,
+                    std::mem::take(&mut self.facets),
+                    self.query.read(cx).value().to_string(),
+                ));
+            }
+            self.filter = HistoryFilter::All;
+            self.facets.clear();
+            self.query
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        if let Some(index) = self.visible_now(cx).iter().position(|item| item.id == id) {
+            self.selecting = false;
+            self.selected.clear();
+            self.expanded.clear();
+            self.expanded.insert(id);
+            self.set_cursor(index, cx);
+            window.focus(&self.list_focus, cx);
+        }
+    }
+
+    /// “全部历史”也包含阅读期间到达的条目，清除先前面板里的搜索和筛选。
+    pub(crate) fn reveal_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_scope = None;
+        self.filter = HistoryFilter::All;
+        self.facets.clear();
+        self.expanded.clear();
+        self.selected.clear();
+        self.selecting = false;
+        self.pending_arrivals.clear();
+        self.query.update(cx, |input, cx| input.clean(window, cx));
+        self.set_cursor(0, cx);
+        window.focus(&self.list_focus, cx);
     }
 
     /// 再次前置面板：取消还没确认的清空，并把键盘交回列表。
@@ -269,24 +366,28 @@ impl HistoryView {
             return;
         }
         self.filter = filter;
+        self.selected.clear();
+        self.pending_arrivals.clear();
         self.cursor = 0;
-        self.list_scroll.scroll_to_item(0);
+        self.list_scroll.scroll_to(ListOffset::default());
         cx.notify();
     }
 
     /// 加进精确筛选，或（已经在了）移除。
     fn toggle_facet(&mut self, facet: Facet, cx: &mut Context<Self>) {
+        self.selected.clear();
+        self.pending_arrivals.clear();
         if let Some(index) = self.facets.iter().position(|existing| *existing == facet) {
             self.facets.remove(index);
         } else {
             self.facets.push(facet);
         }
         self.cursor = 0;
-        self.list_scroll.scroll_to_item(0);
+        self.list_scroll.scroll_to(ListOffset::default());
         cx.notify();
     }
 
-    fn visible_now(&self, cx: &App) -> Vec<CardPayload> {
+    fn visible_now<'a>(&self, cx: &'a App) -> Vec<&'a CardPayload> {
         let query = self.query.read(cx).value().to_string();
         let center = self.center.read(cx);
         visible_history(
@@ -296,6 +397,19 @@ impl HistoryView {
             &self.facets,
             &query,
         )
+        .into_iter()
+        .filter(|item| !self.pending_arrivals.contains(&item.id))
+        .filter(|item| match self.filter {
+            HistoryFilter::Pending => item
+                .actions
+                .iter()
+                .any(|action| action.kind.is_decision() && center.action_available(item, action)),
+            HistoryFilter::Failed => item.resolution.as_ref().is_some_and(|resolution| {
+                matches!(resolution.delivery, DeliveryState::Failed { .. })
+            }),
+            _ => true,
+        })
+        .collect()
     }
 
     fn clamp_cursor(&mut self, len: usize) {
@@ -308,12 +422,14 @@ impl HistoryView {
 
     fn set_cursor(&mut self, cursor: usize, cx: &mut Context<Self>) {
         self.cursor = cursor;
-        self.list_scroll.scroll_to_item(cursor);
+        self.reveal_cursor = true;
         cx.notify();
     }
 
     fn toggle_expanded(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if !self.expanded.remove(&id) {
+        let was_open = self.expanded.contains(&id);
+        self.expanded.clear();
+        if !was_open {
             self.expanded.insert(id);
         }
         cx.notify();
@@ -327,7 +443,35 @@ impl HistoryView {
     /// 搜索框有焦点时什么都不做，所有键留给输入（包括 ⌘Z、⌘F）。
     /// 回车只在列表自己持有焦点时等于点当前行：焦点在按钮上时，回车是那个按钮。
     fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.query.focus_handle(cx).is_focused(window) {
+        if self.center.read(cx).comment_has_focus(window, cx) {
+            return;
+        }
+        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            if self.shortcuts_open {
+                self.shortcuts_open = false;
+            } else if self.clear_armed {
+                self.disarm_clear(cx);
+            } else if self.selecting {
+                self.selecting = false;
+                self.selected.clear();
+            } else if let Some((filter, facets, query)) = self.search_scope.take() {
+                self.filter = filter;
+                self.facets = facets;
+                self.query
+                    .update(cx, |state, cx| state.set_value(query, window, cx));
+                window.focus(&self.list_focus, cx);
+            } else if self.query.focus_handle(cx).is_focused(window) {
+                window.focus(&self.list_focus, cx);
+            } else if !self.expanded.is_empty() {
+                self.expanded.clear();
+            } else {
+                return;
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.query.focus_handle(cx).is_focused(window) && event.keystroke.key != "j" {
             return;
         }
         if let Some(handled) = self.command_key(event, window, cx) {
@@ -342,6 +486,10 @@ impl HistoryView {
         let key = event.keystroke.key.as_str();
         let visible = self.visible_now(cx);
         self.clamp_cursor(visible.len());
+        let len = visible.len();
+        let current = visible
+            .get(self.cursor)
+            .map(|item| (item.id, item.click_url.is_none()));
         match key {
             "up" => {
                 cx.stop_propagation();
@@ -349,10 +497,10 @@ impl HistoryView {
             }
             "down" => {
                 cx.stop_propagation();
-                let next = if visible.is_empty() {
+                let next = if len == 0 {
                     0
                 } else {
-                    (self.cursor + 1).min(visible.len() - 1)
+                    (self.cursor + 1).min(len - 1)
                 };
                 self.set_cursor(next, cx);
             }
@@ -362,41 +510,33 @@ impl HistoryView {
             }
             "end" => {
                 cx.stop_propagation();
-                self.set_cursor(visible.len().saturating_sub(1), cx);
+                self.set_cursor(len.saturating_sub(1), cx);
             }
             // 回车点当前行、空格展开或收起当前行。两个键都只在列表自己持有
             // 焦点时才算数：焦点在某个按钮上时，它们属于那个按钮。
             "enter" | "space" if self.list_focus.is_focused(window) => {
-                let Some(item) = visible.get(self.cursor) else {
+                let Some((id, no_url)) = current else {
                     return;
                 };
                 cx.stop_propagation();
-                if key == "space" {
-                    self.toggle_expanded(item.id, cx);
+                if key == "space" || no_url {
+                    self.toggle_expanded(id, cx);
                 } else {
-                    self.send(cx, Command::Tap(item.id));
+                    self.send(cx, Command::Tap(id));
                 }
             }
             "backspace" | "delete" => {
                 let ids = if !self.selected.is_empty() {
                     self.selected.iter().copied().collect::<Vec<_>>()
-                } else if let Some(item) = visible.get(self.cursor) {
-                    vec![item.id]
+                } else if let Some((id, _)) = current {
+                    vec![id]
                 } else {
                     return;
                 };
                 cx.stop_propagation();
-                self.send(cx, Command::RemoveHistory(ids));
-            }
-            "escape" => {
-                if self.clear_armed {
-                    cx.stop_propagation();
-                    self.disarm_clear(cx);
-                } else if !self.selected.is_empty() {
-                    cx.stop_propagation();
-                    self.selected.clear();
-                    cx.notify();
-                }
+                self.center.update(cx, |center, cx| {
+                    center.request_remove_history(ids, window, cx)
+                });
             }
             _ => {}
         }
@@ -430,6 +570,25 @@ impl HistoryView {
                     Some(false)
                 }
             }
+            "j" => {
+                if self.search_scope.is_none() {
+                    self.search_scope = Some((
+                        self.filter,
+                        std::mem::take(&mut self.facets),
+                        self.query.read(cx).value().to_string(),
+                    ));
+                    self.filter = HistoryFilter::All;
+                    self.selected.clear();
+                    self.set_cursor(0, cx);
+                }
+                self.focus_search(window, cx);
+                Some(true)
+            }
+            "/" => {
+                self.shortcuts_open = !self.shortcuts_open;
+                cx.notify();
+                Some(true)
+            }
             "f" => {
                 self.focus_search(window, cx);
                 Some(true)
@@ -460,7 +619,7 @@ impl HistoryView {
         filter: HistoryFilter,
         cx: &mut Context<Self>,
     ) -> Button {
-        let button = Button::new(id).small().label(label);
+        let button = Button::new(id).small().label(label).px_2();
         let button = if self.filter == filter {
             button.primary()
         } else {
@@ -469,12 +628,7 @@ impl HistoryView {
         button.on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
     }
 
-    fn toolbar(
-        &self,
-        visible: &[CardPayload],
-        total: usize,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn toolbar(&self, visible: &[Uuid], total: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let muted_foreground = theme.muted_foreground;
         let muted = theme.muted;
@@ -482,57 +636,133 @@ impl HistoryView {
         let undo_available = self.center.read(cx).undo_available();
         // 行内按钮要回调到这个视图：筛选条和撤销条都从这里拿句柄。
         let view = cx.entity();
-        let visible_ids: Vec<Uuid> = visible.iter().map(|item| item.id).collect();
+        let visible_ids = visible.to_vec();
         let selected_visible = visible_ids
             .iter()
             .filter(|id| self.selected.contains(id))
             .count();
         let all_visible = !visible_ids.is_empty() && selected_visible == visible_ids.len();
         let some_visible = selected_visible > 0 && !all_visible;
-        let ids_for_toggle = visible_ids.clone();
         let selected: Vec<Uuid> = self.selected.iter().copied().collect();
 
         v_flex()
             .w_full()
             .gap_2()
-            .px_4()
-            .pb_3()
+            .px_3()
+            .py_2()
+            .child(
+                Input::new(&self.query)
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .small()
+                            .text_color(muted_foreground),
+                    )
+                    .cleanable(true),
+            )
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
+                    .when(self.selecting, |this| {
+                        this.child(
+                            Checkbox::new("select-visible")
+                                .small()
+                                .checked(all_visible)
+                                .indeterminate(some_visible)
+                                .disabled(visible_ids.is_empty())
+                                .accessibility_label("选择当前列表")
+                                .on_change(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_visible(&visible_ids, cx);
+                                })),
+                        )
+                    })
                     .child(
-                        Checkbox::new("select-visible")
-                            .small()
-                            .checked(all_visible)
-                            .indeterminate(some_visible)
-                            .disabled(visible_ids.is_empty())
-                            .accessibility_label("选择当前列表")
-                            .on_change(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_visible(&ids_for_toggle, cx);
-                            })),
+                        h_flex()
+                            .rounded(radius)
+                            .bg(muted)
+                            .p_0p5()
+                            .child(self.filter_button("filter-all", "全部", HistoryFilter::All, cx))
+                            .child(self.filter_button(
+                                "filter-unread",
+                                "未读",
+                                HistoryFilter::Unread,
+                                cx,
+                            ))
+                            .child(self.filter_button(
+                                "filter-withheld",
+                                "未上屏",
+                                HistoryFilter::Withheld,
+                                cx,
+                            )),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(120.))
-                            .child(Input::new(&self.query)),
+                    .when(
+                        matches!(self.filter, HistoryFilter::Pending | HistoryFilter::Failed),
+                        |this| {
+                            this.child(div().text_xs().text_color(theme.primary).child(
+                                if self.filter == HistoryFilter::Pending {
+                                    "待处理"
+                                } else {
+                                    "未送达"
+                                },
+                            ))
+                        },
                     )
-                    .child(self.filter_button("filter-all", "全部", HistoryFilter::All, cx))
-                    .child(self.filter_button("filter-unread", "未读", HistoryFilter::Unread, cx))
-                    .child(self.filter_button(
-                        "filter-withheld",
-                        "未上屏",
-                        HistoryFilter::Withheld,
-                        cx,
-                    ))
-                    .child(div().text_xs().text_color(muted_foreground).child(format!(
-                        "显示 {} / {}",
-                        visible.len(),
-                        total
-                    ))),
+                    .child(div().flex_1())
+                    .child({
+                        let groups: std::collections::BTreeSet<_> = self
+                            .center
+                            .read(cx)
+                            .history()
+                            .iter()
+                            .filter_map(|item| item.grouping_key().map(str::to_owned))
+                            .collect();
+                        let view = cx.entity();
+                        Button::new("filter-sources")
+                            .xsmall()
+                            .ghost()
+                            .label("筛选")
+                            .dropdown_menu(move |menu, _, _| {
+                                let menu = [
+                                    ("待处理", HistoryFilter::Pending),
+                                    ("未送达", HistoryFilter::Failed),
+                                ]
+                                .into_iter()
+                                .fold(
+                                    menu,
+                                    |menu, (label, filter)| {
+                                        let view = view.clone();
+                                        menu.item(PopupMenuItem::new(label).on_click(
+                                            move |_, _, cx| {
+                                                view.update(cx, |view, cx| {
+                                                    view.set_filter(filter, cx)
+                                                });
+                                            },
+                                        ))
+                                    },
+                                );
+                                groups.iter().fold(menu, |menu, group| {
+                                    let view = view.clone();
+                                    let key = group.clone();
+                                    menu.item(PopupMenuItem::new(group.clone()).on_click(
+                                        move |_, _, cx| {
+                                            view.update(cx, |view, cx| {
+                                                view.toggle_facet(Facet::Group(key.clone()), cx)
+                                            });
+                                        },
+                                    ))
+                                })
+                            })
+                    })
+                    .child(div().text_xs().text_color(muted_foreground).child(
+                        if visible.len() == total {
+                            format!("{total} 条")
+                        } else {
+                            format!("{} / {total} 条", visible.len())
+                        },
+                    )),
             )
             .when(!self.facets.is_empty(), |this| {
                 this.child(
@@ -552,18 +782,22 @@ impl HistoryView {
                                 .enumerate()
                                 .map(|(index, facet)| {
                                     let view = view.clone();
+                                    let label = facet.label();
                                     Button::new(SharedString::from(format!("facet-{index}")))
                                         .xsmall()
                                         .outline()
-                                        .label(format!("{} ×", facet.label()))
-                                        .tooltip("移除这个筛选")
+                                        .max_w_full()
+                                        .overflow_hidden()
+                                        .label(format!("{label} ×"))
+                                        .tooltip(format!("移除筛选 {label}"))
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
                                             view.update(cx, |view, cx| {
                                                 // 按值移除：两次重绘之间连点两下，下标已经不对了。
                                                 view.facets.retain(|existing| existing != &facet);
+                                                view.selected.clear();
                                                 view.cursor = 0;
-                                                view.list_scroll.scroll_to_item(0);
+                                                view.list_scroll.scroll_to(ListOffset::default());
                                                 cx.notify();
                                             });
                                         })
@@ -580,8 +814,9 @@ impl HistoryView {
                                     cx.stop_propagation();
                                     view.update(cx, |view, cx| {
                                         view.facets.clear();
+                                        view.selected.clear();
                                         view.cursor = 0;
-                                        view.list_scroll.scroll_to_item(0);
+                                        view.list_scroll.scroll_to(ListOffset::default());
                                         cx.notify();
                                     });
                                 })
@@ -595,6 +830,7 @@ impl HistoryView {
                 this.child(
                     h_flex()
                         .w_full()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .px_2()
@@ -631,8 +867,10 @@ impl HistoryView {
                                 .ghost()
                                 .icon(IconName::Delete)
                                 .label("删除所选")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.send(cx, Command::RemoveHistory(remove.clone()));
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.center.update(cx, |center, cx| {
+                                        center.request_remove_history(remove.clone(), window, cx)
+                                    });
                                 })),
                         )
                         .child(
@@ -661,7 +899,7 @@ impl HistoryView {
                             div()
                                 .text_xs()
                                 .text_color(muted_foreground)
-                                .child("删除了一条或几条历史。"),
+                                .child("已删除通知"),
                         )
                         .child(div().flex_1())
                         .child(
@@ -681,200 +919,337 @@ impl HistoryView {
             })
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, total: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let unread = self.center.read(cx).unread_count();
         let now = cx.background_executor().now();
         let silenced = self.center.read(cx).is_silenced(now);
-        let silence_text = silence_label(self.center.read(cx).silenced_until_epoch(now));
+        let manual = self.center.read(cx).is_manually_silenced(now);
+        let scheduled = self.center.read(cx).quiet_hours_active();
+        let silence_text = if scheduled {
+            format!("定时静默至 {}", self.center.read(cx).config.quiet_hours.end)
+        } else {
+            silence_label(self.center.read(cx).silenced_until_epoch(now))
+        };
         let center = self.center.clone();
 
         h_flex()
             .w_full()
             .items_center()
             .gap_3()
-            .px_4()
-            .py_3()
+            .px_3()
+            .py_2()
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_lg().font_semibold().child("通知"))
-                    .when(unread > 0, |this| {
-                        this.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .text_xs()
-                                .font_semibold()
-                                .bg(theme.primary)
-                                .text_color(theme.primary_foreground)
-                                .child(format!("{unread} 未读")),
-                        )
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().font_semibold().child("通知中心"))
+                    .when(total > 0, |this| {
+                        this.child(div().text_xs().text_color(theme.muted_foreground).child(
+                            if unread == 0 {
+                                "没有未读通知".to_owned()
+                            } else {
+                                format!("{unread} 条未读")
+                            },
+                        ))
                     })
                     .when(silenced, |this| {
                         this.child(
                             div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_full()
                                 .text_xs()
-                                .bg(theme.muted)
                                 .text_color(theme.muted_foreground)
                                 .child(silence_text),
                         )
                     }),
             )
-            .child(div().flex_1())
             .child(
-                Button::new("toggle-silence")
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(
+                        icon_button(
+                            "toggle-silence",
+                            if silenced {
+                                IconName::BellOff
+                            } else {
+                                IconName::Bell
+                            },
+                            if manual {
+                                "解除手动静默"
+                            } else {
+                                "静默 1 小时"
+                            },
+                        )
+                        .selected(silenced)
+                        .on_click(move |_, _, cx| {
+                            center.update(cx, |center, cx| {
+                                center.handle_command(Command::ToggleSilence, cx)
+                            });
+                        }),
+                    )
+                    .child(
+                        Button::new("history-select")
+                            .small()
+                            .ghost()
+                            .label(if self.selecting { "完成" } else { "选择" })
+                            .disabled(total == 0)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.selecting = !this.selecting;
+                                this.selected.clear();
+                                window.focus(&this.list_focus, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        icon_button("mark-all-read", IconName::CheckCheck, "全部标为已读")
+                            .disabled(unread == 0)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.send(cx, Command::MarkAllRead)),
+                            ),
+                    )
+                    .child(
+                        icon_button("clear-history", IconName::Trash, "清空历史")
+                            .disabled(total == 0 || self.clear_armed)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_armed = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        icon_button("open-settings", IconName::Settings, "设置")
+                            .on_click(|_, _, cx| crate::app::open_settings_window(cx)),
+                    ),
+            )
+    }
+
+    fn clear_confirmation(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .mx_3()
+            .mb_2()
+            .p_2()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .rounded(theme.radius)
+            .bg(theme.danger.opacity(0.10))
+            .child(div().flex_1().min_w_0().text_sm().child("清空所有通知？"))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("cancel-clear")
+                            .small()
+                            .ghost()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| this.disarm_clear(cx))),
+                    )
+                    .child(
+                        Button::new("confirm-clear")
+                            .small()
+                            .danger()
+                            .label("确认清空")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_armed = false;
+                                this.send(cx, Command::ClearHistory);
+                            })),
+                    ),
+            )
+    }
+
+    fn empty_state(&self, no_history: bool, cx: &Context<Self>) -> impl IntoElement {
+        let (icon, title, action) = if no_history {
+            (
+                IconName::Inbox,
+                "暂无通知",
+                Button::new("history-test-notification")
                     .small()
                     .outline()
-                    .icon(IconName::Bell)
-                    .label(if silenced {
-                        "解除静默"
-                    } else {
-                        "静默 1 小时"
-                    })
-                    .on_click(move |_, _, cx| {
-                        center.update(cx, |center, cx| {
-                            center.handle_command(Command::ToggleSilence, cx)
-                        });
-                    }),
+                    .label("发送测试通知")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        crate::app::send_test_notification(&this.center, cx);
+                    })),
             )
-            .child(
-                Button::new("open-settings")
+        } else {
+            (
+                IconName::Search,
+                if self.filter == HistoryFilter::Unread
+                    && self.facets.is_empty()
+                    && self.query.read(cx).value().is_empty()
+                {
+                    "已全部读完"
+                } else {
+                    "没有匹配的通知"
+                },
+                Button::new("history-reset-filters")
                     .small()
-                    .ghost()
-                    .icon(IconName::Settings)
-                    .tooltip("设置")
-                    .on_click(|_, _, cx| crate::app::open_settings_window(cx)),
+                    .outline()
+                    .label("重置搜索和筛选")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.query
+                            .update(cx, |query, cx| query.set_value("", window, cx));
+                        this.filter = HistoryFilter::All;
+                        this.facets.clear();
+                        this.set_cursor(0, cx);
+                        window.focus(&this.list_focus, cx);
+                    })),
             )
+        };
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .justify_center()
+            .id("history-empty-state")
+            .overflow_y_scroll()
+            .p_3()
             .child(
-                Button::new("mark-all-read")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Check)
-                    .label("全部已读")
-                    .disabled(unread == 0)
-                    .on_click(cx.listener(|this, _, _, cx| this.send(cx, Command::MarkAllRead))),
+                Empty::new()
+                    .header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(icon)),
+                            )
+                            .title(EmptyTitle::new().child(title)),
+                    )
+                    .content(EmptyContent::new().child(action)),
             )
-            .children(if self.clear_armed {
-                vec![
-                    Button::new("confirm-clear")
-                        .small()
-                        .primary()
-                        .icon(IconName::Delete)
-                        .label("确认清空")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_armed = false;
-                            this.send(cx, Command::ClearHistory);
-                        }))
-                        .into_any_element(),
-                    Button::new("cancel-clear")
-                        .small()
-                        .ghost()
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_armed = false;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                ]
-            } else {
-                vec![
-                    Button::new("clear-history")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Delete)
-                        .label("清除")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_armed = true;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                ]
-            })
     }
 }
 
 impl Render for HistoryView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (items, read, live_ids) = {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (total, read, live_ids) = {
             let center = self.center.read(cx);
-            let items = center.history().to_vec();
+            let total = center.history().len();
             let read: HashSet<Uuid> = center.read_ids().iter().copied().collect();
             let live_ids: HashSet<Uuid> = center.live().iter().map(|c| c.item.id).collect();
-            (items, read, live_ids)
+            (total, read, live_ids)
         };
         let visible = self.visible_now(cx);
         self.clamp_cursor(visible.len());
+        let ids: Vec<_> = visible.iter().map(|item| item.id).collect();
+        if ids != self.rendered_ids {
+            let anchor = self.list_scroll.logical_scroll_top();
+            self.list_scroll
+                .reset_with_uniform_height(ids.len(), px(86.));
+            if anchor.item_ix > 0
+                && let Some(index) = self
+                    .rendered_ids
+                    .get(anchor.item_ix)
+                    .and_then(|id| ids.iter().position(|x| x == id))
+            {
+                self.list_scroll.scroll_to(ListOffset {
+                    item_ix: index,
+                    ..anchor
+                });
+            }
+            self.rendered_ids = ids;
+        }
+        if self.reveal_cursor && self.cursor < self.list_scroll.item_count() {
+            if self.list_scroll.bounds_for_item(self.cursor).is_some() {
+                self.list_scroll.scroll_to_reveal_item(self.cursor);
+            } else {
+                self.list_scroll.scroll_to(ListOffset {
+                    item_ix: self.cursor,
+                    offset_in_item: px(0.),
+                });
+            }
+            self.reveal_cursor = false;
+        }
         let now = now_epoch();
         let view = cx.entity();
-        let muted_foreground = cx.theme().muted_foreground;
-        let mono = cx.theme().mono_font_family.clone();
+        let theme = cx.theme().clone();
+        let wide = window.viewport_size().width >= px(760.);
+        let detail = wide
+            .then(|| {
+                visible
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| self.expanded.contains(&item.id))
+                    .map(|(i, item)| (i, (*item).clone()))
+            })
+            .flatten();
 
-        let list = if items.is_empty() {
-            v_flex().flex_1().child(
-                Empty::new()
-                    .header(
-                        EmptyHeader::new()
-                            .title(EmptyTitle::new().child("没有通知"))
-                            .description(
-                                EmptyDescription::new()
-                                    .child("向 127.0.0.1:4770/v1/push 发一条试试，它会出现在这里。"),
-                            ),
-                    )
-                    .content(EmptyContent::new().child(
-                        div().text_xs().text_color(muted_foreground).font_family(
-                            mono,
-                        ).child(r#"curl -d '{"title":"你好"}' http://127.0.0.1:4770/v1/push"#),
-                    )),
-            )
-            .into_any_element()
+        let list = if visible.is_empty() {
+            self.empty_state(total == 0, cx).into_any_element()
         } else {
-            let rows = if visible.is_empty() {
-                v_flex()
-                    .flex_1()
-                    .child(
-                        Empty::new().header(
-                            EmptyHeader::new()
-                                .title(EmptyTitle::new().child("没有匹配的通知"))
-                                .description(
-                                    EmptyDescription::new().child("换个筛选，或把搜索清掉。"),
-                                ),
-                        ),
-                    )
-                    .into_any_element()
-            } else {
-                v_flex()
-                    .id("history-list")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.list_scroll)
-                    .children(visible.iter().enumerate().map(|(index, item)| HistoryRow {
-                        item: item.clone(),
-                        read: read.contains(&item.id),
-                        live: live_ids.contains(&item.id),
-                        selected: self.selected.contains(&item.id),
-                        expanded: self.expanded.contains(&item.id),
-                        current: index == self.cursor,
-                        now,
-                        center: self.center.clone(),
-                        view: view.clone(),
-                    }))
-                    .into_any_element()
-            };
-            v_flex()
+            let indices: std::collections::HashMap<_, _> = self
+                .center
+                .read(cx)
+                .history()
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.id, index))
+                .collect();
+            let positions: Vec<_> = visible.iter().map(|item| indices[&item.id]).collect();
+            let view = view.clone();
+            let read = read.clone();
+            let live_ids = live_ids.clone();
+            let theme = theme.clone();
+            div()
+                .id("history-list")
                 .flex_1()
-                .child(self.toolbar(&visible, items.len(), cx))
-                .child(Separator::horizontal())
-                .child(rows)
+                .min_w_0()
+                .h_full()
+                .px_3()
+                .py_2()
+                .child(
+                    list(self.list_scroll.clone(), move |index, _, cx| {
+                        let state = view.read(cx);
+                        let history = state.center.read(cx).history();
+                        let Some(item) = positions.get(index).and_then(|i| history.get(*i)) else {
+                            return div().into_any_element();
+                        };
+                        let section = |item: &CardPayload| {
+                            if item.pinned {
+                                "置顶"
+                            } else {
+                                history_day(item.timestamp, now)
+                            }
+                        };
+                        let label = section(item);
+                        let first = index == 0
+                            || history
+                                .get(positions[index - 1])
+                                .is_none_or(|previous| section(previous) != label);
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .when(first, |this| {
+                                this.child(
+                                    div()
+                                        .px_2()
+                                        .pt_2()
+                                        .pb_1()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(label),
+                                )
+                            })
+                            .child(HistoryRow {
+                                item: item.clone(),
+                                read: read.contains(&item.id),
+                                live: live_ids.contains(&item.id),
+                                selected: state.selected.contains(&item.id),
+                                selecting: state.selecting,
+                                index,
+                                expanded: !wide && state.expanded.contains(&item.id),
+                                detail_pane: false,
+                                detail_open: wide && state.expanded.contains(&item.id),
+                                current: index == state.cursor,
+                                now,
+                                center: state.center.clone(),
+                                view: view.clone(),
+                            })
+                            .into_any_element()
+                    })
+                    .size_full(),
+                )
                 .into_any_element()
         };
 
-        let theme = cx.theme();
         v_flex()
             .id("history-panel")
             .track_focus(&self.list_focus)
@@ -884,9 +1259,75 @@ impl Render for HistoryView {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.header(cx))
+            .child(self.header(total, cx))
+            .when(self.shortcuts_open, |this| {
+                this.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .child("↑↓ 移动　空格展开　↩ 打开原文　⌘F 搜索　⌘J 搜索全部　⌘Z 撤销"),
+                )
+            })
+            .when(self.search_scope.is_some(), |this| {
+                this.child(div().px_3().text_xs().child("搜索全部通知 · Esc 恢复筛选"))
+            })
+            .when(self.clear_armed, |this| {
+                this.child(self.clear_confirmation(cx))
+            })
+            .when(total > 0 || self.center.read(cx).undo_available(), |this| {
+                this.child(self.toolbar(&self.rendered_ids, total, cx))
+            })
             .child(Separator::horizontal())
-            .child(list)
+            .when(!self.pending_arrivals.is_empty(), |this| {
+                this.child(
+                    Button::new("show-new-notifications")
+                        .small()
+                        .ghost()
+                        .label(format!("↑ {} 条新通知", self.pending_arrivals.len()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pending_arrivals.clear();
+                            this.list_scroll.scroll_to(ListOffset::default());
+                            this.set_cursor(0, cx);
+                            window.focus(&this.list_focus, cx);
+                        })),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .child(v_flex().flex_1().min_w_0().h_full().child(list))
+                    .when_some(detail, |this, (index, item)| {
+                        this.child(
+                            v_flex()
+                                .id(SharedString::from(format!("history-detail-{}", item.id)))
+                                .w(relative(0.48))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_y_scroll()
+                                .border_l_1()
+                                .border_color(theme.border)
+                                .p_3()
+                                .child(HistoryRow {
+                                    item: item.clone(),
+                                    read: read.contains(&item.id),
+                                    live: live_ids.contains(&item.id),
+                                    selected: false,
+                                    selecting: self.selecting,
+                                    index,
+                                    expanded: true,
+                                    detail_pane: true,
+                                    detail_open: false,
+                                    current: false,
+                                    now,
+                                    center: self.center.clone(),
+                                    view,
+                                }),
+                        )
+                    }),
+            )
     }
 }
 
@@ -949,7 +1390,11 @@ struct HistoryRow {
     read: bool,
     live: bool,
     selected: bool,
+    selecting: bool,
+    index: usize,
     expanded: bool,
+    detail_pane: bool,
+    detail_open: bool,
     current: bool,
     now: i64,
     center: Entity<NotificationCenter>,
@@ -960,95 +1405,130 @@ impl RenderOnce for HistoryRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let id = self.item.id;
-        let comment = self.center.read(cx).comment_input_for(id);
-        let center_row = self.center.clone();
+        let comment = (!self.detail_open)
+            .then(|| self.center.read(cx).comment_input_for(id))
+            .flatten();
         // 决策已送出（或正在送）的条目不再画决策类按钮。
-        let decided =
-            self.item.resolution.as_ref().is_some_and(|resolution| {
-                !matches!(resolution.delivery, DeliveryState::Failed { .. })
-            });
+        let center = self.center.read(cx);
         let has_actions = self
             .item
             .actions
             .iter()
-            .any(|action| !(decided && action.kind.is_decision()));
+            .any(|action| center.action_available(&self.item, action));
 
         let view = self.view.clone();
+        let row_view = view.clone();
+        let index = self.index;
+        let selecting = self.selecting;
         let selected = self.selected;
         let current = self.current;
         h_flex()
             .id(ElementId::Uuid(id))
-            .group("")
+            .test_support()
             .w_full()
             .items_start()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(theme.border.opacity(0.5))
-            .when(current, |this| this.bg(theme.primary.opacity(0.12)))
+            .gap_2()
+            .p_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(if current {
+                theme.primary.opacity(0.5)
+            } else {
+                theme.border.opacity(0.4)
+            })
+            .bg(if selected {
+                theme.primary.opacity(0.12)
+            } else if self.expanded {
+                theme.muted.opacity(0.5)
+            } else {
+                theme.background
+            })
+            .when(!selected, |this| {
+                this.hover(|this| this.bg(theme.accent.opacity(0.35)))
+            })
             .cursor_pointer()
-            .child({
-                if current {
+            .when(current, |this| {
+                this.child(
                     div()
-                        .w(px(3.))
-                        .h(px(16.))
-                        .mt_1()
+                        .absolute()
+                        .left_0()
+                        .top_2()
+                        .bottom_2()
+                        .w(px(2.))
                         .rounded_full()
                         .bg(theme.primary)
                         .id(SharedString::from(format!("history-cursor-{id}")))
-                        .test_support()
-                        .into_any_element()
-                } else {
-                    div()
-                        .w(px(3.))
-                        .h(px(16.))
-                        .mt_1()
-                        .rounded_full()
-                        .into_any_element()
-                }
+                        .test_support(),
+                )
             })
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 cx.stop_propagation();
-                center_row.update(cx, |center, cx| center.handle_command(Command::Tap(id), cx));
+                row_view.update(cx, |view, cx| {
+                    view.cursor = index;
+                    window.focus(&view.list_focus, cx);
+                    if selecting {
+                        if !view.selected.remove(&id) {
+                            view.selected.insert(id);
+                        }
+                        cx.notify();
+                    } else {
+                        view.toggle_expanded(id, cx);
+                    }
+                });
             })
-            .child(
-                Checkbox::new(SharedString::from(format!("select-{id}")))
-                    .small()
-                    .checked(selected)
-                    .accessibility_label(format!("选择 {}", self.item.title))
-                    .on_change(move |checked, _, cx| {
-                        cx.stop_propagation();
-                        view.update(cx, |this, cx| {
-                            if *checked {
-                                this.selected.insert(id);
-                            } else {
-                                this.selected.remove(&id);
-                            }
-                            cx.notify();
-                        });
-                    }),
-            )
-            .child(
-                div()
-                    .size_2()
-                    .mt_1p5()
-                    .rounded_full()
-                    .bg(theme.primary)
-                    .when(self.read, |this| this.invisible()),
-            )
+            .when(selecting, |this| {
+                this.child(
+                    Checkbox::new(SharedString::from(format!("select-{id}")))
+                        .small()
+                        .checked(selected)
+                        .accessibility_label(format!("选择 {}", self.item.title))
+                        .on_change(move |checked, _, cx| {
+                            cx.stop_propagation();
+                            view.update(cx, |this, cx| {
+                                if *checked {
+                                    this.selected.insert(id);
+                                } else {
+                                    this.selected.remove(&id);
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
+            })
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(self.meta_line(cx))
                     .child(
-                        div()
-                            .text_sm()
-                            .when(!self.read, |this| this.font_semibold())
-                            .line_clamp(2)
-                            .child(self.item.title.clone()),
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_medium()
+                                    .when(!self.read, |this| this.font_semibold())
+                                    .line_clamp(2)
+                                    .child(self.item.title.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .when(!self.read, |this| {
+                                        this.child(
+                                            div().size_1p5().rounded_full().bg(theme.primary),
+                                        )
+                                    })
+                                    .child(format_timestamp(self.item.timestamp, self.now)),
+                            ),
                     )
                     .when(!self.item.body_markdown.trim().is_empty(), |this| {
                         if self.expanded {
@@ -1058,15 +1538,16 @@ impl RenderOnce for HistoryRow {
                                 div()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .line_clamp(3)
+                                    .line_clamp(1)
                                     .child(plain_text(&self.item.body_markdown)),
                             )
                         }
                     })
-                    .when_some(self.item.island.clone(), |this, island| {
-                        this.child(island_view(&island, theme))
-                    })
-                    .when(!self.item.tags.is_empty(), |this| {
+                    .when_some(
+                        self.item.island.clone().filter(|_| self.expanded),
+                        |this, island| this.child(island_view(&island, theme)),
+                    )
+                    .when(!self.detail_open && !self.item.tags.is_empty(), |this| {
                         let view = self.view.clone();
                         this.child(h_flex().flex_wrap().gap_1().text_xs().children(
                             self.item.tags.iter().cloned().map(|tag| {
@@ -1085,10 +1566,24 @@ impl RenderOnce for HistoryRow {
                             }),
                         ))
                     })
-                    .when(has_actions, |this| this.child(self.actions_row(decided)))
-                    .when_some(self.item.resolution.as_ref(), |this, resolution| {
-                        this.child(self.resolution_line(resolution, cx))
-                    })
+                    .when(
+                        self.expanded && !self.selecting && has_actions && comment.is_none(),
+                        |this| this.child(self.actions_row(cx)),
+                    )
+                    .when(
+                        self.item.resolution.is_none()
+                            && self.item.actions.iter().any(|action| {
+                                action.kind.is_decision()
+                                    && center.action_available(&self.item, action)
+                            }),
+                        |this| {
+                            this.child(div().text_xs().text_color(theme.primary).child("待处理"))
+                        },
+                    )
+                    .when_some(
+                        self.item.resolution.as_ref().filter(|_| !self.detail_open),
+                        |this, resolution| this.child(self.resolution_line(resolution, cx)),
+                    )
                     .when_some(comment, |this, input: Entity<InputState>| {
                         this.child(CommentEntry {
                             card: id,
@@ -1096,14 +1591,21 @@ impl RenderOnce for HistoryRow {
                             option: self.center.read(cx).comment_option_for(id).cloned(),
                             center: self.center.downgrade(),
                         })
-                    }),
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .when(!self.detail_open, |this| this.child(self.meta_line(cx)))
+                            .child(self.row_actions()),
+                    ),
             )
-            .child(self.row_actions())
     }
 }
 
 impl HistoryRow {
-    /// 元信息行：置顶标记、紧急度、分组、顶替次数、屏上 / 未上屏、组静音、时间。
+    /// 元信息行：置顶标记、紧急度、分组、顶替次数、屏上 / 未上屏和组静音。
     /// 分组和紧急度能点：点了加进精确筛选。
     fn meta_line(&self, cx: &App) -> AnyElement {
         let theme = cx.theme();
@@ -1120,8 +1622,10 @@ impl HistoryRow {
             _ => theme.muted_foreground,
         };
         let mut line = h_flex()
-            .w_full()
-            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .gap_1()
             .items_center()
             .text_xs()
             .text_color(theme.muted_foreground)
@@ -1158,9 +1662,11 @@ impl HistoryRow {
                 line.child(
                     Button::new(SharedString::from(format!("history-group-{id}")))
                         .xsmall()
-                        .ghost()
+                        .secondary()
+                        .max_w_full()
+                        .overflow_hidden()
                         .label(key.clone())
-                        .tooltip("只看这个分组")
+                        .tooltip(format!("只看分组 {key}"))
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             view.update(cx, |view, cx| {
@@ -1169,29 +1675,32 @@ impl HistoryRow {
                         }),
                 )
             }
-            None => line.child("通知"),
+            None => line,
         };
         line = line
             .when_some(replacement_label(self.item.occurrences), |this, label| {
                 this.child(label)
             })
-            .when(self.live, |this| this.child("· 屏上"))
-            .when(self.item.withheld, |this| this.child("· 未上屏"))
-            .child(div().flex_1());
+            .when(self.live, |this| this.child("屏上"))
+            .when(self.item.withheld, |this| this.child("未上屏"));
         if let Some(key) = group_key {
             let center = self.center.clone();
             line = line.child(
-                Button::new(SharedString::from(format!(
-                    "group-silence-{}",
-                    self.item.id
-                )))
+                icon_button(
+                    SharedString::from(format!("group-silence-{id}")),
+                    if group_silenced {
+                        IconName::BellOff
+                    } else {
+                        IconName::Bell
+                    },
+                    if group_silenced {
+                        "解除分组静音"
+                    } else {
+                        "静音此组 1 小时"
+                    },
+                )
                 .xsmall()
-                .ghost()
-                .label(if group_silenced {
-                    "解除此组"
-                } else {
-                    "静音此组"
-                })
+                .selected(group_silenced)
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     let minutes = if group_silenced { None } else { Some(60.0) };
@@ -1207,48 +1716,28 @@ impl HistoryRow {
                 }),
             );
         }
-        line.child(format_timestamp(self.item.timestamp, self.now))
-            .into_any_element()
+        line.into_any_element()
     }
 
     /// 行里的动作按钮。`decided` = 决策已经送出（或正在送）：这时决策类按钮
     /// 不再画——再点一次等于把同一次批准重发。普通链接不受影响。
     /// 下标仍是动作在原列表里的位置（执行时按它取动作）。
-    fn actions_row(&self, decided: bool) -> AnyElement {
+    fn actions_row(&self, cx: &App) -> AnyElement {
         let id = self.item.id;
         let buttons: Vec<AnyElement> = self
             .item
             .actions
             .iter()
             .enumerate()
-            .filter(|(_, action)| !(decided && action.kind.is_decision()))
+            .filter(|(_, action)| self.center.read(cx).action_available(&self.item, action))
             .map(|(index, action)| {
                 let center = self.center.clone();
                 if action.options.is_empty() {
-                    apply_action_style(
-                        Button::new(SharedString::from(format!("history-action-{id}-{index}")))
-                            .label(action.label.clone())
-                            .small(),
-                        action.style,
-                    )
-                    .tooltip(action_hint(action))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        center.update(cx, |center, cx| {
-                            center.action_clicked(id, index, window, cx)
-                        });
-                    })
-                    .into_any_element()
+                    action_button(&center.downgrade(), id, index, action)
+                        .tooltip(action_hint(action))
+                        .into_any_element()
                 } else {
-                    option_button(
-                        &center.downgrade(),
-                        id,
-                        index,
-                        &action.label,
-                        action.style,
-                        &action.options,
-                        Anchor::TopRight,
-                    )
+                    option_button(&center.downgrade(), id, index, action, Anchor::TopRight)
                 }
             })
             .collect();
@@ -1301,65 +1790,96 @@ impl HistoryRow {
             .into_any_element()
     }
 
-    /// 行尾的竖排小按钮：展开全文、置顶、标已读 / 未读、删除。
+    /// 行尾的管理按钮：展开全文、置顶、标已读 / 未读、删除。
     fn row_actions(&self) -> AnyElement {
         let id = self.item.id;
 
         let view = self.view.clone();
-        let expanded = self.expanded;
+        let expanded = self.expanded || self.detail_open;
         let view_pin = self.view.clone();
         let pinned = self.item.pinned;
-        v_flex()
-            .gap_1()
-            .child(
-                Button::new(SharedString::from(format!("history-expand-{id}")))
-                    .icon(if expanded {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .ghost()
+        h_flex()
+            .flex_shrink_0()
+            .when(!self.detail_pane, |this| {
+                this.child(
+                    icon_button(
+                        SharedString::from(format!("history-expand-{id}")),
+                        if expanded {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        if expanded { "收起" } else { "展开全文" },
+                    )
                     .xsmall()
-                    .tooltip(if expanded { "收起" } else { "展开全文" })
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         view.update(cx, |view, cx| view.toggle_expanded(id, cx));
                     }),
+                )
+            })
+            .when(
+                self.item.click_url.is_some() && !self.selecting && !self.detail_open,
+                |this| {
+                    let center = self.center.clone();
+                    this.child(
+                        icon_button(
+                            SharedString::from(format!("history-link-{id}")),
+                            IconName::ExternalLink,
+                            "打开原文",
+                        )
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            center.update(cx, |center, cx| {
+                                center.handle_command(Command::Tap(id), cx)
+                            });
+                        }),
+                    )
+                },
             )
-            .child(
-                Button::new(SharedString::from(format!("history-pin-{id}")))
-                    .icon(if pinned {
-                        IconName::PinOff
-                    } else {
-                        IconName::Pin
-                    })
-                    .ghost()
+            .when(self.expanded && !self.selecting, |this| {
+                this.child(
+                    icon_button(
+                        SharedString::from(format!("history-pin-{id}")),
+                        if pinned {
+                            IconName::PinOff
+                        } else {
+                            IconName::Pin
+                        },
+                        if pinned { "取消置顶" } else { "置顶" },
+                    )
                     .xsmall()
-                    .tooltip(if pinned { "取消置顶" } else { "置顶" })
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         view_pin.update(cx, |view, cx| {
                             view.send(cx, Command::SetPinned(vec![id], !pinned))
                         });
                     }),
-            )
-            .child({
-                let center = self.center.clone();
-                let label = if self.read {
-                    "标为未读"
-                } else {
-                    "标为已读"
-                };
-                let button_id = if self.read {
-                    format!("mark-unread-{id}")
-                } else {
-                    format!("mark-read-{id}")
-                };
-                let read = self.read;
-                Button::new(SharedString::from(button_id))
+                )
+                .child({
+                    let center = self.center.clone();
+                    let label = if self.read {
+                        "标为未读"
+                    } else {
+                        "标为已读"
+                    };
+                    let button_id = if self.read {
+                        format!("mark-unread-{id}")
+                    } else {
+                        format!("mark-read-{id}")
+                    };
+                    let read = self.read;
+                    icon_button(
+                        SharedString::from(button_id),
+                        if read {
+                            IconName::CircleDot
+                        } else {
+                            IconName::Check
+                        },
+                        label,
+                    )
                     .xsmall()
-                    .ghost()
-                    .label(label)
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         let command = if read {
@@ -1369,20 +1889,22 @@ impl HistoryRow {
                         };
                         center.update(cx, |center, cx| center.handle_command(command, cx));
                     })
-            })
-            .child({
-                let center = self.center.clone();
-                Button::new(SharedString::from(format!("history-delete-{id}")))
-                    .icon(IconName::Close)
-                    .ghost()
+                })
+                .child({
+                    let center = self.center.clone();
+                    icon_button(
+                        SharedString::from(format!("history-delete-{id}")),
+                        IconName::Trash,
+                        "删除",
+                    )
                     .xsmall()
-                    .tooltip("删除")
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         center.update(cx, |center, cx| {
-                            center.handle_command(Command::RemoveHistory(vec![id]), cx)
+                            center.request_remove_history(vec![id], window, cx)
                         });
                     })
+                })
             })
             .into_any_element()
     }

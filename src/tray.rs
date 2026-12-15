@@ -43,6 +43,8 @@ pub const MAX_TRAY_GROUPS: usize = 5;
 pub struct TrayState {
     pub unread: usize,
     pub silenced: bool,
+    pub manually_silenced: bool,
+    pub scheduled_until: Option<String>,
     /// 已静默的组排前面（得能解除），再是最近用过的组。
     pub groups: Vec<TrayGroup>,
 }
@@ -75,8 +77,15 @@ fn item(id: &str, label: impl Into<String>, enabled: bool) -> TrayRow {
 /// 状态 → 菜单行。纯函数：改文案、改顺序都在这里，测试也只测这里。
 pub fn menu_rows(state: &TrayState) -> Vec<TrayRow> {
     let mut rows = vec![
-        item(HISTORY_ID, "历史记录", true),
-        item(SETTINGS_ID, "设置", true),
+        item(
+            HISTORY_ID,
+            if state.unread == 0 {
+                "通知中心".to_owned()
+            } else {
+                format!("通知中心 · {} 条未读", state.unread)
+            },
+            true,
+        ),
         TrayRow::Separator,
         item(
             MARK_ALL_READ_ID,
@@ -85,14 +94,21 @@ pub fn menu_rows(state: &TrayState) -> Vec<TrayRow> {
         ),
         item(
             TOGGLE_SILENCE_ID,
-            if state.silenced {
-                "解除静默"
+            if state.manually_silenced {
+                "解除手动静默"
             } else {
                 "静音 1 小时"
             },
             true,
         ),
     ];
+    if let Some(until) = &state.scheduled_until {
+        rows.push(item(
+            "quiet-hours-status",
+            format!("定时静默至 {until}"),
+            false,
+        ));
+    }
     for group in &state.groups {
         let label = if group.silenced {
             format!("解除「{}」的静音", group.name)
@@ -107,6 +123,7 @@ pub fn menu_rows(state: &TrayState) -> Vec<TrayRow> {
     }
     rows.push(TrayRow::Separator);
     rows.push(item(TEST_CARD_ID, "发一条测试通知", true));
+    rows.push(item(SETTINGS_ID, "设置", true));
     rows.push(item(QUIT_ID, "退出", true));
     rows
 }
@@ -300,6 +317,8 @@ mod tests {
         TrayState {
             unread,
             silenced,
+            manually_silenced: silenced,
+            scheduled_until: None,
             groups: groups
                 .iter()
                 .map(|(name, silenced)| TrayGroup {
@@ -345,7 +364,7 @@ mod tests {
 
         let busy = menu_rows(&state(3, true, &[("ci", true), ("deploy", false)]));
         assert!(labels(&busy).contains(&"全部标为已读（3）"));
-        assert!(labels(&busy).contains(&"解除静默"));
+        assert!(labels(&busy).contains(&"解除手动静默"));
         assert!(labels(&busy).contains(&"解除「ci」的静音"));
         assert!(labels(&busy).contains(&"静音「deploy」1 小时"));
     }

@@ -1,20 +1,15 @@
 //! 横幅文案与卡片交互组件。
 //!
-//! 卡片外壳由 gpui-kit [`Notification`](gpui_kit::component::notification::Notification)
-//! 负责（入退场、关闭按钮、折叠栈）；动作按钮行、状态进度条（`island`）、批注输入、
-//! 「稍后」「静音此组」和「重试」全部走它公开的 `content` 槽，这样：
-//! 1. 1~3 个动作都能在横幅上直接点到，不再藏进历史面板；
-//! 2. `content` 闭包现读 actor 状态，`window.refresh()` 即可原地刷新进度条和按钮状态。
 
 use gpui_kit::{
     assets::IconName,
+    base::ObservedElement,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, StyledExt as _, Theme,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
-        notification::NotificationType,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -28,17 +23,21 @@ use crate::model::{
     NotificationAction, StatusLine, Urgency,
 };
 
-/// `Notification` 外壳：`py_3p5`（28px）+ `border_1`（2px）。
-const CARD_CHROME: f32 = 30.0;
-/// `text_sm` 按 20px 一行估。标题和正文都是这个字号。
-const LINE_HEIGHT: f32 = 20.0;
+// 横幅的边框、内边距与各文本块的固定行高（逻辑像素）。
+const BANNER_PADDING: f32 = 14.0;
+const BANNER_GAP: f32 = 6.0;
+const ICON_TILE: f32 = 26.0;
+const CONTROL_WIDTH: f32 = 22.0;
+const TITLE_LINE: f32 = 19.0;
+const META_LINE: f32 = 15.0;
+const BODY_LINE: f32 = 18.0;
 /// 批注输入行。只在草稿打开时加上。
 const COMMENT_ROW: f32 = 40.0;
 /// 动作按钮行（1~3 个按钮横排，全部走 content 槽）。
 pub const ACTION_ROW: f32 = 36.0;
 /// `island` 状态行 + 进度条。
 pub const ISLAND_ROW: f32 = 28.0;
-/// critical 的「稍后」、分组静音、失败诊断卡的「重试」共用一行系统按钮。
+/// 失败诊断卡的重试行。
 const SYSTEM_ROW: f32 = 34.0;
 /// 菜单项的行高（组件库 popup-menu 的实测值）。
 pub const MENU_ITEM_HEIGHT: f32 = 26.0;
@@ -46,8 +45,6 @@ pub const MENU_ITEM_HEIGHT: f32 = 26.0;
 pub const MENU_PADDING: f32 = 10.0;
 /// 菜单与卡片之间的余量。
 pub const MENU_MARGIN: f32 = 24.0;
-/// 有类型图标时，一行大约排得下的字。动作统一放 content 槽后正文总占满宽。
-const CHARS_PER_LINE: usize = 18;
 
 /// 正文的一块：围栏代码块（各行原样），或去掉 Markdown 记号的文字（一行一项）。
 /// 代码块按行存而不是拼成一个字符串：空行、末尾换行在 join/split 之间会走样。
@@ -129,77 +126,61 @@ pub fn plain_text(markdown: &str) -> String {
     out.trim_end().to_owned()
 }
 
-/// 交给 `Notification::title` / `message` / `with_type` 的那一份。
-/// `kind` 为 `None` 表示 `Urgency::Low`（横幅改挂低调灰铃铛，与 `Normal` 拉开层次）。
 #[derive(Clone, Debug)]
 pub struct ToastCopy {
-    pub title: String,
-    pub message: Option<String>,
-    pub kind: Option<NotificationType>,
+    pub title: SharedString,
+    pub context: SharedString,
+    pub body: SharedString,
 }
 
-pub fn toast_copy(item: &CardPayload, body_max_lines: usize) -> ToastCopy {
-    let mut title = if !item.title.trim().is_empty() {
-        item.title.trim().to_owned()
-    } else if let Some(key) = item.grouping_key() {
-        key.to_owned()
+pub fn toast_copy(item: &CardPayload) -> ToastCopy {
+    let source = item.grouping_key();
+    let title = item.title.trim();
+    let display_title = if title.is_empty() {
+        source.unwrap_or("通知")
     } else {
-        "通知".to_owned()
+        title
     };
+    let mut context = Vec::new();
+    if item.urgency == Urgency::Critical {
+        context.push("需处理".to_owned());
+    }
+    if let Some(source) = source.filter(|_| !title.is_empty()) {
+        context.push(source.to_owned());
+    }
     if item.occurrences > 1 {
-        title.push_str(&format!(" ×{}", item.occurrences));
+        context.push(format!("更新 {} 次", item.occurrences - 1));
     }
-
-    let mut parts = Vec::new();
-    // 分组只在没被拿去当标题时出现。组件没有单独的来源行。
-    if !item.title.trim().is_empty()
-        && let Some(key) = item.grouping_key()
-    {
-        parts.push(key.to_owned());
-    }
-    let body = plain_text(&item.body_markdown);
-    if !body.is_empty() {
-        parts.push(clamp_lines(&body, body_max_lines));
-    }
-    if !item.tags.is_empty() {
-        parts.push(
-            item.tags
-                .iter()
-                .map(|tag| format!("#{tag}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
-    }
-
     ToastCopy {
-        title,
-        message: if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("\n"))
-        },
-        kind: match item.urgency {
-            Urgency::Critical => Some(NotificationType::Error),
-            Urgency::Normal => Some(NotificationType::Info),
-            Urgency::Low => None,
-        },
+        title: display_title.to_owned().into(),
+        context: context.join(" · ").into(),
+        body: plain_text(&item.body_markdown).into(),
     }
 }
 
-/// 组件库卡片的估算高度。没有自绘内容可以实测，窗口按这个贴合。
-/// `action_rows` 是动作按钮折成的行数（见 [`action_row_count`]）。
+/// 顶部横幅窗口在首次布局前的高度估算。
 pub fn toast_card_height(
     copy: &ToastCopy,
+    width: f32,
+    body_max_lines: usize,
     action_rows: usize,
     commenting: bool,
     has_island: bool,
-    has_system_row: bool,
+    system_rows: usize,
 ) -> f32 {
-    let mut lines = wrapped_lines(&copy.title, CHARS_PER_LINE).max(1);
-    if let Some(message) = &copy.message {
-        lines += wrapped_lines(message, CHARS_PER_LINE);
+    // 最深一层会比窗口窄 10%。
+    let inner = (width * 0.90 - 2.0 * BANNER_PADDING - 2.0).max(1.0);
+    let title_width = inner - ICON_TILE - BANNER_GAP * 2.0 - CONTROL_WIDTH * 2.0;
+    let title_height = TITLE_LINE * banner_lines(&copy.title, title_width, 2).max(1) as f32;
+    let meta_height = if copy.context.is_empty() {
+        0.0
+    } else {
+        META_LINE
+    };
+    let mut height = 2.0 * BANNER_PADDING + 2.0 + (title_height + meta_height).max(ICON_TILE) + 4.0;
+    if !copy.body.is_empty() {
+        height += BANNER_GAP + BODY_LINE * banner_lines(&copy.body, inner, body_max_lines) as f32;
     }
-    let mut height = CARD_CHROME + lines as f32 * LINE_HEIGHT + 4.0;
     if has_island {
         height += ISLAND_ROW;
     }
@@ -208,16 +189,432 @@ pub fn toast_card_height(
     } else {
         height += action_rows as f32 * ACTION_ROW;
     }
-    if has_system_row {
-        height += SYSTEM_ROW;
-    }
+    height += SYSTEM_ROW * system_rows as f32;
     height
 }
 
-/// 动作按钮行能用的宽度：卡片宽度减去左右内边距（`px_4`）、边框，以及
-/// 图标后面留给正文的左边距（`ps_6`）。再窄也要按 80px 估，免得估出 0 行。
 pub fn action_row_width(card_width: f32) -> f32 {
-    (card_width - 58.0).max(80.0)
+    (card_width * 0.90 - 2.0 * BANNER_PADDING - 2.0).max(80.0)
+}
+
+pub(crate) fn body_overflows(text: &str, width: f32, limit: usize) -> bool {
+    banner_lines(text, width, limit + 1) > limit
+}
+
+fn banner_lines(text: &str, width: f32, limit: usize) -> usize {
+    text.lines()
+        .map(|line| {
+            let length: f32 = line
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii() {
+                        NARROW_CHAR
+                    } else {
+                        WIDE_CHAR
+                    }
+                })
+                .sum();
+            ((length / width.max(1.0)).ceil() as usize).max(1)
+        })
+        .sum::<usize>()
+        .min(limit)
+}
+
+use crate::config::{ToastSettings, ToastStyle};
+
+#[derive(Clone, Copy)]
+pub(crate) struct BannerStyle {
+    pub background: Hsla,
+    pub ink: Hsla,
+    pub secondary: Hsla,
+    pub accent: Hsla,
+    pub radius: f32,
+    pub size: f32,
+    pub padding: f32,
+    pub opacity: f32,
+    pub kind: ToastStyle,
+}
+
+impl BannerStyle {
+    pub fn text_width(&self, width: f32) -> f32 {
+        let icon = match self.kind {
+            ToastStyle::Windows11 => 0.,
+            ToastStyle::Windows10 => 48.,
+            _ => 40.,
+        };
+        ((width - 2. * self.padding - icon - 2.) * 14. / self.size).max(1.)
+    }
+    pub fn omitted(&self, item: &CardPayload, settings: &ToastSettings) -> bool {
+        body_overflows(
+            &plain_text(&item.body_markdown),
+            self.text_width(settings.width),
+            settings.body_max_lines,
+        )
+    }
+
+    pub fn metrics(settings: &ToastSettings) -> (f32, f32) {
+        let i = settings.style.index();
+        let p = &settings.profiles[i];
+        (
+            p.padding.unwrap_or([14., 16., 16., 14.][i]),
+            p.font_size.unwrap_or([13., 14., 14., 14.][i]),
+        )
+    }
+    pub fn resolve(settings: &ToastSettings, theme: &Theme) -> Self {
+        let kind = settings.style;
+        let i = kind.index();
+        let p = &settings.profiles[i];
+        let (padding, size) = Self::metrics(settings);
+        let dark = theme.is_dark();
+        let base = match (kind, dark) {
+            (ToastStyle::MacOs, false) => [0xf7f7fa, 0x161619, 0x53545b, 0x007aff],
+            (ToastStyle::MacOs, true) => [0x29292d, 0xffffff, 0xd1d1d6, 0x409cff],
+            (ToastStyle::Windows11, false) => [0xf3f3f3, 0x181818, 0x565656, 0x0067c0],
+            (ToastStyle::Windows11, true) => [0x282828, 0xffffff, 0xd6d6d6, 0x60cdff],
+            (ToastStyle::Windows10, false) => [0xf2f2f2, 0x111111, 0x484848, 0x0078d4],
+            (ToastStyle::Windows10, true) => [0x202020, 0xffffff, 0xcccccc, 0x0078d4],
+            _ => [0; 4],
+        };
+        let mut colors = if kind == ToastStyle::Legacy {
+            [
+                theme.popover,
+                theme.foreground,
+                theme.muted_foreground,
+                theme.primary,
+            ]
+        } else {
+            base.map(|c| Hsla::from(rgb(c)))
+        };
+        let overrides = if dark { &p.dark } else { &p.light };
+        for (c, value) in colors.iter_mut().zip(overrides) {
+            if let Some(raw) = value
+                && let Ok(parsed) = gpui_kit::component::try_parse_color(raw)
+            {
+                *c = parsed;
+            }
+        }
+        let [background, ink, secondary, accent] = colors;
+        let opacity = p.opacity.unwrap_or([88., 96., 100., 100.][i]);
+        Self {
+            background: background.opacity(opacity / 100.),
+            ink,
+            secondary,
+            accent,
+            radius: p
+                .radius
+                .unwrap_or([18., 8., 0., f32::from(theme.radius_lg)][i]),
+            size,
+            padding,
+            kind,
+            opacity,
+        }
+    }
+}
+
+pub(crate) struct BannerCard<'a> {
+    pub style: BannerStyle,
+    pub item: &'a CardPayload,
+    pub prepared: Option<&'a ToastCopy>,
+    pub body_lines: usize,
+    pub content: Option<AnyElement>,
+    pub center: Option<&'a WeakEntity<NotificationCenter>>,
+    pub countdown: Option<f32>,
+    pub allow_tap: bool,
+    pub full_text: bool,
+    pub stack_count: usize,
+    pub opacity: f32,
+}
+
+impl BannerCard<'_> {
+    pub(crate) fn render(self, cx: &App) -> ObservedElement<Stateful<Div>> {
+        let copy = self
+            .prepared
+            .cloned()
+            .unwrap_or_else(|| toast_copy(self.item));
+        let theme = cx.theme();
+        let id = self.item.id;
+        let (icon, accent) = match self.item.urgency {
+            Urgency::Low => (IconName::Bell, theme.muted_foreground),
+            Urgency::Normal => (IconName::Bell, theme.info),
+            Urgency::Critical => (IconName::TriangleAlert, theme.danger),
+        };
+        let style = self.style;
+        let win11 = style.kind == ToastStyle::Windows11;
+        let ten = style.kind == ToastStyle::Windows10;
+        let tile = if win11 {
+            18.
+        } else if ten {
+            40.
+        } else {
+            32.
+        };
+        let icon =
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(tile))
+                .flex_shrink_0()
+                .rounded(px(if ten { 0. } else { tile * 0.22 }))
+                .bg(style.accent.opacity(0.15))
+                .child(Icon::new(icon).small().text_color(
+                    if self.item.urgency == Urgency::Critical {
+                        accent
+                    } else {
+                        style.accent
+                    },
+                ));
+        let mut menu = None;
+        let mut controls = h_flex().w(px(CONTROL_WIDTH * 2.)).flex_shrink_0();
+        if let Some(center) = self.center {
+            let weak = center.clone();
+            controls = controls
+                .child(
+                    Button::new(SharedString::from(format!("toast-manage-{id}")))
+                        .xsmall()
+                        .ghost()
+                        .w(px(CONTROL_WIDTH))
+                        .label("•••")
+                        .tooltip("管理通知")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = weak.update(cx, |c, cx| c.toggle_toast_menu(id, cx));
+                        }),
+                )
+                .child(banner_control(id, center, false));
+            if let Some(actor) = center.upgrade()
+                && actor.read(cx).toast_menu == Some(id)
+            {
+                menu = Some(actor.read(cx).management(self.item, center, cx));
+            }
+        } else {
+            controls = controls.text_color(style.secondary).child("•••　×");
+        }
+        let meta = div()
+            .line_height(px(META_LINE))
+            .text_xs()
+            .text_color(if self.item.urgency == Urgency::Critical {
+                accent
+            } else {
+                style.secondary
+            })
+            .truncate()
+            .child(copy.context.clone());
+        let title = div()
+            .text_size(px(style.size))
+            .line_height(px(style.size * 1.38))
+            .font_semibold()
+            .line_clamp(2)
+            .child(copy.title);
+        let body = (!copy.body.is_empty()).then(|| {
+            div()
+                .text_size(px(style.size))
+                .line_height(px(style.size * 1.38))
+                .text_color(style.secondary)
+                .line_clamp(self.body_lines)
+                .child(copy.body)
+        });
+        let mut summary = v_flex()
+            .id(SharedString::from(format!("toast-summary-{id}")))
+            .test_support()
+            .gap_1()
+            .when_some(self.center.filter(|_| self.allow_tap), |summary, center| {
+                let center = center.clone();
+                summary.cursor_pointer().on_click(move |_, window, cx| {
+                    let _ = center.update(cx, |center, cx| {
+                        center.request_close_banner(id, false, true, window, cx)
+                    });
+                })
+            });
+        let text = v_flex().flex_1().min_w_0().overflow_hidden();
+        if win11 {
+            summary = summary
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(icon)
+                        .child(div().flex_1().min_w_0().child(meta))
+                        .child(controls),
+                )
+                .children(menu)
+                .child(title)
+                .children(body);
+        } else {
+            let mut text = text;
+            if ten {
+                text = text
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .child(div().flex_1().min_w_0().child(title))
+                            .child(controls),
+                    )
+                    .children(menu)
+                    .children(body)
+                    .when(!copy.context.is_empty(), |t| t.child(meta));
+            } else if copy.context.is_empty() {
+                text = text
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .child(div().flex_1().min_w_0().child(title))
+                            .child(controls),
+                    )
+                    .children(menu)
+                    .children(body);
+            } else {
+                text = text
+                    .child(
+                        h_flex()
+                            .child(div().flex_1().min_w_0().child(meta))
+                            .child(controls),
+                    )
+                    .children(menu)
+                    .child(title)
+                    .children(body);
+            }
+            summary = summary.child(h_flex().items_start().gap_2().child(icon).child(text));
+        }
+
+        v_flex()
+            .id(if self.center.is_some() {
+                "notification"
+            } else {
+                "notification-exit"
+            })
+            .test_support()
+            .relative()
+            .w_full()
+            .gap(px(BANNER_GAP))
+            .p(px(style.padding))
+            .rounded(px(style.radius))
+            .border_1()
+            .border_color(theme.border)
+            .bg(style.background)
+            .text_color(style.ink)
+            .opacity(self.opacity)
+            .shadow(vec![BoxShadow {
+                color: hsla(0., 0., 0., 0.18 * self.opacity.powi(3)),
+                offset: point(px(0.), px(3.)),
+                blur_radius: px(8.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .when_some(self.center, |card, center| {
+                let center = center.clone();
+                card.occlude().on_aux_click(move |event, window, cx| {
+                    if event.is_middle_click() {
+                        let _ = center.update(cx, |center, cx| {
+                            center.request_close_banner(id, false, false, window, cx)
+                        });
+                    }
+                })
+            })
+            .child(summary)
+            .when(self.full_text || self.stack_count > 1, |this| {
+                let count = self.stack_count;
+                let weak = self.center.cloned();
+                let live = weak.is_some();
+                this.child(
+                    h_flex()
+                        .flex_wrap()
+                        .when(count > 1, |row| {
+                            row.child(
+                                Button::new("toast-expand")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(format!("展开全部 {count} 条"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(weak) = &weak {
+                                            let _ =
+                                                weak.update(cx, |c, cx| c.set_expanded(true, cx));
+                                        }
+                                    }),
+                            )
+                        })
+                        .when(self.full_text, |row| {
+                            row.child(
+                                Button::new("toast-full")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("查看全文")
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if live {
+                                            crate::app::show_notification_history(
+                                                Some(id),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                            )
+                        })
+                        .when(count > 1, |row| {
+                            row.child(
+                                Button::new("toast-open-history")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("全部历史")
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        crate::app::show_notification_history(None, window, cx);
+                                    }),
+                            )
+                        }),
+                )
+            })
+            .children(self.content)
+            .when_some(self.countdown, |card, fraction| {
+                card.child(
+                    div()
+                        .absolute()
+                        .left(px(BANNER_PADDING + 2.0))
+                        .right(px(BANNER_PADDING + 2.0))
+                        .bottom(px(4.0))
+                        .h(px(2.0))
+                        .rounded_full()
+                        .bg(style.accent.opacity(0.14))
+                        .child(
+                            div()
+                                .id("toast-countdown-fill")
+                                .test_support()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_full()
+                                .bg(style.accent.opacity(0.8)),
+                        ),
+                )
+            })
+    }
+}
+
+pub(crate) fn banner_control(
+    card: Uuid,
+    center: &WeakEntity<NotificationCenter>,
+    unread: bool,
+) -> Button {
+    let (suffix, icon, label) = if unread {
+        ("unread", IconName::Inbox, "收起并标为未读")
+    } else {
+        ("close", IconName::Close, "关闭并标为已读")
+    };
+    let center = center.clone();
+    Button::new(SharedString::from(format!("toast-{suffix}-{card}")))
+        .xsmall()
+        .ghost()
+        .w(px(CONTROL_WIDTH))
+        .h(px(CONTROL_WIDTH))
+        .icon(icon)
+        .tooltip(label)
+        .accessibility_label(label)
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = center.update(cx, |center, cx| {
+                center.request_close_banner(card, unread, false, window, cx)
+            });
+        })
 }
 
 /// 按钮之间的间距（`gap_1`）。
@@ -265,27 +662,6 @@ pub fn action_row_count(actions: &[NotificationAction], row_width: f32) -> usize
     rows
 }
 
-fn wrapped_lines(text: &str, chars_per_line: usize) -> usize {
-    let width = chars_per_line.max(1);
-    text.lines()
-        .map(|line| line.chars().count().max(1).div_ceil(width))
-        .sum()
-}
-
-fn clamp_lines(text: &str, max: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if max == 0 || lines.len() <= max {
-        return text.to_owned();
-    }
-    let mut kept = lines[..max - 1].join("\n");
-    if !kept.is_empty() {
-        kept.push('\n');
-    }
-    kept.push('…');
-    kept
-}
-
-/// 把 `island.icon` 语义名映射到 Lucide 图标；未知名字当作 emoji / 短文本直接展示。
 pub fn island_icon_name(raw: &str) -> Option<IconName> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "check" | "done" | "success" => Some(IconName::CircleCheck),
@@ -307,6 +683,14 @@ pub fn island_icon_name(raw: &str) -> Option<IconName> {
 
 /// 渲染 `island` 状态行 + 真实进度条（横幅和历史面板共用）。
 pub fn island_view(island: &StatusLine, theme: &Theme) -> AnyElement {
+    status_view(island, theme, theme.primary, theme.muted_foreground)
+}
+pub(crate) fn status_view(
+    island: &StatusLine,
+    theme: &Theme,
+    accent: Hsla,
+    secondary: Hsla,
+) -> AnyElement {
     let pct = island
         .progress
         .map(|p| (p.clamp(0.0, 1.0) * 100.0).round() as i32);
@@ -328,11 +712,11 @@ pub fn island_view(island: &StatusLine, theme: &Theme) -> AnyElement {
         .items_center()
         .gap_1p5()
         .text_xs()
-        .text_color(theme.muted_foreground);
+        .text_color(secondary);
 
     if let Some(raw) = icon_raw {
         if let Some(name) = island_icon_name(&raw) {
-            header = header.child(Icon::new(name).xsmall().text_color(theme.primary));
+            header = header.child(Icon::new(name).xsmall().text_color(accent));
         } else {
             header = header.child(div().child(raw));
         }
@@ -361,7 +745,7 @@ pub fn island_view(island: &StatusLine, theme: &Theme) -> AnyElement {
                         .h_full()
                         .w(relative(fraction))
                         .rounded_full()
-                        .bg(theme.primary),
+                        .bg(accent),
                 ),
         );
     }
@@ -405,6 +789,11 @@ pub fn group_silence_button(
     let group = group.to_owned();
     let minutes = if silenced { None } else { Some(60.0) };
     Button::new(SharedString::from(format!("toast-silence-{card}")))
+        .tooltip(if silenced {
+            "恢复本组通知"
+        } else {
+            "静音此组 1 小时，当前通知保留"
+        })
         .label(if silenced {
             "解除此组"
         } else {
@@ -415,6 +804,7 @@ pub fn group_silence_button(
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             let _ = center.update(cx, |center, cx| {
+                center.dismiss_management(card, cx);
                 center.handle_command(
                     Command::SilenceGroup {
                         group: group.clone(),
@@ -428,15 +818,17 @@ pub fn group_silence_button(
 
 /// 阻塞中的 critical 才有的系统按钮。点了立刻结束阻塞，改跑稍后倒计时。
 /// 不进入发送方的 `actions`，也不冒泡成一次「点卡片」。
-pub fn later_button(center: &WeakEntity<NotificationCenter>, card: Uuid) -> Button {
+pub fn later_button(center: &WeakEntity<NotificationCenter>, card: Uuid, seconds: f64) -> Button {
     let center = center.clone();
     Button::new(ElementId::NamedInteger("later".into(), 0))
         .label("稍后")
+        .tooltip(format!("解除阻塞，约 {seconds:.0} 秒后收起"))
         .small()
         .ghost()
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             let _ = center.update(cx, |center, cx| {
+                center.dismiss_management(card, cx);
                 center.handle_command(Command::Snooze(card), cx)
             });
         })
@@ -468,23 +860,26 @@ pub fn action_button(
     center: &WeakEntity<NotificationCenter>,
     card: Uuid,
     index: usize,
-    label: &str,
-    style: ActionStyle,
+    action: &NotificationAction,
 ) -> Button {
+    let enabled = center.upgrade().is_some();
     let center = center.clone();
     let id = card;
+    let action = action.clone();
     apply_action_style(
         Button::new(ElementId::NamedInteger("action".into(), index as u64))
-            .label(label.to_owned())
+            .label(action.label.clone())
+            .max_w_full()
             .small(),
-        style,
+        action.style,
     )
+    .disabled(!enabled)
     .on_click(move |_, window, cx| {
         // 卡片本体的 on_click 是「点了就读/打开并关闭」；按钮是另一个
         // 意图，不能让它冒泡成一次 tap。
         cx.stop_propagation();
         let _ = center.update(cx, |center, cx| {
-            center.action_clicked(id, index, window, cx)
+            center.request_action(id, index, &action, None, window, cx)
         });
     })
 }
@@ -494,34 +889,43 @@ pub fn option_button(
     center: &WeakEntity<NotificationCenter>,
     card: Uuid,
     index: usize,
-    label: &str,
-    style: ActionStyle,
-    options: &[ActionOption],
+    action: &NotificationAction,
     anchor: Anchor,
 ) -> AnyElement {
+    let enabled = center.upgrade().is_some();
     let center = center.clone();
-    let items: Vec<ActionOption> = options.to_vec();
+    let action = action.clone();
     let id = card;
     let menu_center = center.clone();
     apply_action_style(
         Button::new(ElementId::NamedInteger("option".into(), index as u64))
-            .label(label.to_owned())
+            .label(action.label.clone())
+            .max_w_full()
             .small(),
-        style,
+        action.style,
     )
+    .disabled(!enabled)
     .dropdown_caret(true)
     // 卡片本体的 on_click 是「点了就读/关闭」：按钮是另一个意图，
     // 不能让它冒泡成一次 tap（否则菜单刚开就被卡片关掉）。
     .on_click(|_, _, cx| cx.stop_propagation())
     .dropdown_menu_with_anchor(anchor, move |menu, _, _| {
-        items.iter().fold(menu, |menu, option| {
+        action.options.iter().fold(menu, |menu, option| {
+            let expected = action.clone();
             let center = menu_center.clone();
             let option = option.clone();
             menu.item(
                 PopupMenuItem::new(option.label.clone()).on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     let _ = center.update(cx, |center, cx| {
-                        center.select_option(id, index, option.clone(), window, cx)
+                        center.request_action(
+                            id,
+                            index,
+                            &expected,
+                            Some(option.clone()),
+                            window,
+                            cx,
+                        )
                     });
                 }),
             )
@@ -541,27 +945,26 @@ pub fn action_buttons_row(
     card: Uuid,
     actions: &[NotificationAction],
     anchor: Anchor,
+    exclude_replies: bool,
 ) -> AnyElement {
     h_flex()
         .w_full()
         .flex_wrap()
         .gap_1()
         .mt_1()
-        .children(actions.iter().enumerate().map(|(index, action)| {
-            if action.options.is_empty() {
-                action_button(center, card, index, &action.label, action.style).into_any_element()
-            } else {
-                option_button(
-                    center,
-                    card,
-                    index,
-                    &action.label,
-                    action.style,
-                    &action.options,
-                    anchor,
-                )
-            }
-        }))
+        .children(
+            actions
+                .iter()
+                .enumerate()
+                .filter(|(_, action)| !exclude_replies || !matches!(action.kind, ActionKind::Reply))
+                .map(|(index, action)| {
+                    if action.options.is_empty() {
+                        action_button(center, card, index, action).into_any_element()
+                    } else {
+                        option_button(center, card, index, action, anchor)
+                    }
+                }),
+        )
         .into_any_element()
 }
 
@@ -580,9 +983,17 @@ impl RenderOnce for CommentEntry {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.card;
         let center = self.center.clone();
+        let escape_center = self.center.clone();
         let cancel_center = self.center.clone();
         let theme = cx.theme().clone();
         h_flex()
+            .id("comment-entry")
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    let _ = escape_center.update(cx, |center, cx| center.cancel_comment(cx));
+                }
+            })
             .w_full()
             .gap_2()
             .items_center()
@@ -605,6 +1016,7 @@ impl RenderOnce for CommentEntry {
                     .small()
                     .primary()
                     .label("发送")
+                    .tooltip("发送批注与决策 ⌘↩")
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let _ =
@@ -706,52 +1118,35 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn toast_copy_distinguishes_urgency_and_delegates_island_and_actions_to_content() {
+    fn toast_copy_prioritizes_title_source_and_plain_body() {
         let mut item = CardPayload::minimal("  构建失败  ");
         item.body_markdown = "**main** 未通过".into();
         item.group = Some("ci".into());
         item.tags = vec!["rust".into()];
         item.occurrences = 2;
         item.urgency = Urgency::Critical;
-        item.island = Some(StatusLine {
-            text: Some("deploying".into()),
-            icon: Some("rocket".into()),
-            progress: Some(0.4),
-        });
-        item.actions = vec![action("通过"), action("拒绝")];
 
-        let copy = toast_copy(&item, 4);
-        assert_eq!(copy.title, "构建失败 ×2");
-        // island 和全部动作都改走 content 槽可视化组件，正文不再拼降级文本。
-        assert_eq!(copy.message.as_deref(), Some("ci\nmain 未通过\n#rust"));
-        assert!(matches!(copy.kind, Some(NotificationType::Error)));
-
-        let mut low = CardPayload::minimal("后台同步");
-        low.urgency = Urgency::Low;
-        assert!(toast_copy(&low, 4).kind.is_none(), "Low 与 Normal 视觉分层");
+        let copy = toast_copy(&item);
+        assert_eq!(copy.title, "构建失败");
+        assert_eq!(copy.context, "需处理 · ci · 更新 1 次");
+        assert_eq!(copy.body, "main 未通过");
     }
 
     #[::core::prelude::v1::test]
     fn empty_title_falls_back_without_repeating_the_group() {
         let mut item = CardPayload::minimal("   ");
         item.group = Some("mail".into());
-        let copy = toast_copy(&item, 4);
+        let copy = toast_copy(&item);
         assert_eq!(copy.title, "mail");
-        assert_eq!(copy.message, None);
-        assert!(matches!(copy.kind, Some(NotificationType::Info)));
-
-        let bare = toast_copy(&CardPayload::minimal(""), 4);
-        assert_eq!(bare.title, "通知");
+        assert!(copy.context.is_empty());
+        assert!(copy.body.is_empty());
+        assert_eq!(toast_copy(&CardPayload::minimal("")).title, "通知");
     }
 
     #[::core::prelude::v1::test]
-    fn long_body_is_clamped_before_it_reaches_the_component() {
-        let mut item = CardPayload::minimal("t");
-        item.body_markdown = "a\nb\nc\nd\ne".into();
-        let copy = toast_copy(&item, 4);
-        assert_eq!(copy.message.as_deref(), Some("a\nb\nc\n…"));
-        let shorter = toast_copy(&item, 2);
-        assert_eq!(shorter.message.as_deref(), Some("a\n…"));
+    fn estimated_body_lines_respect_both_width_and_line_limit() {
+        assert_eq!(banner_lines("a\nb\nc\nd\ne", 80.0, 4), 4);
+        assert_eq!(banner_lines("长".repeat(20).as_str(), 80.0, 10), 4);
     }
 
     #[::core::prelude::v1::test]
@@ -777,46 +1172,29 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn height_grows_with_text_actions_island_comment_and_system_row() {
-        let short = ToastCopy {
-            title: "hi".into(),
-            message: None,
-            kind: Some(NotificationType::Info),
-        };
+        let short = toast_copy(&CardPayload::minimal("hi"));
         let tall = ToastCopy {
-            title: "hi".into(),
-            message: Some("one\ntwo".into()),
-            kind: Some(NotificationType::Info),
+            body: "one\ntwo".into(),
+            ..short.clone()
         };
-        let base = toast_card_height(&short, 0, false, false, false);
-        assert!(toast_card_height(&tall, 0, false, false, false) > base);
+        let height = |copy, rows, comment, island, system: bool| {
+            toast_card_height(copy, 382., 4, rows, comment, island, usize::from(system))
+        };
+        let base = height(&short, 0, false, false, false);
+        assert!(height(&tall, 0, false, false, false) > base);
+        assert_eq!(height(&short, 1, false, false, false), base + ACTION_ROW);
         assert_eq!(
-            toast_card_height(&short, 1, false, false, false),
-            base + ACTION_ROW
+            height(&short, 2, false, false, false),
+            base + ACTION_ROW * 2.0
         );
-        assert_eq!(
-            toast_card_height(&short, 2, false, false, false),
-            base + ACTION_ROW * 2.0,
-            "按钮折成两行就多一行的高度"
-        );
-        assert_eq!(
-            toast_card_height(&short, 1, true, false, false),
-            base + COMMENT_ROW,
-            "批注草稿开着时动作按钮让位给输入行"
-        );
-        assert_eq!(
-            toast_card_height(&short, 0, false, true, false),
-            base + ISLAND_ROW
-        );
-        assert_eq!(
-            toast_card_height(&short, 0, false, false, true),
-            base + SYSTEM_ROW
-        );
+        assert_eq!(height(&short, 1, true, false, false), base + COMMENT_ROW);
+        assert_eq!(height(&short, 0, false, true, false), base + ISLAND_ROW);
+        assert_eq!(height(&short, 0, false, false, true), base + SYSTEM_ROW);
     }
 
     #[::core::prelude::v1::test]
     fn action_rows_follow_the_available_width() {
-        // 默认 382px 宽的卡片：382 - 32（内边距）- 2（边框）- 24（图标后的左边距）。
-        assert_eq!(action_row_width(382.0), 324.0);
+        assert!((action_row_width(382.0) - 313.8).abs() < 0.01);
         assert_eq!(action_row_width(20.0), 80.0, "再窄也按 80px 估");
 
         let short = [action("允许"), action("驳回")];

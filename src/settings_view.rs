@@ -1,32 +1,42 @@
-//! 设置面板：改配置、落盘。
+//! 设置面板：macOS「系统设置」样式的两栏面板。
 //!
-//! 面板是配置的**唯一写入口**：每个字段的改动都交给 actor
-//! （`NotificationCenter::set_config`），actor 当场生效（主题、计时、横幅
-//! 几何）并防抖后写回 `settings.json`。面板自己不存配置——它读 actor 的
-//! `config`，所以面板显示的永远是运行时真正在用的那份。
+//! 左栏固定 215px：搜索框 + 带彩色图标块的页面列表；右栏是居中的页标题、
+//! 圆角卡片列表和底部状态条。组件库自带的 `Settings` 是 shadcn 形状
+//! （可拖宽的侧栏、线框图标、带重置按钮的页头、无卡片的分组），做不出
+//! 原生的样子，所以壳在这里自己画；页面本身仍是数据（[`Page`] →
+//! [`Group`] → [`Row`]），行里的控件复用组件库的 Switch / Input / 下拉。
+//!
+//! 横幅在独立草稿中预览，应用时只合并横幅字段。其他设置仍即时生效。
 //!
 //! 没碰过的字段不进文件：`Option` 字段保持 `None`，主题覆盖仍由组件库的
 //! 默认值兜底；面板只显示生效值，不擅自把默认值写死进文件。
 //! 字体从本机字体列表里选，颜色用色盘选。两项都有「跟随默认」，选它等于写回 `None`。
 
+use std::rc::Rc;
+
 use gpui_kit::{
     assets::IconName,
+    base::{ElementExt as _, Root, TestSupportExt as _},
     component::{
-        ActiveTheme as _, Colorize as _, Sizable as _,
+        ActiveTheme as _, Colorize as _, Icon, Selectable as _, Sizable as _, Theme,
         button::{Button, ButtonVariants as _},
         color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect},
         h_flex,
-        setting::{
-            NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
-            SettingsState,
-        },
+        input::{Input, InputEvent, InputState, NumberInput},
+        menu::{DropdownMenu as _, PopupMenuItem},
+        scroll::ScrollableElement as _,
+        setting::NumberFieldOptions,
+        slider::{Slider, SliderEvent, SliderState},
+        switch::Switch,
         try_parse_color, v_flex,
     },
     prelude::FluentBuilder as _,
     *,
 };
 
+use crate::card::{BannerCard, BannerStyle, status_view};
 use crate::center::{Command, ConfigSaveState, NotificationCenter, refresh_appearance};
+use crate::config::ToastStyle;
 use crate::config::{
     Config, SYSTEM_SOUNDS, SystemNotificationMode, ThemeAppearance, ThemeColors, ThemeSettings,
     ToastPosition,
@@ -35,16 +45,282 @@ use crate::model::{
     ActionKind, ActionOption, ActionStyle, CardPayload, NotificationAction, StatusLine, Urgency,
 };
 
+/// 侧栏宽度，与系统设置一致。不可拖：原生就不让拖。
+const SIDEBAR_W: f32 = 215.;
+/// 一行的高度。带说明的行会更高。
+const ROW_MIN_H: f32 = 34.;
+/// 卡片圆角。
+const CARD_RADIUS: f32 = 10.;
+/// 侧栏里从这里开始新的一段（前面留一道空隙，不加标题，和系统设置一样）。
+const SECTION_BREAKS: [usize; 1] = [4];
+
+type Reader<T> = Rc<dyn Fn(&App) -> T>;
+type Writer<T> = Rc<dyn Fn(T, &mut App)>;
+type RenderFn = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+/// 行右侧的控件。读取和写入都是闭包：读 actor 的配置，写经 `apply` 交给 actor。
+pub(crate) enum Field {
+    Switch {
+        read: Reader<bool>,
+        write: Writer<bool>,
+    },
+    Number {
+        options: NumberFieldOptions,
+        read: Reader<f64>,
+        write: Writer<f64>,
+    },
+    Text {
+        read: Reader<SharedString>,
+        write: Writer<SharedString>,
+    },
+    Dropdown {
+        options: Vec<(SharedString, SharedString)>,
+        scrollable: bool,
+        read: Reader<SharedString>,
+        write: Writer<SharedString>,
+    },
+    /// 整块自定义内容（预览、监听状态、测试按钮、工坊）。
+    Element(RenderFn),
+}
+
+/// 一行：左边标题和说明，右边控件；没标题就是一整块自定义内容。
+pub(crate) struct Row {
+    title: Option<SharedString>,
+    description: Option<SharedString>,
+    keywords: Vec<SharedString>,
+    field: Field,
+}
+
+impl Row {
+    pub(crate) fn new(title: impl Into<SharedString>, field: Field) -> Self {
+        Self {
+            title: Some(title.into()),
+            description: None,
+            keywords: Vec::new(),
+            field,
+        }
+    }
+
+    pub(crate) fn element(render: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
+        Self {
+            title: None,
+            description: None,
+            keywords: Vec::new(),
+            field: Field::Element(Rc::new(render)),
+        }
+    }
+
+    pub(crate) fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub(crate) fn keywords<I, S>(mut self, keywords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<SharedString>,
+    {
+        self.keywords = keywords.into_iter().map(Into::into).collect();
+        self
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let query = query.to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        self.title
+            .as_ref()
+            .is_some_and(|t| t.to_lowercase().contains(&query))
+            || self
+                .description
+                .as_ref()
+                .is_some_and(|d| d.to_lowercase().contains(&query))
+            || self
+                .keywords
+                .iter()
+                .any(|k| k.to_lowercase().contains(&query))
+    }
+}
+
+/// 一张卡片。标题在卡片上方，说明在卡片下方。
+pub(crate) struct Group {
+    title: Option<SharedString>,
+    footer: Option<SharedString>,
+    rows: Vec<Row>,
+}
+
+impl Group {
+    pub(crate) fn new() -> Self {
+        Self {
+            title: None,
+            footer: None,
+            rows: Vec::new(),
+        }
+    }
+
+    pub(crate) fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub(crate) fn footer(mut self, footer: impl Into<SharedString>) -> Self {
+        self.footer = Some(footer.into());
+        self
+    }
+
+    pub(crate) fn row(mut self, row: Row) -> Self {
+        self.rows.push(row);
+        self
+    }
+}
+
+/// 侧栏里的一项。图标块用 `tint` 的两端渐变。
+pub(crate) struct Page {
+    title: SharedString,
+    icon: IconName,
+    tint: (Hsla, Hsla),
+    groups: Vec<Group>,
+}
+
+impl Page {
+    pub(crate) fn new(title: impl Into<SharedString>, icon: IconName, tint: (u32, u32)) -> Self {
+        Self {
+            title: title.into(),
+            icon,
+            tint: (rgb_u32(tint.0), rgb_u32(tint.1)),
+            groups: Vec::new(),
+        }
+    }
+
+    pub(crate) fn group(mut self, group: Group) -> Self {
+        self.groups.push(group);
+        self
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.rows.iter().any(|row| row.matches(query)))
+    }
+}
+
+/// 原生系统设置的颜色，按明暗各一套。控件（开关、输入框、下拉）仍用主题色，
+/// 这里只管壳：窗口底、卡片、侧栏、文字和分隔线。
+#[derive(Clone, Copy)]
+struct Palette {
+    window: Hsla,
+    card: Hsla,
+    sidebar: Hsla,
+    sidebar_hover: Hsla,
+    sidebar_selected: Hsla,
+    label: Hsla,
+    secondary: Hsla,
+    separator: Hsla,
+}
+
+fn gray(value: u8, alpha: f32) -> Hsla {
+    hsla(0., 0., f32::from(value) / 255., alpha)
+}
+
+/// 系统强调色：AppKit 的 `+controlAccentColor`，转成 sRGB 再取分量。
+/// 每次渲染都重新读（几个 objc 调用而已），用户在系统设置里换了强调色，
+/// 面板下一次重绘就跟上。非 macOS 或读不到时返回 `None`。
+#[cfg(target_os = "macos")]
+fn system_accent() -> Option<Hsla> {
+    use objc2::runtime::AnyObject;
+
+    unsafe {
+        let color: *mut AnyObject = objc2::msg_send![objc2::class!(NSColor), controlAccentColor];
+        if color.is_null() {
+            return None;
+        }
+        // 系统色是动态色，直接问分量会抛异常：先转到 sRGB。
+        let space: *mut AnyObject = objc2::msg_send![objc2::class!(NSColorSpace), sRGBColorSpace];
+        let srgb: *mut AnyObject = objc2::msg_send![color, colorUsingColorSpace: space];
+        if srgb.is_null() {
+            return None;
+        }
+        let red: f64 = objc2::msg_send![srgb, redComponent];
+        let green: f64 = objc2::msg_send![srgb, greenComponent];
+        let blue: f64 = objc2::msg_send![srgb, blueComponent];
+        let alpha: f64 = objc2::msg_send![srgb, alphaComponent];
+        Some(
+            Rgba {
+                r: red as f32,
+                g: green as f32,
+                b: blue as f32,
+                a: alpha as f32,
+            }
+            .into(),
+        )
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_accent() -> Option<Hsla> {
+    None
+}
+
+/// `0xRRGGBB` → 不透明色。
+fn rgb_u32(value: u32) -> Hsla {
+    let channel = |shift: u32| f32::from((value >> shift) as u8) / 255.;
+    Rgba {
+        r: channel(16),
+        g: channel(8),
+        b: channel(0),
+        a: 1.,
+    }
+    .into()
+}
+
+impl Palette {
+    fn for_theme(theme: &Theme) -> Self {
+        if theme.is_dark() {
+            Self {
+                window: gray(0x1E, 1.),
+                card: gray(0x2C, 1.),
+                sidebar: gray(0x1E, 0.78),
+                sidebar_hover: gray(0xFF, 0.06),
+                sidebar_selected: gray(0xFF, 0.12),
+                label: gray(0xFF, 0.85),
+                secondary: gray(0xFF, 0.55),
+                separator: gray(0xFF, 0.1),
+            }
+        } else {
+            Self {
+                window: gray(0xEC, 1.),
+                card: gray(0xFF, 1.),
+                sidebar: gray(0xEC, 0.78),
+                sidebar_hover: gray(0x00, 0.05),
+                sidebar_selected: gray(0x00, 0.09),
+                label: gray(0x00, 0.85),
+                secondary: gray(0x00, 0.5),
+                separator: gray(0x00, 0.08),
+            }
+        }
+    }
+}
+
 pub struct SettingsView {
     center: Entity<NotificationCenter>,
-    /// 组件库自己的面板状态：当前页与搜索词。放在外面，才能跨次渲染保留。
-    state: Entity<SettingsState>,
-    /// 本机字体族，打开面板时列一次。当前配置里有、列表里没有的名字另行补上。
-    font_names: Vec<String>,
-    /// 与 [`COLOR_FIELDS`] 对齐。色盘状态放在视图上，翻页和重绘都不丢。
+    /// 页面是数据：行里的闭包每次渲染都读 actor，所以建一次就够。
+    pages: Vec<Page>,
+    selected: usize,
+    query: Entity<InputState>,
+    content_scroll: ScrollHandle,
+    /// 下面几个实体由页面里的闭包持有（建页时克隆进去），字段本身只给测试按
+    /// 索引取色盘用——所以非测试构建里没人读它们。
+    /// 与 [`COLOR_FIELDS`] 对齐的色盘状态，放在视图上，翻页和重绘都不丢。
+    #[allow(dead_code)]
     color_pickers: Vec<Entity<ColorPickerState>>,
-    /// 脚本工坊的编辑器状态。放在视图上，切页回来内容还在。
+    /// 脚本工坊的编辑器状态。切页回来内容还在。
+    #[allow(dead_code)]
     workshop: Entity<crate::workshop_view::WorkshopState>,
+    preview: Entity<TestCard>,
+    draft: Entity<Config>,
+    preview_plain: bool,
+    trial: Option<AnyWindowHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -54,16 +330,28 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe(&center, |_, _, cx| cx.notify());
+        // 中心也会为投递、已读和退场发通知，设置内容只依赖配置与保存状态。
+        let mut last_config = center.read(cx).config.clone();
+        let mut last_save = center.read(cx).config_save_state().clone();
+        let observe = cx.observe(&center, move |_, actor, cx| {
+            let current = actor.read(cx);
+            if last_config != current.config || &last_save != current.config_save_state() {
+                last_config.clone_from(&current.config);
+                last_save.clone_from(current.config_save_state());
+                cx.notify();
+            }
+        });
         // 跟随系统外观时，系统切明暗这个窗口也要跟着换。
         let appearance_center = center.clone();
         let appearance = window.observe_window_appearance(move |window, cx| {
             let config = appearance_center.read(cx).config.clone();
             refresh_appearance(&config, Some(window), cx);
         });
-        let state = cx.new(|cx| SettingsState::new(window, cx));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
+        // 搜索框每敲一个字都要重算过滤，自己得跟着重绘。
+        let query_events = cx.subscribe(&query, |_, _, _: &InputEvent, cx| cx.notify());
         let font_names = cx.text_system().all_font_names();
-        let mut subscriptions = vec![observe, appearance];
+        let mut subscriptions = vec![observe, appearance, query_events];
         let mut color_pickers = Vec::with_capacity(COLOR_FIELDS.len());
         for field in COLOR_FIELDS {
             let parsed = {
@@ -89,78 +377,922 @@ impl SettingsView {
             color_pickers.push(picker);
         }
         let workshop = cx.new(|cx| crate::workshop_view::WorkshopState::new(window, cx));
+        let preview = cx.new(|_| TestCard::Progress);
+        let snapshot = center.read(cx).config.clone();
+        let draft = cx.new(|_| snapshot);
+        subscriptions.push(cx.observe(&draft, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(&preview, |_, _, cx| cx.notify()));
+        let mut palette = Vec::new();
+        for index in 0..4 {
+            let picker = cx.new(|cx| ColorPickerState::new(window, cx));
+            let writer = draft.clone();
+            let sample = preview.clone();
+            subscriptions.push(
+                cx.subscribe(&picker, move |_, _, event: &ColorPickerEvent, cx| {
+                    let ColorPickerEvent::Change(color) = event;
+                    let dark = cx.theme().is_dark();
+                    writer.update(cx, |d, cx| {
+                        let p = &mut d.toast.profiles[d.toast.style.index()];
+                        let colors = if dark { &mut p.dark } else { &mut p.light };
+                        colors[index] = color.map(|c| c.to_hex());
+                        cx.notify();
+                    });
+                    if index == 3 {
+                        sample.update(cx, |v, cx| {
+                            *v = TestCard::Progress;
+                            cx.notify();
+                        });
+                    }
+                }),
+            );
+            palette.push(picker);
+        }
+        let pages = vec![
+            general_page(&center),
+            notify_page(&center),
+            banner_page(&draft, &palette),
+            appearance_page(&center, &font_names, &color_pickers, cx),
+            api_page(&center),
+            workshop_page(&workshop),
+        ];
         Self {
             center,
-            state,
-            font_names,
+            pages,
+            selected: 0,
+            query,
+            content_scroll: ScrollHandle::new(),
             color_pickers,
             workshop,
+            preview,
+            draft,
+            preview_plain: false,
+            trial: None,
             _subscriptions: subscriptions,
         }
     }
 
-    fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+    /// 切到某一页。
+    pub(crate) fn select_page(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.selected != ix {
+            self.selected = ix;
+            cx.notify();
+        }
+    }
+
+    fn sidebar(
+        &self,
+        visible: &[usize],
+        selected: Option<usize>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut list = v_flex()
+            .id("settings-nav")
+            .role(Role::Tree)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(2.))
+            .px(px(2.));
+        for (position, &ix) in visible.iter().enumerate() {
+            if position > 0 && SECTION_BREAKS.contains(&ix) {
+                list = list.child(div().h(px(10.)));
+            }
+            list = list.child(self.nav_item(ix, selected == Some(ix), p, cx));
+        }
+        v_flex()
+            .w(px(SIDEBAR_W))
+            .h_full()
+            .flex_shrink_0()
+            .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.separator)
+            .pt(px(38.))
+            .px(px(10.))
+            .pb(px(10.))
+            .gap(px(10.))
+            .child(
+                div()
+                    .px(px(2.))
+                    .child(Input::new(&self.query).small().prefix(IconName::Search)),
+            )
+            .child(list)
+    }
+
+    fn nav_item(&self, ix: usize, active: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let page = &self.pages[ix];
+        let hover = p.sidebar_hover;
+        div()
+            .id(("settings-nav-item", ix))
+            .test_support()
+            .role(Role::TreeItem)
+            .aria_label(page.title.clone())
+            .aria_selected(active)
+            .w_full()
+            .h(px(28.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(active, |this| this.bg(p.sidebar_selected))
+            .when(!active, |this| this.hover(move |this| this.bg(hover)))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_page(ix, cx)))
+            .child(icon_tile(page.icon, page.tint))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(p.label)
+                    .when(active, |this| this.font_weight(FontWeight::SEMIBOLD))
+                    .child(page.title.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn content(
+        &mut self,
+        selected: Option<usize>,
+        query: &str,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(ix) = selected else {
+            return v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .bg(p.window)
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .text_color(p.secondary)
+                .child(Icon::new(IconName::Search).large())
+                .child("没有匹配的设置")
+                .into_any_element();
+        };
+        let page = &self.pages[ix];
+        let groups: Vec<(usize, &Group, Vec<&Row>)> = page
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(group_ix, group)| {
+                let rows: Vec<&Row> = group.rows.iter().filter(|row| row.matches(query)).collect();
+                (!rows.is_empty()).then_some((group_ix, group, rows))
+            })
+            .collect();
+        let scroll = self.content_scroll.clone();
+        let header_title = page.title.clone();
+        // 输入框的 keyed state 按页和组分开：同一行号在不同页里是不同的输入框。
+        let cards: Vec<AnyElement> = groups
+            .into_iter()
+            .map(|(group_ix, group, rows)| {
+                let key = format!("{ix}-{group_ix}");
+                self.group(&key, group_ix, group, rows, p, window, cx)
+            })
+            .collect();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(p.window)
+            // 标题栏是透明的：这一条就是标题栏，页名居中画在内容区的正中。
+            .child(
+                div()
+                    .h(px(40.))
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.label)
+                            .child(header_title),
+                    ),
+            )
+            .when(ix == 2 || ix == 3, |panel| {
+                panel.child(self.banner_preview(ix == 2, window, cx))
+            })
+            .child(
+                v_flex()
+                    .id(("settings-scroll", ix))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .vertical_scrollbar(&scroll)
+                    .px(px(20.))
+                    .pb(px(20.))
+                    .gap(px(18.))
+                    .children(cards),
+            )
+            .child(self.status_bar(p, cx))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn group(
+        &self,
+        key: &str,
+        group_ix: usize,
+        group: &Group,
+        rows: Vec<&Row>,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = rows.len();
+        let rows: Vec<AnyElement> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(row_ix, row)| self.row(key, row_ix, row, row_ix + 1 == count, p, window, cx))
+            .collect();
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .when_some(group.title.clone(), |this, title| {
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.secondary)
+                        .child(title),
+                )
+            })
+            .child(
+                v_flex()
+                    .id(SharedString::from(format!("group-{group_ix}")))
+                    .w_full()
+                    .rounded(px(CARD_RADIUS))
+                    .bg(p.card)
+                    .overflow_hidden()
+                    .children(rows),
+            )
+            .when_some(group.footer.clone(), |this, footer| {
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.secondary)
+                        .child(footer),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &self,
+        key: &str,
+        row_ix: usize,
+        row: &Row,
+        last: bool,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let control = self.field(
+            key,
+            row_ix,
+            &row.field,
+            row.title.clone().unwrap_or_default(),
+            window,
+            cx,
+        );
+        let base = h_flex()
+            .w_full()
+            .min_h(px(ROW_MIN_H))
+            .px(px(12.))
+            .py(px(6.))
+            .items_center()
+            .gap(px(12.))
+            .when(!last, |this| this.border_b_1().border_color(p.separator));
+        match row.title.clone() {
+            Some(title) => base
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(px(13.)).text_color(p.label).child(title))
+                        .when_some(row.description.clone(), |this, description| {
+                            this.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.secondary)
+                                    .child(description),
+                            )
+                        }),
+                )
+                .child(div().flex_shrink_0().child(control)),
+            None => base.child(div().flex_1().min_w_0().child(control)),
+        }
+        .into_any_element()
+    }
+
+    fn field(
+        &self,
+        key: &str,
+        row_ix: usize,
+        field: &Field,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match field {
+            Field::Element(render) => render(window, cx),
+            Field::Switch { read, write } => {
+                let checked = read(cx);
+                let write = write.clone();
+                // 开关的选中色跟系统强调色（系统设置 → 外观 → 强调色），和原生
+                // 控件一致；读不到（非 macOS）才退回主题主色。
+                let mut switch = Switch::new("check")
+                    .accessibility_label(title)
+                    .checked(checked);
+                if let Some(accent) = system_accent() {
+                    switch = switch.color(accent);
+                }
+                switch
+                    .on_click(move |checked: &bool, _, cx| write(*checked, cx))
+                    .into_any_element()
+            }
+            Field::Dropdown {
+                options,
+                scrollable,
+                read,
+                write,
+            } => {
+                let value = read(cx);
+                let options = options.clone();
+                let scrollable = *scrollable;
+                let label = options
+                    .iter()
+                    .find(|(option, _)| *option == value)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| value.clone());
+                let write = write.clone();
+                Button::new("btn")
+                    .accessibility_label(format!("{title}: {label}"))
+                    .label(label)
+                    .dropdown_caret(true)
+                    .outline()
+                    .small()
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let current = value.clone();
+                        let write = write.clone();
+                        options
+                            .iter()
+                            .fold(menu, |menu, (option, label)| {
+                                let checked = *option == current;
+                                menu.item(
+                                    PopupMenuItem::new(label.clone())
+                                        .checked(checked)
+                                        .on_click({
+                                            let option = option.clone();
+                                            let write = write.clone();
+                                            move |_, _, cx| write(option.clone(), cx)
+                                        }),
+                                )
+                            })
+                            .scrollable(scrollable)
+                    })
+                    .into_any_element()
+            }
+            Field::Number {
+                options,
+                read,
+                write,
+            } => self.number_field(key, row_ix, options, read, write, title, window, cx),
+            Field::Text { read, write } => {
+                self.text_field(key, row_ix, read, write, title, window, cx)
+            }
+        }
+    }
+
+    /// 数字输入框的输入状态要跨帧活着，按键存在窗口的 keyed state 里。
+    /// 中间态（"-"、""、"1."）和越界值都留着让用户继续敲；写回配置的永远在范围内。
+    #[allow(clippy::too_many_arguments)]
+    fn number_field(
+        &self,
+        key: &str,
+        row_ix: usize,
+        options: &NumberFieldOptions,
+        read: &Reader<f64>,
+        write: &Writer<f64>,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let value = read(cx);
+        let set_value = write.clone();
+        let opts = options.clone();
+        let sync_opts = options.clone();
+        // 搜索会改变行号，字段标题避免复用到另一项的事件订阅。
+        let with_slider = key.starts_with("2-");
+        let key = SharedString::from(format!("number-{key}-{row_ix}-{title}"));
+        let state = window.use_keyed_state(key, cx, move |window, cx| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(value.to_string())
+                    .step(opts.step)
+                    .min(opts.min)
+                    .max(opts.max)
+            });
+            let slider = with_slider.then(|| {
+                cx.new(|_| {
+                    SliderState::new()
+                        .max(opts.max as f32)
+                        .min(opts.min as f32)
+                        .step(opts.step as f32)
+                        .default_value(value as f32)
+                })
+            });
+            let slide = set_value.clone();
+            let mut subscriptions = vec![cx.subscribe_in(
+                &input,
+                window,
+                move |state: &mut NumberFieldState, input, event: &InputEvent, _, cx| {
+                    if let InputEvent::Change = event {
+                        input.update(cx, |input, cx| {
+                            let text = input.value();
+                            if text == state.last.to_string() {
+                                return;
+                            }
+                            if let Ok(parsed) = text.parse::<f64>() {
+                                let clamped = parsed.clamp(opts.min, opts.max);
+                                set_value(clamped, cx);
+                                state.last = clamped;
+                            }
+                        });
+                    }
+                },
+            )];
+            if let Some(slider) = &slider {
+                subscriptions.push(cx.subscribe(slider, move |_, _, event: &SliderEvent, cx| {
+                    if let SliderEvent::Change(value) = event {
+                        slide(value.start() as f64, cx);
+                    }
+                }));
+            }
+            NumberFieldState {
+                slider,
+                input,
+                last: value,
+                _subscriptions: subscriptions,
+            }
+        });
+        // 配置在别处改了（或 min/max 变了），输入框要跟上。
+        state.update(cx, |state, cx| {
+            state.input.update(cx, |input, cx| {
+                input.set_step(Some(sync_opts.step.into()), window, cx);
+                input.set_min(Some(sync_opts.min), window, cx);
+                input.set_max(Some(sync_opts.max), window, cx);
+            });
+            if let Some(slider) = &state.slider
+                && slider.read(cx).value().start() != value as f32
+            {
+                slider.update(cx, |slider, cx| slider.set_value(value as f32, window, cx));
+            }
+            if state.last != value {
+                state.last = value;
+                state.input.update(cx, |input, cx| {
+                    input.set_value(SharedString::from(value.to_string()), window, cx)
+                });
+            }
+        });
+        let state = state.read(cx);
+        let number = NumberInput::new(&state.input)
+            .accessibility_label(title.clone())
+            .small()
+            .w(px(96.));
+        if let Some(slider) = &state.slider {
+            h_flex()
+                .gap_2()
+                .child(
+                    Slider::new(slider)
+                        .horizontal()
+                        .accessibility_label(title)
+                        .w(px(120.)),
+                )
+                .child(number)
+                .into_any_element()
+        } else {
+            number.into_any_element()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_field(
+        &self,
+        key: &str,
+        row_ix: usize,
+        read: &Reader<SharedString>,
+        write: &Writer<SharedString>,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let value = read(cx);
+        let set_value = write.clone();
+        let initial = value.clone();
+        let key = SharedString::from(format!("text-{key}-{row_ix}"));
+        let state = window.use_keyed_state(key, cx, move |window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
+            let subscription = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    set_value(input.read(cx).value(), cx);
+                }
+            });
+            TextFieldState {
+                input,
+                _subscription: subscription,
+            }
+        });
+        state.update(cx, |state, cx| {
+            if state.input.read(cx).value() != value {
+                state
+                    .input
+                    .update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+            }
+        });
+        let state = state.read(cx);
+        Input::new(&state.input)
+            .aria_label(title)
+            .small()
+            .w(px(200.))
+            .into_any_element()
+    }
+
+    fn banner_preview(&self, editing: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let d = if editing {
+            self.draft.read(cx)
+        } else {
+            &self.center.read(cx).config
+        };
+        let kind = *self.preview.read(cx);
+        let dirty = d.toast != self.center.read(cx).config.toast
+            || d.position != self.center.read(cx).config.position;
+        let width = d.toast.width;
+        let style = BannerStyle::resolve(&d.toast, cx.theme());
+        let sample = test_card(kind);
+        let content = sample_content(&sample, style, cx);
+        let (anchor_x, _) = d.position.normalized();
+        let anchor = position_options()
+            .into_iter()
+            .find(|(k, _)| k.as_ref() == d.position.as_str())
+            .map(|(_, label)| label)
+            .unwrap_or_default();
+        let mut tabs = h_flex().flex_wrap().gap_1();
+        for (index, (title, kind2)) in [
+            ("普通", TestCard::Plain),
+            ("长文", TestCard::Long),
+            ("进度", TestCard::Progress),
+            ("审批", TestCard::Approval),
+            ("选项", TestCard::Choice),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tabs = tabs.child(
+                Button::new(("preview-sample", index))
+                    .xsmall()
+                    .label(title)
+                    .selected(kind == kind2)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preview.update(cx, |v, cx| {
+                            *v = kind2;
+                            cx.notify();
+                        })
+                    })),
+            );
+        }
+        tabs = tabs.child(
+            Button::new("preview-bg")
+                .xsmall()
+                .ghost()
+                .label("背景")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.preview_plain = !this.preview_plain;
+                    cx.notify();
+                })),
+        );
+        let preview = div()
+            .id("banner-preview")
+            .flex()
+            .when(
+                width + 24. <= f32::from(window.viewport_size().width) - SIDEBAR_W - 32.,
+                |row| {
+                    if anchor_x == 1. {
+                        row.justify_end()
+                    } else if anchor_x == 0.5 {
+                        row.justify_center()
+                    } else {
+                        row
+                    }
+                },
+            )
+            .w_full()
+            .max_h(window.viewport_size().height * 0.34)
+            .overflow_scroll()
+            .bg(if self.preview_plain {
+                rgb(0x999fa8)
+            } else {
+                rgb(0x6486b1)
+            })
+            .rounded(px(10.))
+            .p_3()
+            .child(
+                div().w(px(width)).flex_shrink_0().child(
+                    BannerCard {
+                        style,
+                        prepared: None,
+                        item: &sample,
+                        body_lines: d.toast.body_max_lines,
+                        content,
+                        center: None,
+                        countdown: None,
+                        allow_tap: false,
+                        stack_count: 0,
+                        full_text: style.omitted(&sample, &d.toast),
+                        opacity: 1.,
+                    }
+                    .render(cx),
+                ),
+            );
+        v_flex()
+            .flex_shrink_0()
+            .w_full()
+            .px_4()
+            .pb_2()
+            .gap_1()
+            .child(tabs)
+            .child(preview)
+            .when(editing, |panel| {
+                panel.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(div().text_xs().flex_1().child(format!(
+                            "{anchor} · {} px · {}",
+                            width,
+                            if dirty { "未应用" } else { "实时预览" }
+                        )))
+                        .child(
+                            Button::new("toast-trial")
+                                .xsmall()
+                                .label("桌面试弹")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let d = this.draft.read(cx).clone();
+                                    let sample = test_card(*this.preview.read(cx));
+                                    if let Some(previous) = this.trial.take() {
+                                        let _ = previous.update(cx, |_, w, _| w.remove_window());
+                                    }
+                                    this.trial = open_trial(d, sample, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("toast-reset")
+                                .xsmall()
+                                .ghost()
+                                .label("恢复默认")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.draft.update(cx, |d, cx| {
+                                        let style = d.toast.style;
+                                        d.toast.profiles[style.index()] = Default::default();
+                                        restore_layout(d, style);
+                                        cx.notify();
+                                    })
+                                })),
+                        )
+                        .child(Button::new("toast-cancel").xsmall().label("撤销").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let current = this.center.read(cx).config.clone();
+                                this.draft.update(cx, |d, cx| {
+                                    *d = current;
+                                    cx.notify();
+                                });
+                            }),
+                        ))
+                        .child(
+                            Button::new("toast-apply")
+                                .xsmall()
+                                .primary()
+                                .label("应用")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let d = this.draft.read(cx).clone();
+                                    apply(
+                                        &this.center,
+                                        move |c| {
+                                            c.position = d.position;
+                                            c.toast = d.toast;
+                                        },
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn status_bar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let path = self.center.read(cx).settings_path().display().to_string();
         let (label, color) = match self.center.read(cx).config_save_state() {
-            ConfigSaveState::Idle => ("尚未修改".to_owned(), theme.muted_foreground),
-            ConfigSaveState::Saved => ("已保存到设置文件".to_owned(), theme.success),
-            ConfigSaveState::Failed(reason) => (format!("保存失败：{reason}"), theme.danger),
+            ConfigSaveState::Idle => ("尚未修改".to_owned(), p.secondary),
+            ConfigSaveState::Saving => ("保存中…".to_owned(), p.secondary),
+            ConfigSaveState::Saved => ("已保存到设置文件".to_owned(), cx.theme().success),
+            ConfigSaveState::Failed(reason) => (format!("保存失败：{reason}"), cx.theme().danger),
         };
+        let failed = matches!(
+            self.center.read(cx).config_save_state(),
+            ConfigSaveState::Failed(_)
+        );
         h_flex()
             .w_full()
+            .h(px(24.))
+            .flex_shrink_0()
             .items_center()
-            .gap_3()
-            .px_4()
-            .py_2()
+            .gap(px(12.))
+            .px(px(12.))
+            .bg(p.window)
             .border_t_1()
-            .border_color(theme.border)
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(div().flex_1().min_w_0().child(format!("设置文件：{path}")))
-            .child(div().flex_shrink_0().text_color(color).child(label))
+            .border_color(p.separator)
+            .text_size(px(11.))
+            .text_color(p.secondary)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("设置文件：{path}")),
+            )
+            .child(div().text_color(color).child(label))
+            .when(failed, |this| {
+                this.child(
+                    Button::new("retry-settings-save")
+                        .xsmall()
+                        .ghost()
+                        .label("重试")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.center
+                                .update(cx, |center, cx| center.retry_config_save(cx));
+                        })),
+                )
+            })
     }
 }
 
+struct NumberFieldState {
+    slider: Option<Entity<SliderState>>,
+    input: Entity<InputState>,
+    last: f64,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct TextFieldState {
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+/// 侧栏图标：20×20 的圆角块，两端渐变，里面一个白色小图标。
+fn icon_tile(icon: IconName, tint: (Hsla, Hsla)) -> impl IntoElement {
+    div()
+        .size(px(20.))
+        .flex_shrink_0()
+        .rounded(px(5.))
+        .bg(linear_gradient(
+            135.,
+            linear_color_stop(tint.0, 0.),
+            linear_color_stop(tint.1, 1.),
+        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Icon::new(icon).xsmall().text_color(white()))
+}
+
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let center = self.center.clone();
-        v_flex()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 窗口背景是毛玻璃，只给侧栏透出来；Root 的主题底色会把它盖住，先抹掉。
+        Root::update(window, cx, |root, _, _| {
+            root.style().background = Some(transparent_black().into());
+        });
+        let p = Palette::for_theme(cx.theme());
+        let query = self.query.read(cx).value().to_lowercase();
+        let visible: Vec<usize> = (0..self.pages.len())
+            .filter(|&ix| self.pages[ix].matches(&query))
+            .collect();
+        // 搜索把当前页过滤掉时先显示第一个匹配页，选择本身留着，清空搜索就回来。
+        let selected = if visible.contains(&self.selected) {
+            Some(self.selected)
+        } else {
+            visible.first().copied()
+        };
+        h_flex()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
-                div().flex_1().min_h_0().child(
-                    Settings::new("nc-settings")
-                        .state(&self.state)
-                        .page(general_page(&center))
-                        .page(toast_page(&center))
-                        .page(timing_page(&center))
-                        .page(appearance_page(
-                            &center,
-                            &self.font_names,
-                            &self.color_pickers,
-                            cx,
-                        ))
-                        .page(api_page(&center))
-                        .page(workshop_page(&self.workshop)),
-                ),
-            )
-            .child(self.footer(cx))
+            .text_size(px(13.))
+            .text_color(p.label)
+            .child(self.sidebar(&visible, selected, &p, cx))
+            .child(self.content(selected, &query, &p, window, cx))
     }
 }
 
 // ── 页 ────────────────────────────────────────────────────────────────────
 
-fn general_page(center: &Entity<NotificationCenter>) -> SettingPage {
-    SettingPage::new("通用")
-        .icon(IconName::Bell)
+fn general_page(center: &Entity<NotificationCenter>) -> Page {
+    Page::new("通用", IconName::Settings, (0xADADB5, 0x77777F))
         .group(
-            SettingGroup::new()
-                .title("通知")
-                .item(
-                    SettingItem::new(
+            Group::new()
+                .title("启动与隐私")
+                .row(
+                    Row::new(
+                        "开机自启",
+                        switch_field(center, |c| c.launch_at_login, |c, v| c.launch_at_login = v),
+                    )
+                    .description("需要打成 .app 才有 bundle；`cargo run` 的裸二进制注册不上")
+                    .keywords(["登录", "启动", "login"]),
+                )
+                .row(
+                    Row::new(
+                        "录屏时隐藏内容",
+                        switch_field(
+                            center,
+                            |c| c.privacy.redact_when_captured,
+                            |c, v| c.privacy.redact_when_captured = v,
+                        ),
+                    )
+                    .description("录制或共享期间，横幅隐藏正文、来源和动作。通知中心保留原文。")
+                    .keywords(["录屏", "共享", "隐私"]),
+                ),
+        )
+        .group(
+            Group::new()
+                .title("历史")
+                .row(
+                    Row::new(
+                        "保留条数",
+                        number_field(
+                            center,
+                            number_options(1.0, 10_000.0, 10.0),
+                            |c| c.history_limit as f64,
+                            |c, v| c.history_limit = v.round() as usize,
+                        ),
+                    )
+                    .description("历史列表最多留多少条；屏上的卡片不受这个数限制")
+                    .keywords(["历史", "history"]),
+                )
+                .row(
+                    Row::new(
+                        "面板宽度",
+                        number_field(
+                            center,
+                            number_options(280.0, 1600.0, 1.0),
+                            |c| to_field(c.history_window.width),
+                            |c, v| c.history_window.width = from_field(v),
+                        ),
+                    )
+                    .description("历史面板窗口的初始宽度（像素）"),
+                )
+                .row(
+                    Row::new(
+                        "面板高度",
+                        number_field(
+                            center,
+                            number_options(240.0, 1600.0, 1.0),
+                            |c| to_field(c.history_window.height),
+                            |c, v| c.history_window.height = from_field(v),
+                        ),
+                    )
+                    .description("历史面板窗口的初始高度（像素）"),
+                ),
+        )
+        .group(
+            Group::new()
+                .title("测试")
+                .footer("发一条通知看看横幅和历史面板的样子，不用敲 curl。静默时它只会进历史。")
+                .row(
+                    Row::element({
+                        let center = center.clone();
+                        move |_, _| test_cards(&center).into_any_element()
+                    })
+                    .keywords(["测试", "通知", "横幅", "预览"]),
+                ),
+        )
+}
+
+fn notify_page(center: &Entity<NotificationCenter>) -> Page {
+    Page::new("通知", IconName::BellRing, (0xFF6B6B, 0xD92D3A))
+        .group(
+            Group::new()
+                .title("横幅")
+                .row(
+                    Row::new(
                         "默认停留时长",
                         number_field(
                             center,
@@ -169,12 +1301,343 @@ fn general_page(center: &Entity<NotificationCenter>) -> SettingPage {
                             |c, v| c.dwell_seconds = v,
                         ),
                     )
-                    .description("发送方没给 timeout 时，横幅停留多少秒"),
+                    .description("发送方没给 timeout 时，横幅停留多少秒")
+                    .keywords(["timeout", "停留", "倒计时"]),
                 )
-                .item(
-                    SettingItem::new(
-                        "卡片位置",
+                .row(
+                    Row::new(
+                        "动作保持时长",
+                        number_field(
+                            center,
+                            number_options(0.0, 86_400.0, 30.0),
+                            |c| c.timing.action_hold_seconds,
+                            |c, v| c.timing.action_hold_seconds = v,
+                        ),
+                    )
+                    .description("带按钮的通知没人理时，倒计时先挂起多久")
+                    .keywords(["保持", "hold"]),
+                )
+                .row(
+                    Row::new(
+                        "critical 自动老化",
+                        switch_field(
+                            center,
+                            |c| c.age_out_criticals,
+                            |c, v| c.age_out_criticals = v,
+                        ),
+                    )
+                    .description("critical 挂太久就降级成普通倒计时；关掉则一直等处理")
+                    .keywords(["critical", "老化", "关键"]),
+                )
+                .row(
+                    Row::new(
+                        "critical 静默倒计时",
+                        number_field(
+                            center,
+                            number_options(0.0, 86_400.0, 30.0),
+                            |c| c.timing.critical_idle_seconds,
+                            |c, v| c.timing.critical_idle_seconds = v,
+                        ),
+                    )
+                    .description("critical 老化降级后，按住不动多久才真正走")
+                    .keywords(["critical", "idle"]),
+                )
+                .row(
+                    Row::new(
+                        "关键通知稍后停留",
+                        number_field(
+                            center,
+                            number_options(0.0, 86_400.0, 30.0),
+                            |c| c.timing.critical_snooze_seconds,
+                            |c, v| c.timing.critical_snooze_seconds = v,
+                        ),
+                    )
+                    .description("点「稍后」后的停留时间，到期后收起")
+                    .keywords(["稍后", "snooze", "critical"]),
+                ),
+        )
+        .group(
+            Group::new().title("系统通知").row(
+                Row::new(
+                    "系统通知镜像",
+                    dropdown_field(
+                        center,
+                        system_mode_options(),
+                        |c| c.system_notification_mode.as_str().to_owned(),
+                        |c, v| {
+                            if let Some(mode) = SystemNotificationMode::parse(&v) {
+                                c.system_notification_mode = mode;
+                            }
+                        },
+                    ),
+                )
+                .description("卡片没上屏时，要不要补发一条系统通知")
+                .keywords(["镜像", "mirror", "系统"]),
+            ),
+        )
+        .group(
+            Group::new()
+                .title("定时静默")
+                .footer("每天的固定时间段不上屏（只进历史）。跨午夜也算，比如 22:00 到 08:00。")
+                .row(
+                    Row::new(
+                        "启用",
+                        switch_field(
+                            center,
+                            |c| c.quiet_hours.enabled,
+                            |c, v| c.quiet_hours.enabled = v,
+                        ),
+                    )
+                    .keywords(["静默", "勿扰", "quiet", "夜间"]),
+                )
+                .row(
+                    Row::new(
+                        "开始",
+                        text_field(
+                            center,
+                            |c| c.quiet_hours.start.clone(),
+                            |c, v| c.quiet_hours.start = v,
+                        ),
+                    )
+                    .description("HH:MM，24 小时制"),
+                )
+                .row(
+                    Row::new(
+                        "结束",
+                        text_field(
+                            center,
+                            |c| c.quiet_hours.end.clone(),
+                            |c, v| c.quiet_hours.end = v,
+                        ),
+                    )
+                    .description("HH:MM，24 小时制；写坏了会收回缺省值"),
+                ),
+        )
+        .group(
+            Group::new()
+                .title("声音")
+                .footer(
+                    "默认安静。打开后按紧急度放一声系统提示音；卡片没上屏（静默拦下）时不出声。",
+                )
+                .row(Row::new(
+                    "播放提示音",
+                    switch_field(center, |c| c.sound.enabled, |c, v| c.sound.enabled = v),
+                ))
+                .row(
+                    Row::new(
+                        "关键通知",
                         dropdown_field(
+                            center,
+                            sound_options(),
+                            |c| c.sound.critical.clone().unwrap_or_else(|| "无".into()),
+                            |c, v| c.sound.critical = (v != "无").then_some(v),
+                        ),
+                    )
+                    .description("critical 的声音"),
+                )
+                .row(
+                    Row::new(
+                        "普通通知",
+                        dropdown_field(
+                            center,
+                            sound_options(),
+                            |c| c.sound.normal.clone().unwrap_or_else(|| "无".into()),
+                            |c, v| c.sound.normal = (v != "无").then_some(v),
+                        ),
+                    )
+                    .description("normal 的声音"),
+                )
+                .row(
+                    Row::new(
+                        "低优先级",
+                        dropdown_field(
+                            center,
+                            sound_options(),
+                            |c| c.sound.low.clone().unwrap_or_else(|| "无".into()),
+                            |c, v| c.sound.low = (v != "无").then_some(v),
+                        ),
+                    )
+                    .description("low 的声音；缺省无声"),
+                ),
+        )
+}
+
+fn draft_number(
+    draft: &Entity<Config>,
+    options: NumberFieldOptions,
+    get: fn(&Config) -> f64,
+    set: fn(&mut Config, f64),
+) -> Field {
+    let reader = draft.clone();
+    let writer = draft.clone();
+    Field::Number {
+        options,
+        read: Rc::new(move |cx| get(reader.read(cx))),
+        write: Rc::new(move |v, cx| {
+            writer.update(cx, |d, cx| {
+                set(d, v);
+                cx.notify();
+            })
+        }),
+    }
+}
+fn draft_choice(
+    draft: &Entity<Config>,
+    options: Vec<(SharedString, SharedString)>,
+    get: fn(&Config) -> String,
+    set: fn(&mut Config, String),
+) -> Field {
+    let reader = draft.clone();
+    let writer = draft.clone();
+    Field::Dropdown {
+        options,
+        scrollable: false,
+        read: Rc::new(move |cx| get(reader.read(cx)).into()),
+        write: Rc::new(move |v, cx| {
+            writer.update(cx, |d, cx| {
+                set(d, v.to_string());
+                cx.notify();
+            })
+        }),
+    }
+}
+fn choose_style(d: &mut Config, style: ToastStyle) {
+    if d.toast.style == style {
+        return;
+    }
+    let previous = d.toast.style.index();
+    d.toast.profiles[previous].layout = Some(crate::config::ToastLayout {
+        position: d.position,
+        width: d.toast.width,
+        margin: d.toast.margin,
+        lines: d.toast.body_max_lines,
+        inset: d.toast.corner_inset,
+        shadow: d.toast.shadow_pad,
+    });
+    restore_layout(d, style);
+}
+fn restore_layout(d: &mut Config, style: ToastStyle) {
+    d.toast.style = style;
+    let i = style.index();
+    if let Some(layout) = d.toast.profiles[i].layout.take() {
+        d.position = layout.position;
+        d.toast.width = layout.width;
+        d.toast.margin = layout.margin;
+        d.toast.body_max_lines = layout.lines;
+        d.toast.corner_inset = layout.inset;
+        d.toast.shadow_pad = layout.shadow;
+        return;
+    }
+    d.toast.body_max_lines = 2;
+    d.toast.corner_inset = 12.;
+    d.toast.shadow_pad = 16.;
+    d.toast.width = [356., 364., 360., 382.][i];
+    d.toast.margin = if i == 3 { 8. } else { 12. };
+    d.position = if matches!(style, ToastStyle::Windows10 | ToastStyle::Windows11) {
+        ToastPosition::BottomRight
+    } else {
+        ToastPosition::TopRight
+    };
+}
+fn banner_page(center: &Entity<Config>, palette: &[Entity<ColorPickerState>]) -> Page {
+    let mut skin = Group::new()
+        .title("横幅样式")
+        .footer("配色按明暗模式分别保存。可在外观页切换明暗模式。")
+        .row(Row::new(
+            "系统风格",
+            draft_choice(
+                center,
+                [
+                    ("macOS", "macOS"),
+                    ("windows11", "Windows 11"),
+                    ("windows10", "Windows 10"),
+                    ("legacy", "沿用应用主题"),
+                ]
+                .into_iter()
+                .map(|(v, l)| (v.into(), l.into()))
+                .collect(),
+                |d| d.toast.style.key().to_owned(),
+                |d, v| {
+                    choose_style(
+                        d,
+                        match v.as_str() {
+                            "windows11" => ToastStyle::Windows11,
+                            "windows10" => ToastStyle::Windows10,
+                            "legacy" => ToastStyle::Legacy,
+                            _ => ToastStyle::MacOs,
+                        },
+                    )
+                },
+            ),
+        ));
+    for (index, (title, min, max)) in [
+        ("卡片圆角", 0., 48.),
+        ("正文字号", 10., 32.),
+        ("内边距", 6., 32.),
+        ("不透明度 (%)", 60., 100.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reader = center.clone();
+        let writer = center.clone();
+        skin = skin.row(Row::new(
+            title,
+            Field::Number {
+                options: number_options(min, max, 1.),
+                read: Rc::new(move |cx| {
+                    let style = BannerStyle::resolve(&reader.read(cx).toast, cx.theme());
+                    [style.radius, style.size, style.padding, style.opacity][index] as f64
+                }),
+                write: Rc::new(move |v, cx| {
+                    writer.update(cx, |d, cx| {
+                        let p = &mut d.toast.profiles[d.toast.style.index()];
+                        let slot = match index {
+                            0 => &mut p.radius,
+                            1 => &mut p.font_size,
+                            2 => &mut p.padding,
+                            _ => &mut p.opacity,
+                        };
+                        *slot = Some(v as f32);
+                        cx.notify();
+                    })
+                }),
+            },
+        ));
+    }
+    for (index, title) in ["横幅背景", "标题颜色", "正文颜色", "进度颜色"]
+        .into_iter()
+        .enumerate()
+    {
+        let picker = palette[index].clone();
+        let draft = center.clone();
+        skin = skin.row(Row::new(
+            title,
+            Field::Element(Rc::new(move |window, cx| {
+                let style = BannerStyle::resolve(&draft.read(cx).toast, cx.theme());
+                let mut color = [style.background, style.ink, style.secondary, style.accent][index];
+                if index == 0 {
+                    color.a = 1.;
+                }
+                if picker.read(cx).value() != Some(color) {
+                    picker.update(cx, |s, cx| s.set_value(color, window, cx));
+                }
+                ColorSelect::new(&picker)
+                    .accessibility_label(title)
+                    .w(px(164.))
+                    .into_any_element()
+            })),
+        ));
+    }
+    Page::new("横幅", IconName::AppWindow, (0x5AA9FF, 0x1E6FE8))
+        .group(skin)
+        .group(
+            Group::new()
+                .title("位置与尺寸")
+                .row(
+                    Row::new(
+                        "卡片位置",
+                        draft_choice(
                             center,
                             position_options(),
                             |c| c.position.as_str().to_owned(),
@@ -185,62 +1648,215 @@ fn general_page(center: &Entity<NotificationCenter>) -> SettingPage {
                             },
                         ),
                     )
-                    .description("横幅靠屏幕的哪个角"),
+                    .description("横幅靠屏幕的哪个角")
+                    .keywords(["位置", "position", "角落"]),
                 )
-                .item(
-                    SettingItem::new(
-                        "系统通知镜像",
-                        dropdown_field(
+                .row(
+                    Row::new(
+                        "宽度",
+                        draft_number(
                             center,
-                            system_mode_options(),
-                            |c| c.system_notification_mode.as_str().to_owned(),
-                            |c, v| {
-                                if let Some(mode) = SystemNotificationMode::parse(&v) {
-                                    c.system_notification_mode = mode;
-                                }
-                            },
+                            number_options(160.0, 1200.0, 1.0),
+                            |c| to_field(c.toast.width),
+                            |c, v| c.toast.width = from_field(v),
                         ),
                     )
-                    .description("卡片没上屏时，要不要补发一条系统通知"),
+                    .keywords(["宽度", "width"]),
                 )
-                .item(
-                    SettingItem::new(
-                        "critical 自动老化",
-                        switch_field(
+                .row(
+                    Row::new(
+                        "屏幕边距",
+                        draft_number(
                             center,
-                            |c| c.age_out_criticals,
-                            |c, v| c.age_out_criticals = v,
+                            number_options(0.0, 80.0, 1.0),
+                            |c| to_field(c.toast.margin),
+                            |c, v| c.toast.margin = from_field(v),
                         ),
                     )
-                    .description("critical 挂太久就降级成普通倒计时；关掉则一直等处理"),
+                    .description("卡片离屏幕边缘的距离")
+                    .keywords(["边距", "margin"]),
+                )
+                .row(
+                    Row::new(
+                        "上沿留白",
+                        draft_number(
+                            center,
+                            number_options(0.0, 64.0, 1.0),
+                            |c| to_field(c.toast.corner_inset),
+                            |c, v| c.toast.corner_inset = from_field(v),
+                        ),
+                    )
+                    .description("实际留白不会小于圆角加 4px，否则上圆角会被裁成直角")
+                    .keywords(["留白", "圆角", "inset"]),
+                )
+                .row(
+                    Row::new(
+                        "阴影余量",
+                        draft_number(
+                            center,
+                            number_options(0.0, 64.0, 1.0),
+                            |c| to_field(c.toast.shadow_pad),
+                            |c, v| c.toast.shadow_pad = from_field(v),
+                        ),
+                    )
+                    .description("卡片阴影伸出窗口下沿的余量")
+                    .keywords(["阴影", "shadow"]),
                 ),
         )
         .group(
-            SettingGroup::new().title("历史").item(
-                SettingItem::new(
-                    "历史保留条数",
-                    number_field(
+            Group::new().title("内容").row(
+                Row::new(
+                    "正文最大行数",
+                    draft_number(
                         center,
-                        number_options(1.0, 10_000.0, 10.0),
-                        |c| c.history_limit as f64,
-                        |c, v| c.history_limit = v.round() as usize,
+                        number_options(1.0, 20.0, 1.0),
+                        |c| c.toast.body_max_lines as f64,
+                        |c, v| c.toast.body_max_lines = v.round() as usize,
                     ),
                 )
-                .description("历史列表最多留多少条；屏上的卡片不受这个数限制"),
+                .keywords(["正文", "行数", "body"]),
             ),
         )
+}
+
+fn appearance_page(
+    center: &Entity<NotificationCenter>,
+    font_names: &[String],
+    color_pickers: &[Entity<ColorPickerState>],
+    cx: &App,
+) -> Page {
+    let current_font = center.read(cx).config.theme.font_family.clone();
+    let mut page = Page::new("外观", IconName::Palette, (0xD08CFF, 0x8E3BD9)).group(
+        Group::new()
+            .title("主题")
+            .row(
+                Row::new(
+                    "明暗模式",
+                    dropdown_field(
+                        center,
+                        appearance_options(),
+                        |c| c.theme.mode.as_str().to_owned(),
+                        |c, v| {
+                            if let Some(mode) = ThemeAppearance::parse(&v) {
+                                c.theme.mode = mode;
+                            }
+                        },
+                    ),
+                )
+                .keywords(["深色", "浅色", "dark", "light"]),
+            )
+            .row(
+                Row::new(
+                    "字体",
+                    font_family_field(center, font_names, current_font.as_deref()),
+                )
+                .description("从本机已安装的字体里选。跟随默认用组件库的字体")
+                .keywords(["字体", "font"]),
+            )
+            .row(Row::new(
+                "字号",
+                theme_number_field(
+                    center,
+                    number_options(10.0, 32.0, 1.0),
+                    |t| t.font_size,
+                    |t, v| t.font_size = Some(v),
+                    |cx| f32::from(cx.theme().font_size),
+                ),
+            ))
+            .row(Row::new(
+                "圆角",
+                theme_number_field(
+                    center,
+                    number_options(0.0, 32.0, 1.0),
+                    |t| t.radius,
+                    |t, v| t.radius = Some(v),
+                    |cx| f32::from(cx.theme().radius),
+                ),
+            ))
+            .row(
+                Row::new(
+                    "通知卡片圆角",
+                    theme_number_field(
+                        center,
+                        number_options(0.0, 48.0, 1.0),
+                        |t| t.radius_lg,
+                        |t, v| t.radius_lg = Some(v),
+                        |cx| f32::from(cx.theme().radius_lg),
+                    ),
+                )
+                .keywords(["横幅", "卡片", "圆角"]),
+            ),
+    );
+
+    let mut colors = Group::new()
+        .title("配色")
+        .footer("不选则沿用组件库默认。每一项的「默认」只清掉这一项。");
+    for (field, picker) in COLOR_FIELDS.iter().zip(color_pickers.iter()) {
+        colors = colors.row(color_item(center, field, picker));
+    }
+    page = page.group(colors);
+
+    page
+}
+
+/// 脚本工坊那一页。
+fn workshop_page(workshop: &Entity<crate::workshop_view::WorkshopState>) -> Page {
+    Page::new("脚本", IconName::Code, (0xFFB65C, 0xF08C00)).group(
+        Group::new()
+            .title("脚本工坊")
+            .footer(
+                "脚本是本机文件（MacDesktopNotify/scripts）。在这里写、跑一遍、存回去；跑的时候推不了通知，只看日志与返回值",
+            )
+            .row(
+                Row::element({
+                    let workshop = workshop.clone();
+                    move |_, cx| crate::workshop_view::render(&workshop, cx).into_any_element()
+                })
+                .keywords(["脚本", "script", "工坊"]),
+            ),
+    )
+}
+
+fn api_page(center: &Entity<NotificationCenter>) -> Page {
+    Page::new("接口", IconName::Plug, (0x3FD9CC, 0x0E9F95))
         .group(
-            SettingGroup::new()
-                .title("测试")
-                .description("发一条通知看看横幅和历史面板的样子，不用敲 curl。静默时它只会进历史")
-                .item(SettingItem::render({
-                    let center = center.clone();
-                    move |_, _, _| test_cards(&center)
-                })),
+            Group::new()
+                .title("本地接口")
+                .footer("监听器在启动时绑定；改完这几项要重启应用才生效。")
+                .row(
+                    Row::element(|_, cx| listener_status(cx).into_any_element())
+                        .keywords(["监听", "HTTP", "socket", "端口", "状态"]),
+                )
+                .row(
+                    Row::new(
+                        "启用 HTTP",
+                        switch_field(center, |c| c.http_enabled, |c, v| c.http_enabled = v),
+                    )
+                    .keywords(["http", "端口", "监听"]),
+                )
+                .row(
+                    Row::new(
+                        "HTTP 端口",
+                        number_field(
+                            center,
+                            number_options(0.0, 65_535.0, 1.0),
+                            |c| c.http_port as f64,
+                            |c, v| c.http_port = v.round() as u16,
+                        ),
+                    )
+                    .description("0 表示由系统分配一个空闲端口"),
+                )
+                .row(
+                    Row::new(
+                        "启用 Unix socket",
+                        switch_field(center, |c| c.socket_enabled, |c, v| c.socket_enabled = v),
+                    )
+                    .keywords(["socket", "unix"]),
+                ),
         )
         .group(
-            SettingGroup::new().title("链接").item(
-                SettingItem::new(
+            Group::new().title("链接").row(
+                Row::new(
                     "额外放行的 URL scheme",
                     text_field(
                         center,
@@ -256,122 +1872,18 @@ fn general_page(center: &Entity<NotificationCenter>) -> SettingPage {
                 )
                 .description(
                     "逗号分隔，例如 vscode, slack。默认只有 http/https/mailto 与回执按钮能点开；file、javascript、data 永远放行不了",
-                ),
+                )
+                .keywords(["链接", "url", "scheme", "放行"]),
             ),
         )
-        .group(
-            SettingGroup::new()
-                .title("声音")
-                .description("默认安静。打开后按紧急度放一声系统提示音；卡片没上屏（静默拦下）时不出声")
-                .item(SettingItem::new(
-                    "播放提示音",
-                    switch_field(center, |c| c.sound.enabled, |c, v| c.sound.enabled = v),
-                ))
-                .item(
-                    SettingItem::new(
-                        "关键通知",
-                        dropdown_field(
-                            center,
-                            sound_options(),
-                            |c| c.sound.critical.clone().unwrap_or_else(|| "无".into()),
-                            |c, v| c.sound.critical = (v != "无").then_some(v),
-                        ),
-                    )
-                    .description("critical 的声音"),
-                )
-                .item(
-                    SettingItem::new(
-                        "普通通知",
-                        dropdown_field(
-                            center,
-                            sound_options(),
-                            |c| c.sound.normal.clone().unwrap_or_else(|| "无".into()),
-                            |c, v| c.sound.normal = (v != "无").then_some(v),
-                        ),
-                    )
-                    .description("normal 的声音"),
-                )
-                .item(
-                    SettingItem::new(
-                        "低优先级",
-                        dropdown_field(
-                            center,
-                            sound_options(),
-                            |c| c.sound.low.clone().unwrap_or_else(|| "无".into()),
-                            |c, v| c.sound.low = (v != "无").then_some(v),
-                        ),
-                    )
-                    .description("low 的声音；缺省无声"),
-                ),
-        )
-        .group(
-            SettingGroup::new()
-                .title("定时静默")
-                .description("每天的固定时间段不上屏（只进历史）。跨午夜也算，比如 22:00 到 08:00")
-                .item(SettingItem::new(
-                    "启用",
-                    switch_field(
-                        center,
-                        |c| c.quiet_hours.enabled,
-                        |c, v| c.quiet_hours.enabled = v,
-                    ),
-                ))
-                .item(
-                    SettingItem::new(
-                        "开始",
-                        text_field(
-                            center,
-                            |c| c.quiet_hours.start.clone(),
-                            |c, v| c.quiet_hours.start = v,
-                        ),
-                    )
-                    .description("HH:MM，24 小时制"),
-                )
-                .item(
-                    SettingItem::new(
-                        "结束",
-                        text_field(
-                            center,
-                            |c| c.quiet_hours.end.clone(),
-                            |c, v| c.quiet_hours.end = v,
-                        ),
-                    )
-                    .description("HH:MM，24 小时制；写坏了会收回缺省值"),
-                ),
-        )
-        .group(
-            SettingGroup::new()
-                .title("隐私与启动")
-                .item(
-                    SettingItem::new(
-                        "录屏时隐藏内容",
-                        switch_field(
-                            center,
-                            |c| c.privacy.redact_when_captured,
-                            |c, v| c.privacy.redact_when_captured = v,
-                        ),
-                    )
-                    .description(
-                        "屏幕正在被录制或共享时，新上屏的卡片只显示「内容已隐藏」；历史里仍是原文。已经在屏上的卡不追溯改写",
-                    ),
-                )
-                .item(
-                    SettingItem::new(
-                        "开机自启",
-                        switch_field(
-                            center,
-                            |c| c.launch_at_login,
-                            |c, v| c.launch_at_login = v,
-                        ),
-                    )
-                    .description("需要打成 .app 才有 bundle；`cargo run` 的裸二进制注册不上"),
-                ),
-        )
 }
+
+// ── 测试卡 ────────────────────────────────────────────────────────────────
 
 /// 设置页「测试」能发的几种卡。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestCard {
+    Long,
     Plain,
     Progress,
     Approval,
@@ -400,8 +1912,129 @@ fn ack_action(
     }
 }
 
+/// 独立的短时试弹窗口。没有通知中心引用，不能送出真实动作。
+struct TrialBanner {
+    config: Config,
+    sample: CardPayload,
+    started: std::time::Instant,
+}
+impl Render for TrialBanner {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Root::update(window, cx, |root, _, _| {
+            root.style().background = Some(transparent_black().into())
+        });
+        let d = &self.config;
+        let style = BannerStyle::resolve(&d.toast, cx.theme());
+        let inset = px(d.toast.margin + d.toast.corner_clearance(f32::from(cx.theme().radius_lg)));
+        let bottom = d.position.is_bottom();
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(self.started);
+        let t = if cx.reduce_motion() {
+            1.
+        } else {
+            crate::toast::enter_progress(elapsed)
+        };
+        if t < 1. {
+            window.request_animation_frame();
+        }
+        let (dx, dy) = crate::toast::entry_vector(style.kind, d.position);
+        let card = BannerCard {
+            style,
+            prepared: None,
+            item: &self.sample,
+            body_lines: d.toast.body_max_lines,
+            content: sample_content(&self.sample, style, cx),
+            center: None,
+            countdown: None,
+            allow_tap: false,
+            stack_count: 0,
+            full_text: style.omitted(&self.sample, &d.toast),
+            opacity: 0.24 + 0.76 * t,
+        }
+        .render(cx);
+        let pad = px(d.toast.shadow_pad);
+        let max = crate::toast::primary_visible_bounds(cx).size.height;
+        let panel = div()
+            .id("trial-dismiss")
+            .absolute()
+            .w_full()
+            .left(px(dx * (1. - t)))
+            .child(card)
+            .on_click(|_, window, _| window.remove_window())
+            .on_prepaint(move |bounds, window, _| {
+                let target = (bounds.size.height + inset + pad).min(max);
+                if !bottom && (window.viewport_size().height - target).abs() > px(1.) {
+                    window.on_next_frame(move |window, _| {
+                        window.resize(size(bounds.size.width, target))
+                    });
+                }
+            });
+        div().size_full().child(if bottom {
+            panel.bottom(inset - px(dy * (1. - t)))
+        } else {
+            panel.top(inset + px(dy * (1. - t)))
+        })
+    }
+}
+fn open_trial(config: Config, sample: CardPayload, cx: &mut App) -> Option<AnyWindowHandle> {
+    let mut bounds = crate::toast::toast_window_bounds(
+        config.position,
+        crate::toast::primary_visible_bounds(cx),
+        &config.toast,
+    );
+    if !config.position.is_bottom() {
+        bounds.size.height = px(260.);
+    }
+    let (handle, _) = gpui_kit::open_window(
+        crate::toast::toast_window_options(bounds),
+        cx,
+        move |window, cx| {
+            crate::toast::disable_window_shadow(window);
+            cx.new(|cx| TrialBanner {
+                config,
+                sample,
+                started: cx.background_executor().now(),
+            })
+        },
+    )
+    .map_err(|e| eprintln!("无法打开试弹窗口：{e}"))
+    .ok()?;
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(5))
+            .await;
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    })
+    .detach();
+    Some(handle)
+}
+
+fn sample_content(sample: &CardPayload, style: BannerStyle, cx: &App) -> Option<AnyElement> {
+    if let Some(status) = &sample.island {
+        Some(status_view(
+            status,
+            cx.theme(),
+            style.accent,
+            style.secondary,
+        ))
+    } else if !sample.actions.is_empty() {
+        Some(crate::card::action_buttons_row(
+            &WeakEntity::new_invalid(),
+            sample.id,
+            &sample.actions,
+            Anchor::TopRight,
+            false,
+        ))
+    } else {
+        None
+    }
+}
+
 fn test_card(kind: TestCard) -> CardPayload {
     match kind {
+        TestCard::Long=>CardPayload{body_markdown:"集成测试在连接数据库时超时，已重试三次。请检查测试环境的连接配置和服务日志，修复后重新运行构建。".repeat(3),group:Some("BuildKit".into()),..CardPayload::minimal("构建失败")},
         TestCard::Plain => CardPayload {
             body_markdown: "这是一条测试通知，8 秒后自己离开。".into(),
             timeout: Some(8.0),
@@ -480,251 +2113,11 @@ fn test_cards(center: &Entity<NotificationCenter>) -> gpui_kit::Div {
     };
     h_flex()
         .flex_wrap()
-        .gap_2()
+        .gap(px(6.))
         .child(button("test-plain", "普通", TestCard::Plain))
         .child(button("test-progress", "带进度", TestCard::Progress))
         .child(button("test-approval", "关键审批", TestCard::Approval))
         .child(button("test-choice", "带选项", TestCard::Choice))
-}
-
-fn toast_page(center: &Entity<NotificationCenter>) -> SettingPage {
-    SettingPage::new("横幅")
-        .icon(IconName::Monitor)
-        .group(
-            SettingGroup::new()
-                .title("几何")
-                .item(SettingItem::new(
-                    "横幅宽度",
-                    number_field(
-                        center,
-                        number_options(160.0, 1200.0, 1.0),
-                        |c| to_field(c.toast.width),
-                        |c, v| c.toast.width = from_field(v),
-                    ),
-                ))
-                .item(SettingItem::new(
-                    "屏幕边距",
-                    number_field(
-                        center,
-                        number_options(0.0, 80.0, 1.0),
-                        |c| to_field(c.toast.margin),
-                        |c, v| c.toast.margin = from_field(v),
-                    ),
-                ))
-                .item(SettingItem::new(
-                    "上沿留白",
-                    number_field(
-                        center,
-                        number_options(0.0, 64.0, 1.0),
-                        |c| to_field(c.toast.corner_inset),
-                        |c, v| c.toast.corner_inset = from_field(v),
-                    ),
-                ))
-                .item(SettingItem::new(
-                    "阴影余量",
-                    number_field(
-                        center,
-                        number_options(0.0, 64.0, 1.0),
-                        |c| to_field(c.toast.shadow_pad),
-                        |c, v| c.toast.shadow_pad = from_field(v),
-                    ),
-                )),
-        )
-        .group(SettingGroup::new().title("内容").item(SettingItem::new(
-            "正文最大行数",
-            number_field(
-                center,
-                number_options(1.0, 20.0, 1.0),
-                |c| c.toast.body_max_lines as f64,
-                |c, v| c.toast.body_max_lines = v.round() as usize,
-            ),
-        )))
-}
-
-fn timing_page(center: &Entity<NotificationCenter>) -> SettingPage {
-    SettingPage::new("计时").icon(IconName::Timer).group(
-        SettingGroup::new()
-            .title("保持")
-            .item(
-                SettingItem::new(
-                    "动作保持时长",
-                    number_field(
-                        center,
-                        number_options(0.0, 86_400.0, 30.0),
-                        |c| c.timing.action_hold_seconds,
-                        |c, v| c.timing.action_hold_seconds = v,
-                    ),
-                )
-                .description("带按钮的通知没人理时，倒计时先挂起多久"),
-            )
-            .item(
-                SettingItem::new(
-                    "critical 静默倒计时",
-                    number_field(
-                        center,
-                        number_options(0.0, 86_400.0, 30.0),
-                        |c| c.timing.critical_idle_seconds,
-                        |c, v| c.timing.critical_idle_seconds = v,
-                    ),
-                )
-                .description("critical 老化降级后，按住不动多久才真正走"),
-            )
-            .item(
-                SettingItem::new(
-                    "critical 稍后提醒",
-                    number_field(
-                        center,
-                        number_options(0.0, 86_400.0, 30.0),
-                        |c| c.timing.critical_snooze_seconds,
-                        |c, v| c.timing.critical_snooze_seconds = v,
-                    ),
-                )
-                .description("稍后提醒的间隔"),
-            ),
-    )
-}
-
-fn appearance_page(
-    center: &Entity<NotificationCenter>,
-    font_names: &[String],
-    color_pickers: &[Entity<ColorPickerState>],
-    cx: &App,
-) -> SettingPage {
-    let current_font = center.read(cx).config.theme.font_family.clone();
-    let mut page = SettingPage::new("外观").icon(IconName::Palette).group(
-        SettingGroup::new()
-            .title("主题")
-            .item(SettingItem::new(
-                "明暗模式",
-                dropdown_field(
-                    center,
-                    appearance_options(),
-                    |c| c.theme.mode.as_str().to_owned(),
-                    |c, v| {
-                        if let Some(mode) = ThemeAppearance::parse(&v) {
-                            c.theme.mode = mode;
-                        }
-                    },
-                ),
-            ))
-            .item(
-                SettingItem::new(
-                    "字体",
-                    font_family_field(center, font_names, current_font.as_deref()),
-                )
-                .description("从本机已安装的字体里选。跟随默认用组件库的字体"),
-            )
-            .item(SettingItem::new(
-                "字号",
-                theme_number_field(
-                    center,
-                    number_options(10.0, 32.0, 1.0),
-                    |t| t.font_size,
-                    |t, v| t.font_size = Some(v),
-                    |cx| f32::from(cx.theme().font_size),
-                ),
-            ))
-            .item(SettingItem::new(
-                "圆角",
-                theme_number_field(
-                    center,
-                    number_options(0.0, 32.0, 1.0),
-                    |t| t.radius,
-                    |t, v| t.radius = Some(v),
-                    |cx| f32::from(cx.theme().radius),
-                ),
-            ))
-            .item(SettingItem::new(
-                "通知卡片圆角",
-                theme_number_field(
-                    center,
-                    number_options(0.0, 48.0, 1.0),
-                    |t| t.radius_lg,
-                    |t, v| t.radius_lg = Some(v),
-                    |cx| f32::from(cx.theme().radius_lg),
-                ),
-            )),
-    );
-
-    let mut colors = SettingGroup::new()
-        .title("配色")
-        .description("不选则沿用组件库默认。每一项的「默认」只清掉这一项");
-    for (field, picker) in COLOR_FIELDS.iter().zip(color_pickers.iter()) {
-        colors = colors.item(color_item(center, field, picker));
-    }
-    page = page.group(colors);
-
-    page
-}
-
-/// 脚本工坊那一页。
-fn workshop_page(workshop: &Entity<crate::workshop_view::WorkshopState>) -> SettingPage {
-    SettingPage::new("脚本")
-        .icon(IconName::Code)
-        .group(
-            SettingGroup::new()
-                .title("工坊")
-                .description(
-                    "脚本是本机文件（MacDesktopNotify/scripts）。在这里写、跑一遍、存回去；跑的时候推不了通知，只看日志与返回值",
-                )
-                .item(SettingItem::render({
-                    let workshop = workshop.clone();
-                    move |_, _window, cx| crate::workshop_view::render(&workshop, cx)
-                })),
-        )
-}
-
-fn api_page(center: &Entity<NotificationCenter>) -> SettingPage {
-    SettingPage::new("接口")
-        .icon(IconName::Settings)
-        .group(
-            SettingGroup::new()
-                .title("本地接口")
-                .description("监听器在启动时绑定；改完这几项要重启应用才生效")
-                .item(SettingItem::render(|_, _, cx| listener_status(cx)))
-                .item(SettingItem::new(
-                    "启用 HTTP",
-                    switch_field(center, |c| c.http_enabled, |c, v| c.http_enabled = v),
-                ))
-                .item(
-                    SettingItem::new(
-                        "HTTP 端口",
-                        number_field(
-                            center,
-                            number_options(0.0, 65_535.0, 1.0),
-                            |c| c.http_port as f64,
-                            |c, v| c.http_port = v.round() as u16,
-                        ),
-                    )
-                    .description("0 表示由系统分配一个空闲端口"),
-                )
-                .item(SettingItem::new(
-                    "启用 Unix socket",
-                    switch_field(center, |c| c.socket_enabled, |c, v| c.socket_enabled = v),
-                )),
-        )
-        .group(
-            SettingGroup::new()
-                .title("历史面板")
-                .item(SettingItem::new(
-                    "窗口宽度",
-                    number_field(
-                        center,
-                        number_options(280.0, 1600.0, 1.0),
-                        |c| to_field(c.history_window.width),
-                        |c, v| c.history_window.width = from_field(v),
-                    ),
-                ))
-                .item(SettingItem::new(
-                    "窗口高度",
-                    number_field(
-                        center,
-                        number_options(240.0, 1600.0, 1.0),
-                        |c| to_field(c.history_window.height),
-                        |c, v| c.history_window.height = from_field(v),
-                    ),
-                )),
-        )
 }
 
 // ── 字段 ──────────────────────────────────────────────────────────────────
@@ -753,8 +2146,8 @@ fn listener_status(cx: &App) -> gpui_kit::Div {
             theme.danger
         };
         v_flex()
-            .gap_0p5()
-            .text_xs()
+            .gap(px(2.))
+            .text_size(px(11.))
             .text_color(color)
             .child(text)
             .when_some(reason, |this, reason| this.child(reason))
@@ -773,14 +2166,13 @@ fn listener_status(cx: &App) -> gpui_kit::Div {
 
     v_flex()
         .w_full()
-        .gap_1()
-        .py_1()
+        .gap(px(4.))
         .child(line(http_text, http_error))
         .child(line(socket_text, socket_error))
         .when_some(socket_notice, |this, notice| {
             this.child(
                 div()
-                    .text_xs()
+                    .text_size(px(11.))
                     .text_color(theme.danger)
                     .child(format!("注意：{notice}")),
             )
@@ -799,13 +2191,15 @@ fn switch_field(
     center: &Entity<NotificationCenter>,
     get: fn(&Config) -> bool,
     set: fn(&mut Config, bool),
-) -> SettingField<bool> {
+) -> Field {
     let reader = center.clone();
     let writer = center.clone();
-    SettingField::switch(
-        move |cx: &App| get(&reader.read(cx).config),
-        move |value: bool, cx: &mut App| apply(&writer, |config| set(config, value), cx),
-    )
+    Field::Switch {
+        read: Rc::new(move |cx: &App| get(&reader.read(cx).config)),
+        write: Rc::new(move |value: bool, cx: &mut App| {
+            apply(&writer, |config| set(config, value), cx)
+        }),
+    }
 }
 
 fn number_field(
@@ -813,14 +2207,16 @@ fn number_field(
     options: NumberFieldOptions,
     get: fn(&Config) -> f64,
     set: fn(&mut Config, f64),
-) -> SettingField<f64> {
+) -> Field {
     let reader = center.clone();
     let writer = center.clone();
-    SettingField::number_input(
+    Field::Number {
         options,
-        move |cx: &App| get(&reader.read(cx).config),
-        move |value: f64, cx: &mut App| apply(&writer, |config| set(config, value), cx),
-    )
+        read: Rc::new(move |cx: &App| get(&reader.read(cx).config)),
+        write: Rc::new(move |value: f64, cx: &mut App| {
+            apply(&writer, |config| set(config, value), cx)
+        }),
+    }
 }
 
 fn dropdown_field(
@@ -828,16 +2224,17 @@ fn dropdown_field(
     options: Vec<(SharedString, SharedString)>,
     get: fn(&Config) -> String,
     set: fn(&mut Config, String),
-) -> SettingField<SharedString> {
+) -> Field {
     let reader = center.clone();
     let writer = center.clone();
-    SettingField::dropdown(
+    Field::Dropdown {
         options,
-        move |cx: &App| SharedString::from(get(&reader.read(cx).config)),
-        move |value: SharedString, cx: &mut App| {
+        scrollable: false,
+        read: Rc::new(move |cx: &App| SharedString::from(get(&reader.read(cx).config))),
+        write: Rc::new(move |value: SharedString, cx: &mut App| {
             apply(&writer, |config| set(config, value.to_string()), cx)
-        },
-    )
+        }),
+    }
 }
 
 /// 一行自由文本。逗号分隔的列表也走它——设置面板不做语法解析。
@@ -845,15 +2242,15 @@ fn text_field(
     center: &Entity<NotificationCenter>,
     get: fn(&Config) -> String,
     set: fn(&mut Config, String),
-) -> SettingField<SharedString> {
+) -> Field {
     let reader = center.clone();
     let writer = center.clone();
-    SettingField::input(
-        move |cx: &App| SharedString::from(get(&reader.read(cx).config)),
-        move |value: SharedString, cx: &mut App| {
+    Field::Text {
+        read: Rc::new(move |cx: &App| SharedString::from(get(&reader.read(cx).config))),
+        write: Rc::new(move |value: SharedString, cx: &mut App| {
             apply(&writer, |config| set(config, value.to_string()), cx)
-        },
-    )
+        }),
+    }
 }
 
 /// 主题里的可选数字：没设置时显示当前生效的值（组件库默认）。
@@ -864,35 +2261,36 @@ fn theme_number_field(
     get: fn(&ThemeSettings) -> Option<f32>,
     set: fn(&mut ThemeSettings, f32),
     effective: fn(&App) -> f32,
-) -> SettingField<f64> {
+) -> Field {
     let reader = center.clone();
     let writer = center.clone();
-    SettingField::number_input(
+    Field::Number {
         options,
-        move |cx: &App| {
+        read: Rc::new(move |cx: &App| {
             let configured = get(&reader.read(cx).config.theme).map(to_field);
             configured.unwrap_or_else(|| f64::from(effective(cx)))
-        },
-        move |value: f64, cx: &mut App| {
+        }),
+        write: Rc::new(move |value: f64, cx: &mut App| {
             apply(
                 &writer,
                 |config| set(&mut config.theme, from_field(value)),
                 cx,
             )
-        },
-    )
+        }),
+    }
 }
 
 fn font_family_field(
     center: &Entity<NotificationCenter>,
     font_names: &[String],
     current: Option<&str>,
-) -> SettingField<SharedString> {
+) -> Field {
     let reader = center.clone();
     let writer = center.clone();
-    SettingField::scrollable_dropdown(
-        font_menu_options(font_names, current),
-        move |cx: &App| {
+    Field::Dropdown {
+        options: font_menu_options(font_names, current),
+        scrollable: true,
+        read: Rc::new(move |cx: &App| {
             SharedString::from(
                 reader
                     .read(cx)
@@ -902,8 +2300,8 @@ fn font_family_field(
                     .clone()
                     .unwrap_or_default(),
             )
-        },
-        move |value: SharedString, cx: &mut App| {
+        }),
+        write: Rc::new(move |value: SharedString, cx: &mut App| {
             let family = font_family_from_choice(&value);
             if writer.read(cx).config.theme.font_family == family {
                 return;
@@ -913,58 +2311,50 @@ fn font_family_field(
                 |config| config.theme.font_family = family.clone(),
                 cx,
             );
-        },
-    )
-    .default_value(SharedString::from(""))
+        }),
+    }
 }
 
-/// 色盘一项。没选过是「跟随默认」；选中写 `#RRGGBB`（半透明带 alpha）。
+/// 色盘一行。没选过是「跟随默认」；选中写 `#RRGGBB`（半透明带 alpha）。
 /// 恢复默认清掉覆盖，不把组件库当前色写进文件。
 fn color_item(
     center: &Entity<NotificationCenter>,
     field: &ColorField,
     picker: &Entity<ColorPickerState>,
-) -> SettingItem {
-    let title = field.title;
+) -> Row {
+    let title = SharedString::from(field.title);
     let get = field.get;
     let set = field.set;
     let picker_render = picker.clone();
-    let picker_reset = picker.clone();
     let center_dirty = center.clone();
-    let center_page_dirty = center.clone();
-    let center_page_reset = center.clone();
-    SettingItem::new(
-        title,
-        SettingField::render(move |_options, _window, cx| {
-            let dirty = get(&center_dirty.read(cx).config.theme.colors).is_some();
-            let picker_click = picker_render.clone();
-            let center_click = center_dirty.clone();
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    ColorSelect::new(&picker_render)
-                        .placeholder("跟随默认")
-                        .accessibility_label(title)
-                        .w(px(220.)),
+    let render_title = title.clone();
+    let render: RenderFn = Rc::new(move |_window, cx| {
+        let dirty = get(&center_dirty.read(cx).config.theme.colors).is_some();
+        let picker_click = picker_render.clone();
+        let center_click = center_dirty.clone();
+        h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                ColorSelect::new(&picker_render)
+                    .placeholder("跟随默认")
+                    .accessibility_label(render_title.clone())
+                    .w(px(200.)),
+            )
+            .when(dirty, |row| {
+                row.child(
+                    Button::new(SharedString::from(format!("color-reset-{render_title}")))
+                        .label("默认")
+                        .ghost()
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            reset_color(&picker_click, &center_click, get, set, window, cx);
+                        }),
                 )
-                .when(dirty, |row| {
-                    row.child(
-                        Button::new(SharedString::from(format!("color-reset-{title}")))
-                            .label("默认")
-                            .ghost()
-                            .xsmall()
-                            .on_click(move |_, window, cx| {
-                                reset_color(&picker_click, &center_click, get, set, window, cx);
-                            }),
-                    )
-                })
-        })
-        .on_reset(
-            move |cx| get(&center_page_dirty.read(cx).config.theme.colors).is_some(),
-            move |window, cx| reset_color(&picker_reset, &center_page_reset, get, set, window, cx),
-        ),
-    )
+            })
+            .into_any_element()
+    });
+    Row::new(title, Field::Element(render)).keywords(["颜色", "配色", "主题"])
 }
 
 struct ColorField {
@@ -1188,12 +2578,79 @@ mod tests {
     #[allow(unused_imports)]
     use ::core::prelude::v1::test;
 
+    /// 各页在 `SettingsView::render` 里的顺序。
+    const NOTIFY_PAGE_IX: usize = 1;
+    const APPEARANCE_PAGE_IX: usize = 3;
+
+    /// 开一个带测试窗口的面板。
+    fn open_panel(
+        cx: &mut TestAppContext,
+        settings_path: std::path::PathBuf,
+        config: Config,
+        dir: &std::path::Path,
+    ) -> (
+        Entity<crate::center::NotificationCenter>,
+        AnyWindowHandle,
+        Entity<SettingsView>,
+    ) {
+        use crate::center::NotificationCenter;
+        use crate::history_store::NotificationHistoryStore;
+        use crate::hub::Hub;
+
+        cx.update(gpui_kit::init);
+        let store = NotificationHistoryStore::new(dir.join("history.json"));
+        let scripts = std::sync::Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
+        let center = cx.update(|cx| {
+            cx.new(|cx| {
+                NotificationCenter::new(
+                    cx,
+                    config,
+                    std::sync::Arc::new(Hub::new()),
+                    store,
+                    settings_path,
+                    scripts,
+                )
+            })
+        });
+        let for_window = center.clone();
+        let (handle, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.), px(0.)),
+                            size: size(px(900.), px(700.)),
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        cx.new(|cx| SettingsView::new(for_window.clone(), window, cx))
+                    },
+                )
+            })
+            .expect("open settings window");
+        (center, handle, view)
+    }
+
     #[test]
     fn field_conversions_round_trip() {
         assert_eq!(to_field(382.0), 382.0);
         assert_eq!(to_field(0.1), 0.1, "别把 0.1 显示成一串浮点噪声");
         assert_eq!(from_field(to_field(12.5)), 12.5);
         assert_eq!(from_field(to_field(16.0)), 16.0);
+    }
+
+    /// 系统强调色要能读出来，且是个合法的 sRGB 颜色（分量在 0..=1）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_accent_is_a_valid_srgb_color() {
+        let accent = system_accent().expect("macOS 上 controlAccentColor 总能取到");
+        let rgba: Rgba = accent.into();
+        assert!((0.0..=1.0).contains(&rgba.r));
+        assert!((0.0..=1.0).contains(&rgba.g));
+        assert!((0.0..=1.0).contains(&rgba.b));
+        assert_eq!(rgba.a, 1.0, "强调色是不透明的");
     }
 
     #[test]
@@ -1205,13 +2662,35 @@ mod tests {
         assert_eq!(appearance_options()[0].0, "system");
     }
 
+    /// 搜索按行匹配：标题、说明、关键词都算；没标题的自定义行只看关键词。
+    #[test]
+    fn rows_match_on_title_description_and_keywords() {
+        let titled = Row::new(
+            "开机自启",
+            Field::Element(Rc::new(|_, _| div().into_any_element())),
+        )
+        .description("需要 bundle")
+        .keywords(["login"]);
+        assert!(titled.matches(""));
+        assert!(titled.matches("自启"));
+        assert!(titled.matches("bundle"));
+        assert!(titled.matches("LOGIN"));
+        assert!(!titled.matches("声音"));
+
+        let element = Row::element(|_, _| div().into_any_element()).keywords(["预览"]);
+        assert!(element.matches(""));
+        assert!(element.matches("预览"));
+        assert!(!element.matches("自启"));
+
+        // 页面只要有一行命中就留下。
+        let page = Page::new("通用", IconName::Settings, (0, 0)).group(Group::new().row(titled));
+        assert!(page.matches("login"));
+        assert!(!page.matches("声音"));
+    }
+
     /// 面板的验收口径：设置文件里的值要显示出来，改了要写回去。
     #[gpui_kit::test]
     fn panel_reads_the_file_and_writes_changes_back(cx: &mut TestAppContext) {
-        use crate::center::NotificationCenter;
-        use crate::history_store::NotificationHistoryStore;
-        use crate::hub::Hub;
-
         let dir = std::env::temp_dir().join(format!("nc-panel-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let settings_path = dir.join("settings.json");
@@ -1224,45 +2703,17 @@ mod tests {
         let config = Config::load_from(&settings_path);
         assert!(!config.age_out_criticals, "设置文件要先被读进来");
 
-        cx.update(gpui_kit::init);
-        let store = NotificationHistoryStore::new(dir.join("history.json"));
-        let scripts = std::sync::Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
-        let center = cx.update(|cx| {
-            cx.new(|cx| {
-                NotificationCenter::new(
-                    cx,
-                    config,
-                    std::sync::Arc::new(Hub::new()),
-                    store,
-                    settings_path.clone(),
-                    scripts,
-                )
-            })
-        });
-        let for_window = center.clone();
-        let (handle, _) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: point(px(0.), px(0.)),
-                        size: size(px(900.), px(700.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                move |window, cx| cx.new(|cx| SettingsView::new(for_window.clone(), window, cx)),
-            )
-            .expect("open settings window")
-        });
+        let (center, handle, view) = open_panel(cx, settings_path.clone(), config, &dir);
 
         cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.select_page(NOTIFY_PAGE_IX, cx));
             window.render_frame(cx);
             assert_eq!(
-                window.find("check").checked(),
+                window.within("group-0").find("check").checked(),
                 Some(false),
                 "面板要按设置文件显示，而不是按默认值"
             );
-            window.click("check", cx);
+            window.within("group-0").click("check", cx);
         })
         .expect("settings window closed");
 
@@ -1346,44 +2797,10 @@ mod tests {
     /// 设置页的测试按钮走真实投递入口：点一下，通知中心里就有这张卡。
     #[gpui_kit::test]
     fn test_buttons_deliver_cards_through_the_real_entry(cx: &mut TestAppContext) {
-        use crate::center::NotificationCenter;
-        use crate::history_store::NotificationHistoryStore;
-        use crate::hub::Hub;
-        use gpui_kit::test::TestWindowExt as _;
-
         let dir = std::env::temp_dir().join(format!("nc-test-cards-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        cx.update(gpui_kit::init);
-        let center = cx.update(|cx| {
-            let store = NotificationHistoryStore::new(dir.join("history.json"));
-            let scripts =
-                std::sync::Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
-            cx.new(|cx| {
-                NotificationCenter::new(
-                    cx,
-                    Config::default(),
-                    std::sync::Arc::new(Hub::new()),
-                    store,
-                    dir.join("settings.json"),
-                    scripts,
-                )
-            })
-        });
-        let for_window = center.clone();
-        let (handle, _) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: point(px(0.), px(0.)),
-                        size: size(px(900.), px(700.)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                move |window, cx| cx.new(|cx| SettingsView::new(for_window.clone(), window, cx)),
-            )
-            .expect("open settings window")
-        });
+        let (center, handle, _view) =
+            open_panel(cx, dir.join("settings.json"), Config::default(), &dir);
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -1402,12 +2819,8 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// 外观页在 `SettingsView::render` 里的顺序。
-    const APPEARANCE_PAGE_IX: usize = 3;
-
     #[gpui_kit::test]
     fn font_is_chosen_from_a_menu_and_a_palette_color_is_stored(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::component::setting::SelectIndex;
         use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 
         let dir = std::env::temp_dir().join(format!("nc-theme-{}", uuid::Uuid::new_v4()));
@@ -1423,51 +2836,11 @@ mod tests {
         seed.save_to(&settings_path).unwrap();
         let config = Config::load_from(&settings_path);
 
-        cx.update(gpui_kit::init);
-        let store = crate::history_store::NotificationHistoryStore::new(dir.join("history.json"));
-        let scripts = std::sync::Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
-        let center = cx.update(|cx| {
-            cx.new(|cx| {
-                NotificationCenter::new(
-                    cx,
-                    config,
-                    std::sync::Arc::new(crate::hub::Hub::new()),
-                    store,
-                    settings_path,
-                    scripts,
-                )
-            })
-        });
-        let for_window = center.clone();
-        let (handle, view) = cx
-            .update(|cx| {
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds {
-                            origin: point(px(0.), px(0.)),
-                            size: size(px(900.), px(700.)),
-                        })),
-                        ..Default::default()
-                    },
-                    cx,
-                    move |window, cx| {
-                        cx.new(|cx| SettingsView::new(for_window.clone(), window, cx))
-                    },
-                )
-            })
-            .expect("open settings window");
+        let (center, handle, view) = open_panel(cx, settings_path, config, &dir);
 
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |settings, cx| {
-                settings.state.update(cx, |state, cx| {
-                    state.set_selected_index(
-                        SelectIndex {
-                            page_ix: APPEARANCE_PAGE_IX,
-                            group_ix: None,
-                        },
-                        cx,
-                    );
-                });
+                settings.select_page(APPEARANCE_PAGE_IX, cx)
             });
             window.render_frame(cx);
             assert_eq!(
@@ -1512,6 +2885,104 @@ mod tests {
                 "清颜色不动字体"
             );
         });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn switching_profiles_preserves_layout_and_palette() {
+        let mut config = Config::default();
+        config.toast.width = 417.;
+        config.toast.profiles[0].dark[0] = Some("#343438".into());
+        config.position = ToastPosition::TopCenter;
+        choose_style(&mut config, ToastStyle::Windows10);
+        assert_eq!(config.toast.width, 360.);
+        assert_eq!(config.position, ToastPosition::BottomRight);
+        config.toast.width = 390.;
+        choose_style(&mut config, ToastStyle::MacOs);
+        assert_eq!(config.position, ToastPosition::TopCenter);
+        assert_eq!(config.toast.width, 417.);
+        assert_eq!(config.toast.profiles[0].dark[0].as_deref(), Some("#343438"));
+        let mut restored: Config =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        choose_style(&mut restored, ToastStyle::Windows10);
+        assert_eq!(restored.toast.width, 390.);
+    }
+
+    #[gpui_kit::test]
+    fn toast_draft_and_trial_are_isolated_until_apply(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (center, handle, view) = open_panel(
+            cx,
+            dir.path().join("settings.json"),
+            Config::default(),
+            dir.path(),
+        );
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| {
+                v.select_page(2, cx);
+                v.draft.update(cx, |d, cx| {
+                    choose_style(d, ToastStyle::Windows10);
+                    d.toast.profiles[2].radius = Some(5.);
+                    cx.notify();
+                });
+            });
+            w.render_frame(cx);
+            assert_eq!(center.read(cx).config.toast.style, ToastStyle::MacOs);
+            w.click("toast-trial", cx);
+            assert!(view.read(cx).trial.is_some());
+            assert!(center.read(cx).history().is_empty());
+            w.click("toast-cancel", cx);
+            assert_eq!(view.read(cx).draft.read(cx).toast.style, ToastStyle::MacOs);
+            view.read(cx).draft.clone().update(cx, |d, cx| {
+                choose_style(d, ToastStyle::Windows11);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("toast-apply", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(center.read(cx).config.toast.style, ToastStyle::Windows11);
+            assert_eq!(center.read(cx).config.position, ToastPosition::BottomRight);
+            assert!(center.read(cx).history().is_empty());
+        });
+    }
+
+    /// 搜索把没有匹配行的页从侧栏拿掉，清空就回来；侧栏当前页被过滤掉时先显示第一个匹配页。
+    #[gpui_kit::test]
+    fn search_filters_pages_by_their_rows(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+        let dir = std::env::temp_dir().join(format!("nc-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_center, handle, view) =
+            open_panel(cx, dir.join("settings.json"), Config::default(), &dir);
+
+        let nav = |window: &mut Window| window.find_all_by_role(Role::TreeItem).len();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(nav(window), 6, "没搜索时六页都在");
+
+            view.update(cx, |view, cx| {
+                view.query
+                    .update(cx, |query, cx| query.set_value("字体", window, cx));
+            });
+            window.render_frame(cx);
+            assert_eq!(nav(window), 1, "只有外观页有「字体」这一行");
+            assert_eq!(
+                window.find_by_label("字体: 跟随默认").label(),
+                Some("字体: 跟随默认"),
+                "当前页被过滤掉时，先显示第一个匹配的页"
+            );
+
+            view.update(cx, |view, cx| {
+                view.query.update(cx, |query, cx| query.clean(window, cx));
+            });
+            window.render_frame(cx);
+            assert_eq!(nav(window), 6, "清空搜索六页都回来");
+        })
+        .expect("settings window closed");
         std::fs::remove_dir_all(dir).ok();
     }
 }

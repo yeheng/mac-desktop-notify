@@ -1,0 +1,133 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>通知堆叠 · MacDesktopNotify</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef0f4;color:#202530;font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}main{max-width:1100px;margin:4vh auto;border:1px solid #0001;border-radius:18px;background:white;overflow:hidden;box-shadow:0 18px 64px #24334a20}
+header,nav,.tools,.row,.actions,.meta{display:flex;align-items:center;gap:8px}header{padding:16px 22px;border-bottom:1px solid #ddd}a{color:#1262c2;text-decoration:none}.grow{flex:1}section{display:grid;grid-template-columns:270px 1fr}aside{padding:22px;background:#fafbfc}h2{margin:0;font-size:20px}p,small{color:#616977;font-size:13px}p{margin:6px 0 22px}button,select{font:inherit;color:inherit;border:1px solid #0002;border-radius:8px;padding:7px 11px;background:#fff;cursor:pointer}button:hover{filter:brightness(.94)}button:focus-visible{outline:3px solid #409cff}aside button,select{width:100%;margin-bottom:9px}.primary{background:#1269db;color:white}label{display:block;font-size:13px;margin:14px 0}hr{border:0;border-top:1px solid #ddd;margin:22px 0}
+#desktop{height:clamp(590px,79vh,840px);display:flex;flex-direction:column;background:radial-gradient(ellipse at 85% 120%,#ffc299,transparent 55%),linear-gradient(145deg,#355f9c,#b8d5f0 43%,#968fc1 43.3%,#56579a 62%,#34466f 62.2%);--r:18px;--surface:#f7f8fbeF;--text:#1c1c20;--sub:#575b64;--btn:#80889821;--w:356px}
+#desktop.dark{--surface:#27282bf7;--text:white;--sub:#cccfd8;--btn:#ffffff20}
+#desktop.win{--r:8px;--w:364px;font-family:"Segoe UI",sans-serif}#desktop.ten{--r:0px;--w:360px;font-family:"Segoe UI",sans-serif;--surface:#f2f2f2}#desktop.ten.dark{--surface:#202020}
+#bar{background:#ffffff85;font-size:12px;padding:6px 16px;text-align:right}.win #bar,.ten #bar{order:2;padding:12px}.ten #bar{background:#171717;color:white}
+#stage{flex:1;display:flex;min-height:0;flex-direction:column;align-items:flex-end;overflow:hidden;padding:14px 0}.win #stage,.ten #stage{flex-direction:column-reverse}
+#list{width:min(calc(var(--w) + 32px),100%);padding:6px 16px 16px;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;overflow-anchor:none}.card,nav,#menu,.empty{background:var(--surface);color:var(--text);border-radius:var(--r);box-shadow:0 5px 16px #14223829,inset 0 0 0 1px #8883;position:relative}
+.card{padding:14px;margin-bottom:10px;font-size:13px;line-height:1.42}.card:last-child{margin-bottom:0}.pile .card{box-shadow:0 8px 0 -3px #e1e3e9,0 16px 0 -6px #d0d4dc,0 12px 22px #13204338}.dark .pile .card{box-shadow:0 8px 0 -3px #414247,0 16px 0 -6px #535458,0 12px 22px #13204338}
+nav{width:min(var(--w),calc(100% - 32px));margin:4px 16px;padding:5px;gap:3px;font-size:13px}.meta{color:var(--sub);font-size:12px;gap:4px;margin-bottom:5px}.meta button,nav button,#menu button,.actions button{background:transparent;border:0;border-radius:min(8px,var(--r));padding:6px 9px}.meta button{font-size:16px;line-height:1;width:28px;padding:6px 0}.meta button:hover,nav button:hover,#menu button:hover,.actions button,nav .active{background:var(--btn)}
+.logo{display:grid;place-items:center;flex:none;background:linear-gradient(145deg,#60b2ff,#1652ca);border-radius:24%;width:36px;height:36px;color:white;font:bold 17px monospace}.row{gap:12px}.win .logo{width:18px;height:18px;font-size:10px}.ten .logo{border-radius:0;width:44px;height:44px}.win .card,.ten .card{font-size:14px;padding:16px}.body{color:var(--sub);margin-top:2px}.actions{margin-top:12px}.actions button{flex:1;font-weight:500}.mac .actions button{border-radius:20px}
+#menu{position:fixed;inset:auto;margin:0;padding:5px;border:1px solid #8884;min-width:190px;box-shadow:0 12px 32px #0003}#menu button{display:block;text-align:left;width:100%;font-size:13px}.empty{padding:20px;text-align:center}#feedback{font-size:13px;color:#355574;min-height:44px}#fresh{color:#0960c7;background:#dcecff}
+@media(max-width:720px){main{margin:0}section{display:flex;flex-direction:column}aside{padding:10px}aside h2,aside p,hr{display:none}aside button,select{width:auto;margin:3px;font-size:12px}label{display:inline}#desktop{height:68vh}#feedback{min-height:0}}
+</style>
+<main><header><strong>MacDesktopNotify</strong><small class="grow">交互样稿</small><a href="toast-studio.html">横幅外观 ↗</a></header>
+<section><aside><h2>通知堆叠</h2><p>先展开，再连续发送。阅读期间，新消息会在顶部等你。</p>
+<select id="platform" aria-label="系统风格"><option value="mac">macOS</option><option value="win">Windows 11</option><option value="ten">Windows 10</option></select>
+<button class="primary" id="burst">连续发送 5 条</button><button id="one">发送一条构建通知</button><button id="again">重播入场</button>
+<label><input type="checkbox" id="dark"> 深色外观</label>　<label><input type="checkbox" id="reduce"> 减少动态效果</label>
+<hr><b>通知管理</b><p>点卡片右上角 ··· 可静音来源、稍后处理或收起并保留未读。关闭后仍能查到历史。</p>
+<button id="reset">恢复示例</button><div id="feedback" role="status"></div></aside>
+<div id="desktop" class="mac"><div id="bar">周二　10:24</div><div id="stage"><nav></nav><div id="list"></div></div><div id="menu" popover></div></div></section></main>
+<script>
+const $=id=>document.getElementById(id),list=$('list'),nav=document.querySelector('nav'),menu=$('menu')
+const examples=[['BuildKit','构建完成','main 分支的 42 项测试全部通过。'],['Sync','备份已完成','已同步 18 个文件。'],['Review','收到新的评审意见','林晓在合并请求 #128 中留下了评论。'],['BuildKit','测试环境已就绪','版本 v2.8.0 可以开始验证。'],['BuildKit','是否批准发布？','将 v2.8.0 部署到生产环境。']]
+let historyItems,live,mode,pending,muted,serial,timer
+const say=t=>$('feedback').textContent=t
+function item(k){let [source,title,body]=examples[k];return {id:++serial,source,title,body,ask:k===4}}
+function reset(){
+ clearInterval(timer);serial=0;muted=new Map();mode='pile';pending=[]
+ historyItems=[4,3,2,1,0,2,1].map(item);live=historyItems.slice(0,5)
+ say('示例会停留，方便比较。所有操作仅在本页模拟。');render(true)
+}
+function button(parent,text,fn,title){
+ let b=document.createElement('button');b.textContent=text;b.onclick=fn
+ if(title){b.title=title;b.setAttribute('aria-label',title)}
+ parent.append(b);return b
+}
+function mutedNow(x){return muted.get(x.source)>Date.now()}
+function hide(x,read){
+ live=live.filter(y=>y!==x);x.read=read
+ if(!live.length)reveal()
+ render();say(read?'已关闭并标为已读。':'已收起，历史中保留未读。')
+}
+function options(x,anchor,confirm=false){
+ menu.replaceChildren()
+ function entry(label,fn){button(menu,label,()=>{menu.hidePopover();fn()})}
+ if(confirm){
+ entry('取消',()=>anchor.focus())
+ entry('结束等待并关闭',()=>{x.ask=false;x.result='等待已结束';hide(x,true)})
+ }else{
+ entry(mutedNow(x)?'解除此组静音':'静音此组 1 小时',()=>{
+ let off=mutedNow(x);muted.set(x.source,off?0:Date.now()+3600000)
+ say(off?'已解除静音。':x.source+' 新消息只进历史，当前通知保留。');render()
+ })
+ if(x.ask&&!x.later)entry('稍后处理',()=>{x.later=true;say('已解除驻留。正式版会恢复倒计时，样稿保留卡片。');render()})
+ entry('收起并保留未读',()=>hide(x,false))
+ }
+ menu.showPopover()
+ let r=anchor.getBoundingClientRect()
+ menu.style.left=Math.max(4,r.right-menu.offsetWidth)+'px'
+ menu.style.top=(r.bottom+menu.offsetHeight>innerHeight?r.top-menu.offsetHeight:r.bottom)+'px'
+ menu.firstChild.focus()
+}
+function build(x){
+ let c=document.createElement('div');c.className='card';c.dataset.id=x.id
+ let mac=$('platform').value==='mac',win=$('platform').value==='win',archive=mode==='history'
+ let logo='<div class="logo">'+({BuildKit:'›_',Sync:'↻',Review:'✎'})[x.source]+'</div>'
+ let meta='<div class="meta">'+(win?logo:'')+x.source+(mutedNow(x)?' · 已静音':'')+'<span class="grow"></span></div>'
+ c.innerHTML=(mac?'':meta)+'<div class="row">'+(win?'':logo)+'<div class="grow">'+(mac?meta:'')+'<b>'+x.title+'</b><div class="body">'+x.body+'</div></div></div>'
+ let m=c.querySelector('.meta')
+ if(archive)m.append(x.read?'已读':'未读')
+ else{
+ let more=button(m,'•••',()=>options(x,more),'管理通知')
+ let close=button(m,'×',()=>x.ask?options(x,close,true):hide(x,true),'关闭并标为已读')
+ }
+ if(x.result||x.later||archive&&x.ask)c.querySelector('.body').append(' · '+(x.result||(x.later?'稍后处理':'待处理')))
+ if(x.ask&&!archive){
+ let a=document.createElement('div');a.className='actions';c.append(a)
+ for(let label of ['拒绝','批准'])button(a,label,()=>{x.result='已'+label+'（模拟）';x.ask=false;x.read=true;render()})
+ }
+ return c
+}
+function reveal(){live.unshift(...pending);pending=[];list.scrollTop=0}
+function switchMode(next){reveal();mode=next;render()}
+function animate(node,from,ms){
+ if($('reduce').checked||matchMedia('(prefers-reduced-motion: reduce)').matches)return
+ node.animate([from,{transform:'none',opacity:1}],{duration:ms,easing:'cubic-bezier(.2,.8,.25,1)'})
+}
+function render(replay=false){
+ menu.hidePopover()
+ const old=new Map([...list.children].map(n=>[n.dataset.id,n.getBoundingClientRect().top]))
+ let scroll=list.scrollTop,archive=mode==='history',open=mode==='open'
+ nav.replaceChildren()
+ if(archive)button(nav,'‹ 返回通知',()=>switchMode(live.length>1?'open':'pile'))
+ else if(live.length>1||open){
+ let toggle=button(nav,open?'收起 －':'展开全部 '+live.length+' 条 ⌄',()=>switchMode(open?'pile':'open'))
+ toggle.setAttribute('aria-expanded',open)
+ }else nav.append(live.length?'当前通知':'暂无通知')
+ let space=document.createElement('span');space.className='grow';nav.append(space)
+ if(pending.length)button(nav,'新消息 '+pending.length,()=>{reveal();render()}).id='fresh'
+ if(archive)nav.append('全部历史 '+historyItems.length)
+ else button(nav,'全部历史 '+historyItems.length,()=>switchMode('history')).dataset.history='1'
+ list.className=mode==='pile'&&live.length>1?'pile':''
+ let rows=archive?historyItems.filter(x=>!pending.includes(x)):open?live:live.slice(0,1)
+ list.replaceChildren(...rows.map(build))
+ if(!rows.length)list.innerHTML='<div class="empty">已全部收起</div>'
+ list.scrollTop=scroll
+ const positions=[...list.children].map(n=>[n,n.getBoundingClientRect().top])
+ for(let [n,y] of positions){
+ let before=old.get(n.dataset.id)
+ if(replay||before===undefined)animate(n,{transform:$('platform').value==='mac'?'translateY(-22px)':'translateX(32px)',opacity:.24},210)
+ else if(before!==y)animate(n,{transform:'translateY('+(before-y)+'px)'},175)
+ }
+}
+function send(){
+ let x=item(0);x.title+=' #'+(320+x.id);historyItems.unshift(x)
+ if(mutedNow(x)){say('BuildKit 已静音，新通知仅进入历史。');if(mode==='history')render();else nav.querySelector('[data-history]').textContent='全部历史 '+historyItems.length;return}
+ if(mode!=='pile'||menu.matches(':popover-open')||list.matches(':hover')||list.contains(document.activeElement)||pending.length){
+ pending.unshift(x)
+ if(!$('fresh')){let b=button(nav,'',()=>{reveal();render()});b.id='fresh';nav.insertBefore(b,b.previousSibling)}
+ $('fresh').textContent='新消息 '+pending.length
+ }else{live.unshift(x);render()}
+}
+$('burst').onclick=()=>{clearInterval(timer);let n=5;timer=setInterval(()=>{send();if(!--n)clearInterval(timer)},300)}
+$('one').onclick=send;$('again').onclick=()=>render(true);$('reset').onclick=reset
+$('platform').onchange=$('dark').onchange=()=>{$('desktop').className=$('platform').value+($('dark').checked?' dark':'');render(true)}
+list.onscroll=()=>menu.hidePopover()
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!menu.matches(':popover-open')&&mode!=='pile')switchMode(mode==='history'?'open':'pile')})
+reset()
+</script></html>

@@ -509,12 +509,6 @@ impl LivePatch {
             && self.actions.is_none()
     }
 
-    /// 组件的标题与正文是推入时定死的，改它们只能摘掉重推（入场动画重播）；
-    /// 其余字段画在 content 闭包里，刷一下窗口就够。
-    pub fn needs_repush(&self) -> bool {
-        self.title.is_some() || self.body.is_some()
-    }
-
     /// 把补丁盖到一条消息上。只碰这四个字段——已读、置顶、决策记录都不动。
     pub fn apply(&self, item: &mut CardPayload) {
         if let Some(title) = &self.title {
@@ -901,10 +895,6 @@ mod tests {
             ..LivePatch::default()
         };
         assert!(!progress.is_empty());
-        assert!(
-            !progress.needs_repush(),
-            "状态行画在 content 闭包里，不用重推"
-        );
         progress.apply(&mut item);
         assert_eq!(item.island.as_ref().unwrap().progress, Some(0.6));
         assert_eq!(item.title, "构建中", "没点名的字段不动");
@@ -922,7 +912,8 @@ mod tests {
             body: Some("日志尾部".into()),
             ..LivePatch::default()
         };
-        assert!(text.needs_repush(), "标题与正文是推入时定死的，只能重推");
+        text.apply(&mut item);
+        assert_eq!(item.body_markdown, "日志尾部");
         assert!(LivePatch::default().is_empty());
     }
 

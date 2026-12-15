@@ -112,11 +112,69 @@ impl SystemNotificationMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToastStyle {
+    #[default]
+    #[serde(rename = "macOS")]
+    MacOs,
+    Windows11,
+    Windows10,
+    Legacy,
+}
+
+impl ToastStyle {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MacOs => "macOS",
+            Self::Windows11 => "windows11",
+            Self::Windows10 => "windows10",
+            Self::Legacy => "legacy",
+        }
+    }
+    pub fn index(self) -> usize {
+        match self {
+            Self::MacOs => 0,
+            Self::Windows11 => 1,
+            Self::Windows10 => 2,
+            Self::Legacy => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToastOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<ToastLayout>,
+    pub radius: Option<f32>,
+    pub font_size: Option<f32>,
+    pub padding: Option<f32>,
+    pub opacity: Option<f32>,
+    // 背景、标题、次要文字、进度色。两种明暗模式独立保存。
+    pub light: [Option<String>; 4],
+    pub dark: [Option<String>; 4],
+}
+
+/// 切换风格时记住上次使用的位置和尺寸。当前风格仍使用原配置键。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToastLayout {
+    pub position: ToastPosition,
+    pub width: f32,
+    pub margin: f32,
+    pub lines: usize,
+    pub inset: f32,
+    pub shadow: f32,
+}
+
 /// 横幅窗口几何。栈间距不在这里：组件库的 Sonner 动画写死 14px，
 /// 配成别的数只会让窗口和卡片错位。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ToastSettings {
+    pub style: ToastStyle,
+    pub profiles: [ToastOverrides; 4],
     /// 横幅窗口宽度，也是卡片宽度。
     pub width: f32,
     /// 窗口离屏幕可见区边缘的距离。
@@ -132,11 +190,13 @@ pub struct ToastSettings {
 impl Default for ToastSettings {
     fn default() -> Self {
         Self {
+            style: ToastStyle::MacOs,
+            profiles: Default::default(),
             width: 382.0,
             margin: 8.0,
             corner_inset: 12.0,
             shadow_pad: 16.0,
-            body_max_lines: 4,
+            body_max_lines: 2,
         }
     }
 }
@@ -580,12 +640,24 @@ impl Config {
     /// （别的线程可能正在读它）。
     pub fn load_with(path: &std::path::Path, env: &impl Fn(&str) -> Option<String>) -> Self {
         let mut config = Self::default();
-        if path.exists() {
+        if !path.exists() {
+            config.toast.width = 356.;
+            config.toast.margin = 12.;
+        } else {
             match std::fs::read(path) {
-                Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
-                    Ok(loaded) => config.apply_file(loaded),
-                    Err(e) => eprintln!("[config] 设置文件解析失败，忽略：{e}"),
-                },
+                Ok(bytes) => {
+                    match serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|raw| {
+                        let legacy = raw.pointer("/toast/style").is_none();
+                        let mut loaded = serde_json::from_value::<Config>(raw)?;
+                        if legacy {
+                            loaded.toast.style = ToastStyle::Legacy;
+                        }
+                        Ok(loaded)
+                    }) {
+                        Ok(loaded) => config.apply_file(loaded),
+                        Err(e) => eprintln!("[config] 设置文件解析失败，忽略：{e}"),
+                    }
+                }
                 Err(e) => eprintln!("[config] 设置文件读取失败，忽略：{e}"),
             }
         }
@@ -680,6 +752,23 @@ impl Config {
         toast.margin = finite_clamp(toast.margin, 0.0, 80.0, 8.0);
         toast.corner_inset = finite_clamp(toast.corner_inset, 0.0, 64.0, 12.0);
         toast.shadow_pad = finite_clamp(toast.shadow_pad, 0.0, 64.0, 16.0);
+        for profile in &mut toast.profiles {
+            if let Some(l) = &mut profile.layout {
+                l.width = finite_clamp(l.width, 160., 1200., 356.);
+                l.margin = finite_clamp(l.margin, 0., 80., 12.);
+                l.lines = l.lines.clamp(1, 20);
+                l.inset = finite_clamp(l.inset, 0., 64., 12.);
+                l.shadow = finite_clamp(l.shadow, 0., 64., 16.);
+            }
+            for (field, min, max) in [
+                (&mut profile.radius, 0., 48.),
+                (&mut profile.font_size, 10., 32.),
+                (&mut profile.padding, 6., 32.),
+                (&mut profile.opacity, 60., 100.),
+            ] {
+                *field = field.filter(|n| n.is_finite()).map(|n| n.clamp(min, max));
+            }
+        }
         toast.body_max_lines = toast.body_max_lines.clamp(1, 20);
 
         let mut timing = self.timing;
@@ -980,6 +1069,24 @@ mod tests {
         .sanitized();
         assert_eq!(fixed.start, "22:00");
         assert_eq!(fixed.end, "08:00");
+    }
+
+    #[test]
+    fn old_files_preserve_custom_theme_and_new_files_start_with_mac_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let fresh = Config::load_with(&path, &|_| None);
+        assert_eq!(fresh.toast.style, ToastStyle::MacOs);
+        assert_eq!(fresh.toast.width, 356.);
+        std::fs::write(
+            &path,
+            r##"{"toast":{"width":404},"theme":{"colors":{"popover":"#110022"}}}"##,
+        )
+        .unwrap();
+        let old = Config::load_with(&path, &|_| None);
+        assert_eq!(old.toast.style, ToastStyle::Legacy);
+        assert_eq!(old.toast.width, 404.);
+        assert_eq!(old.theme.colors.popover.as_deref(), Some("#110022"));
     }
 
     #[test]

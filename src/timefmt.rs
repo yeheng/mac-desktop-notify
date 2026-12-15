@@ -81,6 +81,17 @@ pub fn local_minute_of_day() -> u32 {
     (hour.clamp(0, 23) as u32) * 60 + (minute.clamp(0, 59) as u32)
 }
 
+pub fn history_day(epoch_secs: f64, now: i64) -> &'static str {
+    let (y, m, d, _, _) = civil_local(epoch_secs.floor() as i64);
+    let (ny, nm, nd, _, _) = civil_local(now);
+    match civil_utc_days_from_civil(ny, nm, nd) - civil_utc_days_from_civil(y, m, d) {
+        0 => "今天",
+        1 => "昨天",
+        2.. => "更早",
+        _ => "未来",
+    }
+}
+
 /// 历史面板的时间戳：
 /// - 刚刚 / N 分钟前（一小时内）
 /// - 今天 HH:MM
