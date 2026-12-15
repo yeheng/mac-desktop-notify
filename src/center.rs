@@ -556,6 +556,8 @@ pub struct NotificationCenter {
     measured_toast: Option<(Uuid, f32)>,
     /// 收缩先按住更高的一档，到点再把窗口收短。
     toast_shrink: Option<ShrinkHold>,
+    /// 本轮已经排过一次贴合：同一轮里的投递、测高和菜单变化合并成一次窗口调用。
+    toast_fit_pending: bool,
     /// 哪张卡的哪个下拉菜单正开着。开着时横幅窗口要长高，菜单才不会被裁掉。
     option_menu_open: Option<(Uuid, usize)>,
     hub: Arc<Hub>,
@@ -581,6 +583,13 @@ pub struct NotificationCenter {
     /// 镜像到系统通知中心的次数。测试专用，生产构建里不存在。
     #[cfg(test)]
     mirrored: usize,
+    /// 窗口贴合、resize 和主题刷新的次数。测试专用。
+    #[cfg(test)]
+    toast_fit_count: usize,
+    #[cfg(test)]
+    toast_resize_count: usize,
+    #[cfg(test)]
+    theme_reflect_count: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -628,6 +637,7 @@ impl NotificationCenter {
             toast_height: None,
             measured_toast: None,
             toast_shrink: None,
+            toast_fit_pending: false,
             option_menu_open: None,
             hub,
             scripts,
@@ -644,6 +654,12 @@ impl NotificationCenter {
             config_save_state: ConfigSaveState::Idle,
             #[cfg(test)]
             mirrored: 0,
+            #[cfg(test)]
+            toast_fit_count: 0,
+            #[cfg(test)]
+            toast_resize_count: 0,
+            #[cfg(test)]
+            theme_reflect_count: 0,
             _subscriptions: Vec::new(),
         };
         center.broadcast_unread();
@@ -666,6 +682,11 @@ impl NotificationCenter {
 
     pub fn live(&self) -> &[LiveCard] {
         &self.live
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_mut(&mut self) -> &mut [LiveCard] {
+        &mut self.live
     }
 
     pub fn is_live(&self, id: Uuid) -> bool {
@@ -743,33 +764,58 @@ impl NotificationCenter {
     /// 但配置文件是手写的，不能信任。
     pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
         let config = config.sanitize();
+        if config == self.config {
+            return;
+        }
         let previous = std::mem::replace(&mut self.config, config);
         self.timing = self.config.dwell_timing();
-        // URL scheme 白名单是进程级策略：面板里改完当场生效，校验闸与历史
-        // 解码立刻认新的一份。
-        crate::model::set_extra_url_schemes(self.config.allowed_url_schemes.clone());
+        // 按差异分发：某一类设置没变就不碰它对应的订阅者和窗口。普通开关
+        // 往返一次不该重排定时任务、重刷主题或让横幅窗口重新贴合。
+        if previous.allowed_url_schemes != self.config.allowed_url_schemes {
+            // URL scheme 白名单是进程级策略：面板里改完当场生效，校验闸与历史
+            // 解码立刻认新的一份。
+            crate::model::set_extra_url_schemes(self.config.allowed_url_schemes.clone());
+        }
         // 开机自启是明确的用户动作：两个方向都立刻执行（启动时只注册不注销，
         // 免得跟系统设置里手动开的打架）。
         if previous.launch_at_login != self.config.launch_at_login {
             crate::platform::set_launch_at_login(self.config.launch_at_login);
         }
         // 入口规则与钩子：桥上那份共享配置当场换掉，下一条推送就按新的来。
-        if let Some(bridge) = &self.bridge {
+        if previous.ingress != self.config.ingress
+            && let Some(bridge) = &self.bridge
+        {
             bridge.set_ingress(&self.config.ingress);
         }
         // 定时探针：计划变了就重排。同名的沿用原来的下次触发时刻。
-        self.sync_schedules(cx);
-        self.timing = self.config.dwell_timing();
-        // 主题：先跟系统（或切到固定明暗），再把配置盖上去。
-        refresh_appearance(&self.config, None, cx);
-        if previous.position != self.config.position
+        if previous.schedules != self.config.schedules {
+            self.sync_schedules(cx);
+        }
+        let theme_changed = previous.theme != self.config.theme
+            || previous.position != self.config.position
             || previous.toast.width != self.config.toast.width
             || previous.toast.margin != self.config.toast.margin
-        {
+            || previous.toast.corner_inset != self.config.toast.corner_inset;
+        if theme_changed {
+            #[cfg(test)]
+            {
+                self.theme_reflect_count += 1;
+            }
+            // 主题：先跟系统（或切到固定明暗），再把配置盖上去。
+            refresh_appearance(&self.config, None, cx);
+        }
+        let rebuild = previous.position != self.config.position
+            || previous.toast.width != self.config.toast.width
+            || previous.toast.margin != self.config.toast.margin;
+        if rebuild {
             // gpui 不能编程移动窗口：位置变了只能关掉旧的开个新的。
             self.rebuild_toast_window(cx);
-        } else {
+        } else if previous.toast != self.config.toast {
+            // 卡片外观、正文行数或留白变了：内容要重画，高度按新设置重算。
             self.fit_toast_window(cx);
+        }
+        if previous.privacy != self.config.privacy {
+            self.refresh_toast_window(cx);
         }
         // 历史面板的尺寸只有真的变了才重新贴合：改别的设置不该抹掉用户拖出来的窗口大小。
         let size = (
@@ -2781,10 +2827,32 @@ impl NotificationCenter {
     /// 变矮先按住 `TOAST_SHRINK_HOLD`，让后面的卡片先升一格，窗口再跟着收。
     /// 变高（新卡、选项菜单）立刻生效。底部锚点例外：gpui 不能移动窗口，
     /// 缩高会让栈底上浮，所以底部窗口保持屏幕高，卡片由组件贴在窗口底部。
+    /// 请求本轮结束前贴合一次窗口。同一轮里的连续投递、测高回传和菜单
+    /// 变化只排一次，真正执行时按当时的状态算出最终尺寸，去重后只调一次窗口。
     fn fit_toast_window(&mut self, cx: &mut Context<Self>) {
+        if self.toast_fit_pending {
+            return;
+        }
+        self.toast_fit_pending = true;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |center, cx| center.flush_toast_fit(cx));
+        });
+    }
+
+    fn flush_toast_fit(&mut self, cx: &mut Context<Self>) {
+        self.toast_fit_pending = false;
+        self.apply_toast_fit(cx);
+    }
+
+    fn apply_toast_fit(&mut self, cx: &mut Context<Self>) {
         let Some(window) = self.toast_window else {
             return;
         };
+        #[cfg(test)]
+        {
+            self.toast_fit_count += 1;
+        }
         let screen = window
             .update(cx, |_, window, cx| toast_screen_limit(window, cx))
             .unwrap_or(900.0);
@@ -2830,14 +2898,18 @@ impl NotificationCenter {
         let height_changed = self.toast_height != Some(height);
         let width = self.config.toast.width;
         let updated = window.update(cx, |_, window, _| {
-            // 每次贴合都关一次：AppKit 不会因为我们没改背景就自己关掉阴影。
-            crate::toast::disable_window_shadow(window);
             if height_changed {
                 window.resize(size(px(width), px(height)));
             }
             window.refresh();
         });
         if updated.is_ok() {
+            if height_changed {
+                #[cfg(test)]
+                {
+                    self.toast_resize_count += 1;
+                }
+            }
             self.toast_height = Some(height);
         } else {
             // 事件回调里窗口正被 update 占用，直接贴合只会得到「window not found」。
@@ -3990,6 +4062,142 @@ mod tests {
             center.set_config(config, cx);
             assert_eq!(center.config.toast.width, 160.0, "越界值被收回");
             assert_eq!(center.config.dwell_seconds, 60.0);
+        });
+    }
+
+    /// 同一轮里的多条投递合并成一次窗口贴合，不按张数反复 resize/refresh。
+    #[gpui_kit::test]
+    fn same_turn_deliveries_coalesce_into_one_window_fit(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let _handle = open_toast(cx, &center);
+        center.update(cx, |center, cx| {
+            center.toast_fit_count = 0;
+            center.toast_resize_count = 0;
+            for index in 0..5 {
+                center.deliver(item(&format!("批量 {index}")), cx);
+            }
+        });
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            // 一轮五条投递合并成一次贴合；刷新后测高回来再贴合一次校准高度。
+            assert!(
+                center.toast_fit_count <= 2,
+                "五条同轮投递不该按张数反复贴合，实际 {}",
+                center.toast_fit_count
+            );
+            assert!(
+                center.toast_resize_count <= 2,
+                "每轮最多 resize 一次，实际 {}",
+                center.toast_resize_count
+            );
+        });
+    }
+
+    /// 无关设置变更不碰主题、不贴合窗口；外观变更才走各自的路径。
+    #[gpui_kit::test]
+    fn unrelated_config_changes_skip_window_and_theme_work(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let _handle = open_toast(cx, &center);
+        center.update(cx, |center, cx| {
+            center.toast_fit_count = 0;
+            center.toast_resize_count = 0;
+            center.theme_reflect_count = 0;
+            let mut config = center.config.clone();
+            config.history_limit = 77;
+            config.dwell_seconds = 9.0;
+            center.set_config(config, cx);
+        });
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(center.toast_fit_count, 0, "无关键不重新贴合横幅窗口");
+            assert_eq!(center.toast_resize_count, 0);
+            assert_eq!(center.theme_reflect_count, 0, "无关键不刷新主题");
+        });
+
+        center.update(cx, |center, cx| {
+            let mut config = center.config.clone();
+            config.theme.colors.primary = Some("#112233".into());
+            center.set_config(config, cx);
+        });
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(center.theme_reflect_count, 1, "主题变更刷新一次");
+            assert_eq!(center.toast_fit_count, 0, "只改颜色不动横幅几何");
+        });
+
+        center.update(cx, |center, cx| {
+            let mut config = center.config.clone();
+            config.toast.body_max_lines = 4;
+            center.set_config(config, cx);
+        });
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(center.toast_fit_count, 1, "正文行数变更要重算横幅高度");
+        });
+    }
+
+    /// 过期的测高回传不能影响新卡；同一高度的重复回传也不再触发贴合。
+    #[gpui_kit::test]
+    fn stale_or_duplicate_height_measurements_are_ignored(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let old = center.update(cx, |center, cx| {
+            let card = item("旧卡");
+            let id = card.id;
+            center.deliver(card, cx);
+            id
+        });
+        let new = center.update(cx, |center, cx| {
+            let card = item("新卡");
+            let id = card.id;
+            center.deliver(card, cx);
+            id
+        });
+        let _handle = open_toast(cx, &center);
+        center.update(cx, |center, cx| {
+            center.toast_fit_count = 0;
+            center.record_toast_height(old, 140.0, cx);
+            center.record_toast_height(Uuid::new_v4(), 140.0, cx);
+            assert!(center.measured_toast.is_none(), "不是前卡的测高一律丢掉");
+            center.record_toast_height(new, 96.0, cx);
+            center.record_toast_height(new, 96.0, cx);
+            assert_eq!(center.measured_toast, Some((new, 96.0)));
+        });
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(center.toast_fit_count, 1, "只有真实的高度变化触发一轮贴合");
+        });
+    }
+
+    /// 悬停暂停整叠倒计时，移出后从剩余时间续跑。
+    #[gpui_kit::test]
+    fn hovering_pauses_the_whole_stack_and_resumes_remaining_time(cx: &mut TestAppContext) {
+        let center = center(cx);
+        center.update(cx, |center, cx| {
+            center.deliver(item("一"), cx);
+            center.deliver(item("二"), cx);
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        center.update(cx, |center, cx| center.set_stack_hovered(true, cx));
+        cx.background_executor
+            .advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(center.live().len(), 2, "悬停期间整叠都停表");
+        });
+        center.update(cx, |center, cx| center.set_stack_hovered(false, cx));
+        cx.background_executor
+            .advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(center.live().len(), 2, "移出后从剩余时间续上");
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(center.live().len(), 0, "剩余倒计时到点收掉");
         });
     }
 

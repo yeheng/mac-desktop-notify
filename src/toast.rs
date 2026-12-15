@@ -196,6 +196,8 @@ impl ToastRoot {
             let config = center.read(cx).config.clone();
             refresh_appearance(&config, Some(window), cx);
         });
+        // 透明窗口默认带 AppKit 矩形阴影，只在建窗时关一次；贴合窗口时不再重复设。
+        disable_window_shadow(window);
         Self {
             center,
             stack: ToastStackState::default(),
