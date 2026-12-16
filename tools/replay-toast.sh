@@ -75,7 +75,7 @@ scenario_live_update() {
         if [ $((i % 5)) -eq 0 ]; then
             body="短更新 $i"
         else
-            body="长更新 $i：正在处理任务并同步中间状态，这一段文字用于触发横幅高度与宽度的重新排版，确认原地更新不会重播入场。"
+            body="长更新 ${i}：正在处理任务并同步中间状态，这一段文字用于触发横幅高度与宽度的重新排版，确认原地更新不会重播入场。"
         fi
         patch_live /v1/live/replay-live "{\"title\":\"构建进度 $i\",\"body\":\"$body\",\"island\":{\"text\":\"$pct%\",\"progress\":$i}}" >/dev/null
         sleep 0.1

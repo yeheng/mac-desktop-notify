@@ -1,7 +1,7 @@
 # 横幅与设置窗口修复记录
 
-依据：`plan.md`。本轮在无图形界面的终端环境里完成代码侧改动、自动化回归和重放脚本；
-所有需要真实显示器、录屏和 Instruments 的校准与性能数据均未实测，下面单列为待办，不编造数值。
+依据：`plan.md`。代码侧改动、自动化回归与重放脚本修复已完成；2026-12-16 在实机（120Hz 内置屏）完成同屏录屏对照、六场景回放和可执行的帧时序采集。
+Instruments 全量采集受磁盘空间与 ktrace 体积限制失败；首次回放后期因系统锁屏中断的两个场景已于 10:37–10:39 解锁并激活应用后补测完成。下面逐项标注实测口径与未测项，不编造数值。
 
 ## 已提交的改动
 
@@ -73,16 +73,118 @@ REPLAY_WARMUP=1 REPLAY_ROUNDS=30 tools/replay-toast.sh short
 
 场景：`short long approval burst live-update close-during-enter consecutive-close`。
 
+2026-12-16 实机回放时发现并修复 live-update 中 `$i：` 被 bash 误当变量名的问题（改为 `${i}`；修复前 0.34s 即退出且未发 PATCH）。`src/trace.rs` 及其调用点仍在工作区未提交。
+
+## 实机校准与性能采集（2026-12-16）
+
+### 环境与口径
+
+- 系统：macOS 27.2.1 (26B131)，Apple Silicon MacBook Pro，内置 Liquid Retina XDR
+  3456×2234（1728×1117 点 @2x），深色模式，`reduceMotion=0`，`reduceTransparency=0`。
+  首次回放为 AC 供电（电量约 98%）；10:37 补测为电池供电（100%，实测刷新率仍为 120Hz）。
+- 刷新率：`CGDisplayCopyDisplayMode` 实测 120.0Hz，`NSScreen.maximumFramesPerSecond=120`；
+  帧预算 8.333ms，>1.5× 预算阈值为 12.5ms。
+- 追踪：应用以 `NC_TRACE=1` 输出匿名 `NCTRACE` 事件（`src/trace.rs` 与 `src/center.rs`、
+  `src/toast.rs` 插桩，均未提交），时间戳为系统 epoch ns。六场景各 30 轮回放数据保存在
+  `/tmp/nc-perf/app-trace-1.log`、`/tmp/nc-perf/suite-markers.tsv`（前四场景）与
+  `/tmp/nc-perf/app-trace-4.log`、`/tmp/nc-perf/suite-markers-4.tsv`（解锁后补测的两个场景），
+  请求日志为 `/tmp/nc-perf/http-log.jsonl`。
+- 前台条件：性能采集时需让横幅应用处于活动状态（`open -b com.yeheng.macdesktopnotify`）。
+  应用在后台未激活时 GPUI 渲染会降到 33.3ms（30Hz），激活后恢复 8.33ms（120Hz）；本次补测
+  首次后台运行的数据因此作废，下列结果来自激活后的干净重跑。
+- 口径差异：`Instruments val2.trace` 的呈现间隔取 `hitches-frame-lifetimes` 的
+  `start+duration`（呈现时刻）在活跃密集段计算。其他场景没有有效 Instruments trace，表中
+  “提交口径”使用 `NCTRACE render` 事件间隔（只记录最前 live 卡渲染，不含纯退场帧），
+  不能冒充呈现时间线。首帧延迟在 NC_TRACE 口径下为 `recv → 首个 opacity>0 的 render`；
+  val2 另给出 `recv → 提交` 和 `recv → 呈现`。
+- 锁屏与补测：首次回放进行到 02:11:22 时系统自动锁屏并关闭显示器（截图确认停在登录界面），
+  之后 GPUI 动画帧停止。`live-update` 第 30 轮（02:11:18 开始）只采到 02:11:22.104，
+  已从统计剔除，保留有效 29 轮；当时 `close-during-enter` 与 `consecutive-close` 的 30 轮
+  没有有效动画帧，已作废。2026-12-16 10:34 解锁后，在保持显示器常亮且激活应用的条件下
+  于 10:37–10:39 重跑这两个场景各 30 轮（`app-trace-4.log`、`suite-markers-4.tsv`），
+  均获得完整 120Hz 入场渲染帧，已回填下表。
+
+### 同屏录屏对照（`/tmp/nc-perf/final-vs2.mov`）
+
+- 录制条件：3456×2234、14s VFR、162 帧；深色 `backdrop2` 浮窗铺底；先触发系统
+  `terminal-notifier` 短通知，再触发本项目 `REPLAY_ROUNDS=1 tools/replay-toast.sh short`。
+  录屏期间临时将“当镜像或共享屏幕时”设为允许通知，录制后已通过系统设置恢复为关闭。
+- 录屏为 VFR，且浮窗/录屏状态下应用入场帧在录屏中呈 33.3ms 采样；以下仅用于视觉轨迹、
+  边距和时长对照，不用于帧率性能。坐标已换算为屏幕点（1728×1117），阈值检测 bbox
+  含卡片有效区域，精度约 1pt。
+
+| 项目 | 系统横幅 | 本项目横幅 |
+|---|---|---|
+| 首次可见 | f058 t=2.2417s，右边缘仅露约 25pt 局部 | f123 t=9.1250s，距最终位置约 +32pt |
+| 入场路径/时长 | 从屏幕右边缘整宽滑入（行程约 360pt），带模糊/淡入；约 0.42s 到位（2.65–2.72s 稳定） | 右侧 32pt 短滑入并淡入；代码 210ms，录屏首次可见到基本到位约 142ms（f123→f127，受 VFR 影响） |
+| 稳定 bbox | (1368,43)-(1711,102)：宽 343pt、高 59pt；右距 17pt、顶距 43pt | (1360,57)-(1715,144)：宽 355pt、高 87pt；右距 13pt、顶距 57pt |
+| 背景亮度 fill | 29 → 46 淡入 | 27 → 33 淡入 |
+| 退场 | f097 t=7.1833s 仍稳定，f098 7.2000s 开始右移，f108 7.3667s 收尾，约 166.7ms | f146 t=11.6167s 起，f149–f152 右移并淡出，约 11.80s 消失；实测约 166–200ms（右移约 32pt，受阈值/淡出影响） |
+
+当前 `SIDE_SLIDE=32`、入场 210ms、退场 175ms、起始透明度 0；与系统相比，入场距离和
+时长差异明显，右距/顶距与卡片高度也有差异。本轮只采集基线，未改动这些常量。
+
+### Instruments 采集
+
+- 有效 trace：`/tmp/nc-perf/val2.trace`（6s，Animation Hitches，干净 fresh 应用、无录屏/浮窗、
+  120Hz；短片短通知 1 轮，push 后 1s 清除）。已导出 `val2-hitches-renders.xml`、
+  `val2-hitches-frame-lifetimes.xml`、`val2-hitches-updates.xml`、`val2-hitches-gpu.xml`、
+  `val2-display-surface-swap.xml` 等。
+- val2 实测：
+  - push recv 相对 trace 2.25833s；首个 `opacity>0` 提交帧起始 2.26564s；呈现时刻
+    （frame-lifetime start+duration）2.28177s；`recv→提交` 7.31ms，`recv→呈现` 23.44ms。
+    252 行帧生命周期 duration：P50=16.13ms、P95=16.16ms、min=14.84ms、max=31.42ms。
+  - 入场活跃段（呈现 2.28177–2.57344s）：36 帧、35 个间隔，P50=8.334ms，P95=8.336ms，
+    max=8.339ms，0/35 超过 12.5ms。
+  - 退场及收尾活跃段（呈现 3.29011–3.54010s）：27 帧、26 个间隔，P50=8.333ms，
+    P95=14.584ms，max=33.333ms；2/26=7.69% 超过 12.5ms（16.67ms 与 33.33ms 各一次），
+    连续超限最大 1。
+  - 上述两段合计：63 帧、61 个间隔，P50=8.333ms，P95=8.337ms，P99=23.333ms，
+    max=33.333ms，>1.5×预算 2/61=3.28%，连续超限最大 1。
+- 全量采集失败：02:02–02:13 计划采集 6 场景 30 轮（760s），`Animation Hitches` 生成约 358GB
+  逻辑大小的原始 ktrace（0.5–1GB/s），保存时 `xctrace` 报
+  `Transferred trace file is malformed`（exit 2）；系统盘仅剩约 12GB 且删除文件不回收空间
+  （已用小文件验证），因此全量 Instruments 呈现时间线缺失；表中除 `short` 外（包括后补的
+  `close-during-enter`、`consecutive-close`）都只有 NC_TRACE 提交口径，未编造呈现数据。
+
+### 实机帧时间表（2026-12-16 实测）
+
+> 帧预算 8.333ms，超限阈值 12.5ms；“连续超限”为连续超过 12.5ms 的最大间隔个数。
+> “提交”为 NC_TRACE 提交口径；“呈现”为 Instruments val2 呈现口径。
+
+| 场景 | 刷新率 | 首帧延迟 P95 | 帧间隔 P95 | >1.5×预算占比 | 连续超限 | 窗口 resize/refresh 次数（每轮均值） |
+|---|---|---|---|---|---|---|
+| 短文首张 | 120Hz | 提交 7.88ms（NC_TRACE 30 轮 n=30，max 8.53ms）；val2 单轮 提交 7.31ms / 呈现 23.44ms | 呈现 8.34ms（Instruments val2 63 帧/61 间隔）；提交 8.38ms（NC_TRACE 968 间隔） | Instruments 3.28%（2/61）；NC_TRACE 0.207%（2/968） | 1（两者均） | 2.03 / 9.00（30 轮；fit 4.03/轮） |
+| 长文 | 120Hz | 提交 16.83ms（30 轮 n=30，max 17.26ms） | 提交 8.35ms（1049 间隔，max 8.45ms） | 0.000%（0/1049） | 0 | 0.00 / 9.00（30 轮；fit 3.00/轮） |
+| 连发 10 条 | 120Hz | 提交 16.16ms（30 轮 300 条，max 16.80ms） | 提交 8.35ms（5619 间隔，max 49.98ms） | 0.356%（20/5619） | 2 | 2.03 / 12.63（30 轮；fit 32.03/轮） |
+| 同 ID 更新 5 秒 | 120Hz | 提交 16.53ms（有效 29 轮 n=29，max 17.02ms）；update→下次 render P95 7.92ms（1449/1450，miss 1，max 39.81ms） | 提交 8.35ms（14290 间隔，max 50.00ms） | 2.071%（296/14290） | 3 | 0.00 / 27.03（有效 29 轮；fit 73.00/轮；entering render 754，新入场序列 29 次，无重播） |
+| 入场中关闭 | 120Hz | 提交 16.34ms（30 轮 n=30，max 17.23ms） | 提交 8.92ms（291 间隔，max 9.25ms） | 0.000%（0/291） | 0 | 0.00 / 0.00（30 轮；fit 3.00/轮，prepaint 1.00/轮） |
+| 连续关闭 | 120Hz | 提交 9.84ms（30 轮 90 次推送，max 12.40ms） | 提交 8.84ms（3061 间隔，max 49.99ms） | 2.908%（89/3061） | 2 | 5.00 / 6.00（30 轮；fit 12.00/轮，prepaint 4.00/轮） |
+
+表注：
+
+1. “窗口 resize/refresh 次数”来自 30 轮（`live-update` 为有效 29 轮）`NCTRACE fit` 中
+   `resize=true` 次数与 `refresh` 事件次数的每轮均值；`fit` 含去重后的贴合事件。
+2. `live-update` 有效 29 轮共 1450 条更新，`entering=true` 渲染共 754 帧（约每轮 26 帧），
+   其中 `entering_ms < 5` 的渲染 29 次，与 29 轮新通知一一对应，原地更新没有重播入场；
+   1450 条更新中只有 1 条在 150ms 内没有匹配到下一帧 render（miss 1）。
+3. `close-during-enter`、`consecutive-close` 为 10:37–10:39 解锁并激活应用后的补测结果：
+   首帧延迟取 `recv → 首个 opacity>0 的 render` 提交；`close-during-enter` 每轮约 60ms 后清除，
+   只统计到 live 卡入场渲染（无纯退场帧日志）；`consecutive-close` 每轮 3 次推送共 90 次。
+   两个场景均未获得有效 Instruments 呈现时间线。
+
 ## 实机待办与未解决项
 
-以下均因当前环境没有图形会话/录屏/Instruments 而未执行，不构成通过：
+以下为仍未完成或需复测项，不构成通过：
 
-1. **P0 对照基线**：系统横幅与 release 包同机同缩放录屏，逐帧标注起点、方向、边距、透明度、到位时刻；
-   记录 OS、显示器、刷新率、低电量模式、减少动态效果。校准本轮的 macOS 右滑距离 `SIDE_SLIDE = 32`、
-   入场 210ms、退场 175ms 和起始透明度 0。
-2. **追踪与性能**：center 收到请求/投递/贴合/ToastRoot 渲染/prepaint/提交/呈现的匿名追踪点尚未加；
-   Instruments 主线程、合成与呈现时间线未采；首帧 P95、60/120Hz 帧间隔分布、连续丢帧、每帧布局与窗口调用次数
-   均无实测值（下表留空待填）。120Hz 高刷设备未验证。
+1. **P0 对照基线**：已完成同机同缩放录屏与逐帧视觉基线（见上文 `final-vs2.mov` 对照）；
+   系统入场为整宽约 0.42s、本项目为 32pt/210ms，右距、顶距和卡片高度也有差异。
+   是否按基线调整 `SIDE_SLIDE = 32`、入场 210ms、退场 175ms 和起始透明度 0 待决定，本轮未改常量。
+2. **追踪与性能**：匿名追踪点（请求/投递/贴合/ToastRoot 渲染/prepaint/退场）已加入工作区
+   `src/trace.rs` 及调用点但未提交；已验证 120Hz 高刷，并完成六个场景 30 轮的 NC_TRACE
+   提交时间线（`live-update` 有效 29 轮）和 `short` 单轮 Instruments 呈现时间线。Instruments
+   全量 30 轮因 358GB ktrace 与 `Transferred trace file is malformed` 失败，其余场景的呈现
+   时间线及主线程/合成完整时间线仍缺；采集时还需保持应用前台活动，否则帧率降到 30Hz。
 3. **AppKit 图层方案**：未做实验；当前保留 GPUI 绘制路径。
 4. **设置窗口刷新范围拆分**：侧栏、当前页、实时预览、保存状态仍在同一个 `SettingsView` 实体里，
    一次横幅草稿变化仍会让整页 render（虽然匹配过滤与静态数据已缓存）；尚未拆成独立子视图。
@@ -93,14 +195,3 @@ REPLAY_WARMUP=1 REPLAY_ROUNDS=30 tools/replay-toast.sh short
 7. **其余实机场景**：展开列表与来信、菜单打开时可操作与不抢焦点、录屏脱敏即时清屏、深浅色、
    多屏缩放、六个位置透明区点击穿透与边缘裁剪、试弹与真实通知并发、保存时关闭重开。
 8. **性能目标复测**：设置热态重开 ≤200ms、已有窗口前置 ≤100ms、切页/搜索/开关反馈 ≤50ms 均未测。
-
-### 待填实机帧时间表（无实测数据）
-
-| 场景 | 刷新率 | 首帧延迟 P95 | 呈现间隔 P95 | >1.5×预算占比 | 连续超限 | 窗口 resize/refresh 次数 |
-|---|---|---|---|---|---|---|
-| 短文首张 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
-| 长文 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
-| 连发 10 条 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
-| 同 ID 更新 5 秒 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
-| 入场中关闭 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
-| 连续关闭 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
