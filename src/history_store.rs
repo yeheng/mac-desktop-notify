@@ -80,9 +80,19 @@ impl NotificationHistoryStore {
     pub fn save(&self, log: &NotificationLog) -> std::io::Result<()> {
         let snapshot = HistorySnapshot {
             schema_version: CURRENT_SCHEMA_VERSION,
-            items: log.history().to_vec(),
+            items: log
+                .history()
+                .iter()
+                .filter(|item| !item.sensitive)
+                .cloned()
+                .collect(),
             read_ids: {
-                let mut ids: Vec<String> = log.read_ids().iter().map(|id| id.to_string()).collect();
+                let mut ids: Vec<String> = log
+                    .history()
+                    .iter()
+                    .filter(|m| !m.sensitive && log.read_ids().contains(&m.id))
+                    .map(|m| m.id.to_string())
+                    .collect();
                 ids.sort();
                 ids
             },
@@ -105,6 +115,26 @@ mod tests {
             tags: vec!["ci".into()],
             ..CardPayload::minimal("t")
         }
+    }
+
+    #[test]
+    fn sensitive_items_leave_no_body_or_id_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = NotificationHistoryStore::new(dir.path().join("history.json"));
+        let mut log = NotificationLog::default();
+        let mut private = item(1);
+        private.sensitive = true;
+        let id = private.id;
+        log.record(private);
+        log.mark_read(id);
+        log.record(item(2));
+        store.save(&log).unwrap();
+        let HistoryLoadOutcome::Loaded(items, read) = store.load() else {
+            panic!("快照损坏")
+        };
+        assert!(read.is_empty());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "t2");
     }
 
     #[test]

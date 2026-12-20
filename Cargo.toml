@@ -36,3 +36,6 @@ gpui-base = { path = "vendor/gpui-base" }
 dbg_macro = "deny"
 todo = "deny"
 redundant_clone = "deny"
+
+[build-dependencies]
+cc = "1"

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Theme, ThemeMode, h_flex,
+        Theme, ThemeMode, h_flex,
         input::{InputEvent, InputState},
         v_flex,
     },
@@ -31,10 +31,12 @@ use uuid::Uuid;
 
 use crate::ack_store::{self, AckStore, NotificationAck};
 use crate::card::{
-    CommentEntry, action_buttons_row, action_row_count, action_row_width, group_silence_button,
+    CommentEntry, action_row_count, action_row_width, banner_actions, group_silence_button,
     later_button, retry_button, toast_card_height, toast_copy,
 };
-use crate::config::{Config, SystemNotificationMode, ThemeAppearance, ThemeSettings};
+use crate::config::{
+    Config, FocusMode, SourcePolicy, SystemNotificationMode, ThemeAppearance, ThemeSettings,
+};
 use crate::dwell::{DwellPolicy, DwellTiming};
 use crate::history::NotificationLog;
 use crate::history_store::{HistoryLoadOutcome, NotificationHistoryStore};
@@ -58,7 +60,8 @@ pub(crate) const VISIBLE_STACK: usize = 3;
 /// 层与层之间露出的一条，与 Sonner `collapsed_peek` 一致。
 const STACK_PEEK: f32 = 14.0;
 /// 收起后窗口先保持原高度。一格弹簧大约 500ms 落定，这里多留一点，
-/// 避免窗口先变矮把还在上升的卡片裁掉。
+/// 避免窗口先变矮把还在上升的卡片裁掉。只管堆叠收起：开窗估算到实测的
+/// 修正不等它（见 `apply_toast_fit`），那一帧卡片还没显形。
 const TOAST_SHRINK_HOLD: Duration = Duration::from_millis(700);
 /// 比这个更小的高度差不当成收缩，避免测量噪声反复改窗口。
 const HEIGHT_EPS: f32 = 0.5;
@@ -95,6 +98,7 @@ fn layered_stack_extent(card_heights: &[f32]) -> f32 {
 ///
 /// 收缩先按住 `TOAST_SHRINK_HOLD`，让后面的卡片先升一格，窗口再变矮。
 /// 长高立刻生效。到点必须落地，不能因为目标仍更矮就再按住一轮。
+/// 估算高度到实测高度的修正不走这里，调用方直接落地。
 fn resolve_layered_height(
     current: Option<f32>,
     hold: &mut Option<ShrinkHold>,
@@ -180,6 +184,8 @@ struct CommentDraft {
     card: Uuid,
     action: usize,
     expected: NotificationAction,
+    title: String,
+    body: String,
     /// 用户在下拉列表里挑的那一项。随批注一起送出去。
     option: Option<ActionOption>,
     input: Entity<InputState>,
@@ -414,7 +420,7 @@ impl Bridge {
     }
 
     /// 入口闸门：规则 → 钩子。
-    fn gate_pass(&self, item: CardPayload) -> GateOutcome {
+    pub(crate) fn gate_pass(&self, item: CardPayload) -> GateOutcome {
         let mut host = BridgeHost {
             bridge: Some(self.clone()),
         };
@@ -423,6 +429,9 @@ impl Bridge {
 
     /// `/v1/exec` 与 WS exec：在调用线程里同步跑完。`notify.push` 再绕回 actor。
     pub fn run_script(&self, name: &str, input: Value, timeout: Duration) -> Value {
+        if !self.gate.allows_scripts() {
+            return json!({"ok":false,"error":"接口调用脚本已禁用","logs":[]});
+        }
         let mut host = BridgeHost {
             bridge: Some(self.clone()),
         };
@@ -545,15 +554,21 @@ pub struct NotificationCenter {
     pub(crate) expanded_stack: bool,
     pub(crate) pending_toasts: HashSet<Uuid>,
     pub(crate) toast_menu: Option<Uuid>,
+    toast_display: Option<DisplayId>,
     capture_active: bool,
+    quiet_count: usize,
+    next_reminder: Option<f64>,
     silenced_until: Option<Instant>,
     /// 按组的静默租约。运行时状态，进程退出即消失，不进 settings.json。
     group_silence: BTreeMap<String, Instant>,
     timing: DwellTiming,
     /// 横幅窗口（Root 包着 `ToastRoot`，所以这里只拿 Any 句柄）。
     toast_window: Option<AnyWindowHandle>,
+    native_toast: Option<crate::appkit_toast::Panel>,
     toast_height: Option<f32>,
     measured_toast: Option<(Uuid, f32)>,
+    /// 窗口现在的高度还只是开窗前的估算，没被实测确认过。
+    toast_height_estimated: bool,
     /// 收缩先按住更高的一档，到点再把窗口收短。
     toast_shrink: Option<ShrinkHold>,
     /// 本轮已经排过一次贴合：同一轮里的投递、测高和菜单变化合并成一次窗口调用。
@@ -578,6 +593,7 @@ pub struct NotificationCenter {
     /// 定时探针的下次触发时刻。
     scheduler: crate::schedule::Scheduler,
     save_pending: bool,
+    save_task: Option<Task<()>>,
     config_save_pending: bool,
     config_save_state: ConfigSaveState,
     /// 镜像到系统通知中心的次数。测试专用，生产构建里不存在。
@@ -604,7 +620,22 @@ impl NotificationCenter {
     ) -> Self {
         let mut log = NotificationLog::with_limit(config.history_limit);
         match store.load() {
-            HistoryLoadOutcome::Loaded(items, read) => log.restore(items, read),
+            HistoryLoadOutcome::Loaded(mut items, read) => {
+                for item in &mut items {
+                    if item.task_state == Some(TaskState::Running) {
+                        item.task_state = Some(TaskState::Interrupted);
+                    }
+                    if let Some(decision) = &mut item.resolution
+                        && decision.delivery == DeliveryState::Pending
+                    {
+                        decision.delivery = DeliveryState::Failed {
+                            reason: "应用曾退出，送达情况未知。请先向接收方确认".into(),
+                        };
+                    }
+                }
+                log.restore(items, read);
+                log.expire(config.history_days, now_secs());
+            }
             // 读不动的档归档而不是覆盖——下一次保存从零开始，字节仍可手工救回。
             HistoryLoadOutcome::Unreadable => {
                 if let Some(archived) = store.archive_unreadable() {
@@ -629,13 +660,18 @@ impl NotificationCenter {
             expanded_stack: false,
             pending_toasts: HashSet::new(),
             toast_menu: None,
+            toast_display: None,
             capture_active: false,
+            quiet_count: 0,
+            next_reminder: None,
             silenced_until: None,
             group_silence: BTreeMap::new(),
             timing,
             toast_window: None,
+            native_toast: None,
             toast_height: None,
             measured_toast: None,
+            toast_height_estimated: false,
             toast_shrink: None,
             toast_fit_pending: false,
             option_menu_open: None,
@@ -650,6 +686,7 @@ impl NotificationCenter {
             quiet_now: false,
             scheduler: crate::schedule::Scheduler::default(),
             save_pending: false,
+            save_task: None,
             config_save_pending: false,
             config_save_state: ConfigSaveState::Idle,
             #[cfg(test)]
@@ -662,6 +699,21 @@ impl NotificationCenter {
             theme_reflect_count: 0,
             _subscriptions: Vec::new(),
         };
+        center._subscriptions.push(_cx.on_app_quit(|center, cx| {
+            if center.config_save_pending {
+                center.persist_config_now(cx);
+            }
+            if center.save_pending {
+                center.persist_now(cx);
+            }
+            let save = center.save_task.take();
+            async move {
+                if let Some(save) = save {
+                    save.await;
+                }
+            }
+        }));
+        center.update_next_reminder();
         center.broadcast_unread();
         center
     }
@@ -695,7 +747,8 @@ impl NotificationCenter {
 
     /// 静默 = 环境播种的永久静默 / 未到期的定时静默 / 定时静默窗口内。
     pub fn is_silenced(&self, now: Instant) -> bool {
-        self.config.silenced
+        self.config.focus_mode == FocusMode::Quiet
+            || self.config.silenced
             || self.silenced_until.is_some_and(|t| t > now)
             || self.quiet_hours_active()
     }
@@ -714,7 +767,8 @@ impl NotificationCenter {
 
     /// 设置开启时，录制或共享期间的横幅用脱敏副本绘制。
     pub fn redact_for_capture(&self) -> bool {
-        self.config.privacy.redact_when_captured && crate::platform::screen_is_captured()
+        self.config.focus_mode == FocusMode::Presentation
+            || (self.config.privacy.redact_when_captured && crate::platform::screen_is_captured())
     }
 
     /// 这一组的租约还在。过期的条目留到时钟清掉，判定本身看时刻。
@@ -804,17 +858,40 @@ impl NotificationCenter {
             // 主题：先跟系统（或切到固定明暗），再把配置盖上去。
             refresh_appearance(&self.config, None, cx);
         }
+        if previous.toast.backend != self.config.toast.backend {
+            self.set_expanded(false, cx);
+            self.measured_toast = None;
+            self.toast_shrink = None;
+        }
         let rebuild = previous.position != self.config.position
             || previous.toast.width != self.config.toast.width
             || previous.toast.margin != self.config.toast.margin;
-        if rebuild {
+        if previous.follow_pointer != self.config.follow_pointer {
+            self.toast_display = self.target_display(cx);
+        }
+        if rebuild || previous.follow_pointer != self.config.follow_pointer {
             // gpui 不能编程移动窗口：位置变了只能关掉旧的开个新的。
             self.rebuild_toast_window(cx);
         } else if previous.toast != self.config.toast {
             // 卡片外观、正文行数或留白变了：内容要重画，高度按新设置重算。
             self.fit_toast_window(cx);
         }
-        if previous.privacy != self.config.privacy {
+        if previous.history_limit != self.config.history_limit
+            || previous.history_days != self.config.history_days
+        {
+            self.log.set_limit(self.config.history_limit);
+            self.log.expire(self.config.history_days, now_secs());
+            self.after_history_change(cx);
+        }
+        if previous.quiet_hours != self.config.quiet_hours {
+            self.start_ticker(cx);
+        }
+        if previous.privacy != self.config.privacy || previous.focus_mode != self.config.focus_mode
+        {
+            if self.redact_for_capture() {
+                self.toast_menu = None;
+            }
+            self.start_ticker(cx);
             self.refresh_toast_window(cx);
         }
         // 历史面板的尺寸只有真的变了才重新贴合：改别的设置不该抹掉用户拖出来的窗口大小。
@@ -826,6 +903,7 @@ impl NotificationCenter {
             self.history_window_size = Some(size);
             self.history_window_dirty = true;
         }
+        self.quiet_summary(cx);
         self.schedule_config_save(cx);
         cx.notify();
     }
@@ -846,9 +924,11 @@ impl NotificationCenter {
         let old = self.toast_window.take();
         self.toast_height = None;
         self.measured_toast = None;
+        self.toast_height_estimated = false;
         self.toast_shrink = None;
         self.stack_hovered = false;
         let position = self.config.position;
+        let display_id = self.toast_display;
         let toast = self.config.toast.clone();
         let weak = cx.weak_entity();
         let weak_for_view = weak.clone();
@@ -856,12 +936,17 @@ impl NotificationCenter {
             if let Some(old) = old {
                 let _ = old.update(cx, |_, window, _| window.remove_window());
             }
-            let bounds = toast_window_bounds(position, primary_visible_bounds(cx), &toast);
-            let (handle, _) =
-                gpui_kit::open_window(toast_window_options(bounds), cx, move |window, cx| {
-                    cx.new(|cx| ToastRoot::new(weak_for_view, window, cx))
-                })
-                .expect("failed to open toast window");
+            let display = display_id.and_then(|id| cx.find_display(id));
+            let visible = display
+                .as_ref()
+                .map_or_else(|| primary_visible_bounds(cx), |d| d.visible_bounds());
+            let bounds = toast_window_bounds(position, visible, &toast);
+            let mut options = toast_window_options(bounds);
+            options.display_id = display.map(|d| d.id());
+            let (handle, _) = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| ToastRoot::new(weak_for_view, window, cx))
+            })
+            .expect("failed to open toast window");
             let _ = weak.update(cx, |center, cx| center.attach_toast_window(handle, cx));
         });
     }
@@ -930,23 +1015,26 @@ impl NotificationCenter {
         let action_rows = action_row_count(&card.item.actions, row_width);
         let system_rows = usize::from(card.item.retry_of.is_some());
         let copy = toast_copy(&card.item);
-        let extra = if self.live.len() > 1
-            || crate::card::body_overflows(&copy.body, row_width, self.config.toast.body_max_lines)
-        {
-            28.
-        } else {
-            0.
-        };
-        let wait_status_height = if self.ask_has_ended(card.item.id) {
-            24.0
-        } else {
-            0.0
-        };
+        let has_progress = card
+            .item
+            .island
+            .as_ref()
+            .is_some_and(|s| s.progress.is_some());
+        let extra_actions = self.live.len() > 1
+            || crate::card::body_overflows(&copy.body, row_width, self.config.toast.body_max_lines);
+        // Stack and full-text links share the footer unless there is metadata or too little room.
+        let extra =
+            if extra_actions && (has_progress || !copy.context.is_empty() || row_width < 280.) {
+                28.
+            } else {
+                0.
+            };
+        let wait_status_height = if card.is_ask { 24.0 } else { 0.0 };
         let skin = crate::card::BannerStyle::metrics(&self.config.toast);
         let height = extra
             + (skin.0 - 14.).max(0.) * 2.
             + (skin.1 - 13.).max(0.) * (self.config.toast.body_max_lines + 4) as f32 * 1.6
-            + if self.toast_menu.is_some() { 74. } else { 0. }
+            + if self.toast_menu.is_some() { 104. } else { 0. }
             + wait_status_height
             + toast_card_height(
                 &copy,
@@ -954,7 +1042,7 @@ impl NotificationCenter {
                 self.config.toast.body_max_lines,
                 action_rows,
                 commenting,
-                card.item.island.is_some(),
+                has_progress,
                 system_rows,
             );
         vec![height; self.live.len().min(VISIBLE_STACK)]
@@ -1020,17 +1108,28 @@ impl NotificationCenter {
     pub fn handle_command(&mut self, command: Command, cx: &mut Context<Self>) {
         match command {
             Command::Deliver(item, reply) => {
+                crate::trace::event(
+                    "recv",
+                    format_args!("kind=push card={}", crate::trace::card_seq(item.id)),
+                );
                 let outcome = self.deliver(*item, cx);
                 if let Some(reply) = reply {
                     let _ = reply.send(outcome);
                 }
             }
-            Command::Ask(item, wait, sink) => self.ask(*item, wait, sink, cx),
+            Command::Ask(item, wait, sink) => {
+                crate::trace::event(
+                    "recv",
+                    format_args!("kind=ask card={}", crate::trace::card_seq(item.id)),
+                );
+                self.ask(*item, wait, sink, cx)
+            }
             Command::UpdateLive {
                 group,
                 patch,
                 reply,
             } => {
+                crate::trace::event("recv", format_args!("kind=update"));
                 let updated = self.update_live(&group, *patch, cx);
                 if let Some(reply) = reply {
                     let _ = reply.send(updated);
@@ -1042,7 +1141,16 @@ impl NotificationCenter {
                     let _ = reply.send(updated);
                 }
             }
-            Command::Clear(group) => self.clear(group, cx),
+            Command::Clear(group) => {
+                crate::trace::event(
+                    "recv",
+                    format_args!(
+                        "kind=clear scope={}",
+                        if group.is_some() { "group" } else { "all" }
+                    ),
+                );
+                self.clear(group, cx)
+            }
             Command::ClearHistory => self.clear(None, cx),
             Command::Silence(minutes) => self.set_silence(minutes, cx),
             Command::SilenceGroup { group, minutes } => self.set_group_silence(group, minutes, cx),
@@ -1079,6 +1187,7 @@ impl NotificationCenter {
         self.toast_window = Some(window);
         self.toast_height = None;
         self.measured_toast = None;
+        self.toast_height_estimated = false;
         self.toast_shrink = None;
         self.stack_hovered = false;
         self.fit_toast_window(cx);
@@ -1086,39 +1195,79 @@ impl NotificationCenter {
 
     // ── 投递 / 上屏 / 退役 ──────────────────────────────────────────────
 
+    fn withhold(&self, item: &CardPayload, now: Instant) -> bool {
+        if self.is_silenced(now)
+            || item
+                .grouping_key()
+                .is_some_and(|key| self.is_group_silenced(key, now))
+        {
+            return true;
+        }
+        let failed = item.task_state == Some(TaskState::Failed) || item.retry_of.is_some();
+        match item
+            .source
+            .as_ref()
+            .and_then(|name| self.config.source_policies.get(name))
+        {
+            Some(SourcePolicy::History) => return true,
+            Some(SourcePolicy::Failures) if !failed => return true,
+            _ => {}
+        }
+        let important = failed
+            || item.urgency == Urgency::Critical
+            || item.actions.iter().any(|a| a.kind.is_decision());
+        match self.config.focus_mode {
+            FocusMode::Daily => false,
+            FocusMode::Coding => !important && !item.task_state.is_some_and(|s| !s.active()),
+            FocusMode::Focus | FocusMode::Presentation => !important,
+            FocusMode::Quiet => true,
+        }
+    }
+
     fn deliver(&mut self, mut item: CardPayload, cx: &mut Context<Self>) -> PushOutcome {
         // 脚本先落地，回填在后台盖字段。卡片上不留 script，避免重启后再跑一遍。
+        if !self.config.ingress.allow_script_requests && item.script.is_some() {
+            return PushOutcome::Dropped;
+        }
         let script_name = item.script.take();
         // 发送方带的 withheld 不作数。闸门判定之后才写。
         item.withheld = false;
         // 分组顶替：同组旧消息（屏上与历史）先走，×N 累计继承。
-        if let Some(key) = item.grouping_key().map(str::to_string) {
+        if let Some(key) = item.replace_key() {
             let occurrences = self
                 .live
                 .iter()
                 .map(|c| &c.item)
                 .chain(self.log.history().iter())
-                .find(|c| c.grouping_key() == Some(key.as_str()))
+                .find(|c| c.replace_key() == Some(key))
                 .map(|c| c.occurrences.saturating_add(1))
                 .unwrap_or(1);
             if let Some(index) = self
                 .live
                 .iter()
-                .position(|c| c.item.grouping_key() == Some(key.as_str()))
+                .position(|c| c.item.replace_key() == Some(key))
             {
                 let id = self.live[index].item.id;
                 self.retire(id, DismissReason::Replaced, cx);
             }
-            self.log.remove_group(&key);
+            let old = self
+                .log
+                .history()
+                .iter()
+                .filter(|m| m.replace_key() == Some(key))
+                .map(|m| m.id)
+                .collect();
+            self.log.remove_all(&old);
             item.occurrences = occurrences;
         }
 
         let now = cx.background_executor().now();
-        let withheld = self.is_silenced(now)
-            || item
-                .grouping_key()
-                .is_some_and(|key| self.is_group_silenced(key, now));
+        let withheld = self.withhold(&item, now);
         item.withheld = withheld;
+        if withheld && self.is_silenced(now) {
+            self.quiet_count += 1;
+        }
+        self.log.expire(self.config.history_days, now_secs());
         self.log.record(item.clone());
 
         // 系统通知中心镜像：卡片不上屏（或 always 档）时补发一条——卡片管呈现，
@@ -1161,9 +1310,10 @@ impl NotificationCenter {
     /// 不占等待名额。
     fn ask(&mut self, item: CardPayload, wait: Duration, sink: WaitSink, cx: &mut Context<Self>) {
         let id = item.id;
-        if self.deliver(item, cx) == PushOutcome::Withheld {
-            self.answer(id, sink, &AskOutcome::Withheld);
-            return;
+        match self.deliver(item, cx) {
+            PushOutcome::Withheld => return self.answer(id, sink, &AskOutcome::Withheld),
+            PushOutcome::Dropped => return self.answer(id, sink, &AskOutcome::Dropped),
+            PushOutcome::Displayed => {}
         }
         if let Some(card) = self.live.iter_mut().find(|card| card.item.id == id) {
             card.is_ask = true;
@@ -1247,6 +1397,10 @@ impl NotificationCenter {
         let Some(original) = self.find_item(id) else {
             return;
         };
+        if original.task_state.is_some_and(|state| !state.active()) || original.resolution.is_some()
+        {
+            return;
+        }
         let next = match output.ok {
             true => match script::apply_backfill(&original, &output.value) {
                 Ok(item) => item,
@@ -1353,28 +1507,54 @@ impl NotificationCenter {
         self.set_delivery(id, DeliveryState::Failed { reason: headline }, cx);
         let diagnostic = CardPayload {
             body_markdown,
+            sensitive: self.log.get(id).is_some_and(|item| item.sensitive),
             retry_of: Some(id),
             ..CardPayload::minimal(title)
         };
         self.deliver(diagnostic, cx);
     }
 
+    fn retryable(&self, id: Uuid) -> Option<&ActionResolution> {
+        let item = self.log.get(id)?;
+        let resolution = item.resolution.as_ref()?;
+        let action = item.actions.get(resolution.action_index)?;
+        if !self.config.ingress.allow_script_requests
+            && matches!(action.kind, ActionKind::Script { .. })
+        {
+            return None;
+        }
+        matches!(resolution.delivery, DeliveryState::Failed { .. }).then_some(resolution)
+    }
+
+    pub(crate) fn request_retry(&self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(original) = self.retryable(id).cloned() else {
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "重试送达？",
+            Some("将沿用原决定、选项和批注重新发送。"),
+            &["取消", "重试送达"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(1) {
+                let _ = this.update(cx, |center, cx| {
+                    if center.retryable(id) == Some(&original) {
+                        center.handle_command(Command::RetryAction(id), cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// 「重试」：按保存的决策（动作、选项、批注、决策时刻）原样重发。
     /// 只重发确实失败过的；成功或进行中的决策不动。
     pub fn retry_action(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let Some(item) = self.log.get(id) else {
+        let Some(resolution) = self.retryable(id) else {
             return;
         };
-        let Some(resolution) = item
-            .resolution
-            .as_ref()
-            .filter(|resolution| matches!(resolution.delivery, DeliveryState::Failed { .. }))
-        else {
-            return;
-        };
-        if item.actions.get(resolution.action_index).is_none() {
-            return;
-        }
         let decision = resolution.decision();
         // 指向这次失败的诊断卡一并收掉，免得重试成功后还挂着一条「失败」。
         let diagnostics: Vec<Uuid> = self
@@ -1415,18 +1595,57 @@ impl NotificationCenter {
     /// 最新一张。卡不在屏上（已经走了）就只改历史——脚本可能晚了几秒才回来。
     fn update_card(&mut self, id: Uuid, patch: LivePatch, cx: &mut Context<Self>) -> bool {
         let index = self.live.iter().position(|card| card.item.id == id);
+        let current = self
+            .log
+            .get(id)
+            .or_else(|| index.map(|i| &self.live[i].item));
+        let Some(current) = current else { return false };
+        if (patch.task_only || patch.task_state.is_some())
+            && !current.task_state.is_some_and(TaskState::active)
+        {
+            return false;
+        }
+        if current.task_state.is_some_and(|state| !state.active())
+            || (current.resolution.is_some() && patch.actions.is_some())
+        {
+            return false;
+        }
+        if patch.task_state.is_some_and(|state| !state.active()) {
+            let mut finished = current.clone();
+            patch.apply(&mut finished);
+            finished.withheld = self.withhold(&finished, cx.background_executor().now());
+            self.log.mark_unread(id);
+            if finished.withheld && self.is_silenced(cx.background_executor().now()) {
+                self.quiet_count += 1;
+            }
+            if !finished.withheld
+                && let Some(sound) = self
+                    .config
+                    .sound
+                    .sound_for(finished.grouping_key(), finished.urgency)
+            {
+                crate::platform::play_sound(sound);
+            }
+            if self.should_mirror_to_system(&finished, finished.withheld) {
+                self.mirror_to_system(&finished, cx)
+            }
+            if index.is_some() && finished.withheld {
+                self.retire(id, DismissReason::TimedOut, cx);
+            } else if index.is_none() && !finished.withheld {
+                self.present(finished.clone(), cx);
+            }
+            self.rewrite(finished, cx);
+            self.hub
+                .send(&json!({"type":"updated","id":id,"taskState":patch.task_state}).to_string());
+            return true;
+        }
         if let Some(index) = index {
             patch.apply(&mut self.live[index].item);
             self.live[index].refresh_view(cx);
             self.fit_toast_window(cx);
         }
-        let mut touched = index.is_some();
         if let Some(stored) = self.log.get_mut(id) {
             patch.apply(stored);
-            touched = true;
-        }
-        if !touched {
-            return false;
         }
         self.hub.send(
             &json!({
@@ -1446,16 +1665,27 @@ impl NotificationCenter {
         let Some(index) = self
             .live
             .iter()
-            .rposition(|card| card.item.grouping_key() == Some(group))
+            .rposition(|card| card.item.replace_key() == Some(group))
         else {
             return false;
         };
         let id = self.live[index].item.id;
+        if patch.task_state.is_some() || patch.task_only {
+            return false;
+        }
         patch.apply(&mut self.live[index].item);
         self.live[index].refresh_view(cx);
         if let Some(stored) = self.log.get_mut(id) {
             patch.apply(stored);
         }
+        crate::trace::event(
+            "updated",
+            format_args!(
+                "card={} live={}",
+                crate::trace::card_seq(id),
+                self.live.len()
+            ),
+        );
         self.fit_toast_window(cx);
         self.hub.send(
             &json!({
@@ -1472,6 +1702,17 @@ impl NotificationCenter {
     /// 该不该镜像到系统通知中心。发送方的 `native` 是**每条覆盖**，压过应用设置：
     /// `true` = 必镜像（哪怕卡片已经上屏），`false` = 绝不镜像；只有缺省才看档位。
     fn should_mirror_to_system(&self, item: &CardPayload, withheld: bool) -> bool {
+        if item.sensitive
+            || self.redact_for_capture()
+            || (withheld
+                && (self.config.focus_mode != FocusMode::Daily
+                    || item
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| self.config.source_policies.contains_key(s))))
+        {
+            return false;
+        }
         if let Some(native) = item.native {
             return native;
         }
@@ -1513,9 +1754,26 @@ impl NotificationCenter {
         )
     }
 
+    fn target_display(&self, cx: &App) -> Option<DisplayId> {
+        if !self.config.follow_pointer {
+            return None;
+        }
+        let id = crate::platform::pointer_display()?;
+        cx.find_display(id)
+            .filter(|d| cx.primary_display().is_none_or(|p| p.id() != d.id()))
+            .map(|d| d.id())
+    }
+
     /// 上屏：武装寿命规则、推到横幅窗口。不按张数挤掉旧卡——到的都留着，
     /// 直到超时、关闭或清除。窗口高度另有屏幕上限。
     fn present(&mut self, item: CardPayload, cx: &mut Context<Self>) {
+        if self.live.is_empty() && self.toast_window.is_some() && self.config.follow_pointer {
+            let target = self.target_display(cx);
+            if target != self.toast_display {
+                self.toast_display = target;
+                self.rebuild_toast_window(cx);
+            }
+        }
         let policy = self.resolve_policy(&item);
         let now = cx.background_executor().now();
         let has_actions = !item.actions.is_empty();
@@ -1536,6 +1794,7 @@ impl NotificationCenter {
         });
         let weak = cx.weak_entity();
         let view = cx.new(|_| crate::toast::BannerView::new(weak, &item));
+        let trace_card = crate::trace::card_seq(item.id);
         self.live.insert(
             insert,
             LiveCard {
@@ -1553,6 +1812,10 @@ impl NotificationCenter {
                 shown_at: now,
                 escalated: false,
             },
+        );
+        crate::trace::event(
+            "present",
+            format_args!("card={trace_card} live={}", self.live.len()),
         );
         self.fit_toast_window(cx);
         self.start_ticker(cx);
@@ -1579,6 +1842,10 @@ impl NotificationCenter {
             .flex_wrap()
             .child(crate::card::banner_control(id, center, true))
             .children(
+                self.can_remind(id)
+                    .then(|| crate::card::reminder_choices(center, id)),
+            )
+            .children(
                 later.then(|| later_button(center, id, self.config.timing.critical_snooze_seconds)),
             )
             .children(
@@ -1594,32 +1861,31 @@ impl NotificationCenter {
         &self,
         item: &CardPayload,
         center: &WeakEntity<Self>,
+        style: crate::card::BannerStyle,
         cx: &App,
     ) -> Option<AnyElement> {
         let id = item.id;
         let waiting_ended = self.ask_has_ended(id);
-        let has_system_row = item.retry_of.is_some();
-        if item.actions.is_empty() && item.island.is_none() && !has_system_row {
+        let has_system_row = item.retry_of.is_some() || self.has_waiters(id) || waiting_ended;
+        if item.actions.is_empty() && !has_system_row {
             return None;
         }
-        let theme = cx.theme();
+        let mac = (style.kind == crate::config::ToastStyle::MacOs).then_some(cx);
         let mut column = v_flex().gap_1();
-        if waiting_ended {
+        if self.has_waiters(id) {
             column = column.child(
                 div()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_color(style.secondary)
+                    .child(self.wait_label(id, cx)),
+            );
+        } else if waiting_ended {
+            column = column.child(
+                div()
+                    .text_xs()
+                    .text_color(style.secondary)
                     .child("请求方已停止等待"),
             );
-        }
-        if let Some(island) = &item.island {
-            let style = crate::card::BannerStyle::resolve(&self.config.toast, theme);
-            column = column.child(crate::card::status_view(
-                island,
-                theme,
-                style.accent,
-                style.secondary,
-            ));
         }
         if let Some(draft) = self.comment.as_ref().filter(|draft| {
             draft.card == id && !(waiting_ended && matches!(draft.expected.kind, ActionKind::Reply))
@@ -1638,16 +1904,31 @@ impl NotificationCenter {
             } else {
                 Anchor::TopRight
             };
-            column = column.child(action_buttons_row(
+            column = column.child(banner_actions(
                 center,
                 id,
                 &item.actions,
                 anchor,
                 waiting_ended,
+                mac,
             ));
         }
         if let Some(original) = item.retry_of {
-            column = column.child(retry_button(center, id, original));
+            column = if self.retryable(original).is_some() {
+                let retry = retry_button(center, id, original);
+                column.child(if let Some(cx) = mac {
+                    crate::card::mac_action(retry, ActionStyle::Primary, cx).w_full()
+                } else {
+                    retry
+                })
+            } else {
+                column.child(
+                    div()
+                        .text_xs()
+                        .text_color(style.secondary)
+                        .child("原决定已不可重试"),
+                )
+            };
         }
         Some(column.into_any_element())
     }
@@ -1670,6 +1951,15 @@ impl NotificationCenter {
             return;
         };
         self.live.remove(index);
+        crate::trace::event(
+            "retire",
+            format_args!(
+                "card={} live={} reason={}",
+                crate::trace::card_seq(id),
+                self.live.len(),
+                reason.label()
+            ),
+        );
         self.pending_toasts.remove(&id);
         if self.toast_menu == Some(id) {
             self.toast_menu = None;
@@ -1711,17 +2001,42 @@ impl NotificationCenter {
     }
 
     pub(crate) fn action_available(&self, item: &CardPayload, action: &NotificationAction) -> bool {
+        if !self.config.ingress.allow_script_requests
+            && matches!(action.kind, ActionKind::Script { .. })
+        {
+            return false;
+        }
         !action.kind.is_decision()
             || (item.resolution.is_none()
                 && (!matches!(action.kind, ActionKind::Reply) || self.has_waiters(item.id)))
     }
 
-    fn ask_has_ended(&self, id: Uuid) -> bool {
+    pub(crate) fn ask_has_ended(&self, id: Uuid) -> bool {
         !self.has_waiters(id)
             && self
                 .live
                 .iter()
                 .any(|card| card.item.id == id && card.is_ask)
+    }
+
+    pub(crate) fn wait_seconds(&self, id: Uuid, cx: &App) -> Option<u64> {
+        let now = cx.background_executor().now();
+        self.waiters
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|w| {
+                w.deadline
+                    .saturating_duration_since(now)
+                    .as_secs_f64()
+                    .ceil() as u64
+            })
+            .min()
+    }
+
+    pub(crate) fn wait_label(&self, id: Uuid, cx: &App) -> String {
+        let seconds = self.wait_seconds(id, cx).unwrap_or(0);
+        format!("请求方正在等待答复 · 剩余 {seconds} 秒")
     }
 
     pub(crate) fn has_waiters(&self, id: Uuid) -> bool {
@@ -1751,9 +2066,13 @@ impl NotificationCenter {
         }
         let reply = window.prompt(
             PromptLevel::Warning,
-            "关闭通知会结束本次等待",
-            Some("收起后仍可在通知中心查看记录。"),
-            &["取消", "确认关闭"],
+            "结束等待并关闭通知？",
+            Some(if mark_unread {
+                "请求方将停止等待答复。通知会保留在通知中心并标为未读。"
+            } else {
+                "请求方将停止等待答复。通知会保留在通知中心并标为已读。"
+            }),
+            &["取消", "结束等待并关闭"],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -1885,11 +2204,11 @@ impl NotificationCenter {
                 self.log.clear();
             }
             Some(key) => {
-                let removed: HashSet<Uuid> = self.log.remove_group(&key).into_iter().collect();
+                self.log.remove_group(&key);
                 let ids: Vec<Uuid> = self
                     .live
                     .iter()
-                    .filter(|c| removed.contains(&c.item.id))
+                    .filter(|c| c.item.grouping_key() == Some(key.as_str()))
                     .map(|c| c.item.id)
                     .collect();
                 for id in ids {
@@ -1901,10 +2220,22 @@ impl NotificationCenter {
         self.after_history_change(cx);
     }
 
+    fn quiet_summary(&mut self, cx: &mut Context<Self>) {
+        if self.quiet_count == 0 || self.is_silenced(cx.background_executor().now()) {
+            return;
+        }
+        let count = std::mem::take(&mut self.quiet_count);
+        let mut summary = CardPayload::minimal(format!("静默期间收到 {count} 条通知"));
+        summary.body_markdown = "在通知中心的「未上屏」中查看仍保留的消息".into();
+        summary.native = Some(false);
+        self.deliver(summary, cx);
+    }
+
     fn set_silence(&mut self, minutes: Option<f64>, cx: &mut Context<Self>) {
         self.silenced_until = minutes
             .filter(|m| *m > 0.0)
             .map(|m| cx.background_executor().now() + Duration::from_secs_f64(m * 60.0));
+        self.quiet_summary(cx);
         self.start_ticker(cx);
         self.broadcast_unread();
         self.broadcast_silence(cx);
@@ -1946,10 +2277,21 @@ impl NotificationCenter {
         cx.notify();
     }
 
+    pub(crate) fn uses_appkit(&self) -> bool {
+        self.config.toast.backend == crate::config::ToastBackend::AppKit && !self.expanded_stack
+    }
+
     fn refresh_toast_window(&self, cx: &mut Context<Self>) {
+        if self.uses_appkit() {
+            if let Some(panel) = &self.native_toast {
+                panel.refresh(self, cx, false);
+            }
+            return;
+        }
         let Some(window) = self.toast_window else {
             return;
         };
+        crate::trace::event("refresh", format_args!("source=center"));
         if window.update(cx, |_, window, _| window.refresh()).is_err() {
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, _| window.refresh());
@@ -2055,7 +2397,8 @@ impl NotificationCenter {
         {
             return;
         }
-        if item.actions.get(index) != Some(expected)
+        if !self.action_available(&item, expected)
+            || item.actions.get(index) != Some(expected)
             || (expected.kind.is_decision()
                 && self
                     .log
@@ -2065,7 +2408,7 @@ impl NotificationCenter {
             return;
         }
         if expected.style == crate::model::ActionStyle::Danger
-            || (option.is_some() && expected.kind.is_decision())
+            || (expected.kind.is_decision() && (option.is_some() || !expected.wants_comment))
         {
             let label = option.as_ref().map_or_else(
                 || expected.label.clone(),
@@ -2097,6 +2440,7 @@ impl NotificationCenter {
                                         current.title == item.title
                                             && current.body_markdown == item.body_markdown
                                             && current.actions.get(index) == Some(&expected)
+                                            && center.action_available(&current, &expected)
                                     })
                                 {
                                     if let Some(option) = option {
@@ -2205,7 +2549,19 @@ impl NotificationCenter {
         }) else {
             return;
         };
-        if matches!(action.kind, ActionKind::Reply) && self.ask_has_ended(card) {
+        if !self.config.ingress.allow_script_requests
+            && matches!(action.kind, ActionKind::Script { .. })
+        {
+            return;
+        }
+        if matches!(action.kind, ActionKind::Reply)
+            && (self.ask_has_ended(card)
+                || self.waiters.get(&card).is_some_and(|waiters| {
+                    waiters
+                        .iter()
+                        .all(|w| w.deadline <= cx.background_executor().now())
+                }))
+        {
             return;
         }
         if action.kind.is_decision()
@@ -2262,6 +2618,7 @@ impl NotificationCenter {
         if action.kind.is_decision()
             && let Some(stored) = self.log.get_mut(card)
         {
+            stored.remind_at = None;
             stored.resolution = Some(ActionResolution::recorded(decision, action.label, delivery));
         }
         if self.is_live(card) {
@@ -2395,10 +2752,10 @@ impl NotificationCenter {
         cx: &mut Context<Self>,
         option: Option<ActionOption>,
     ) {
-        let Some(expected) = self
-            .find_item(card)
-            .and_then(|item| item.actions.get(action).cloned())
-        else {
+        let Some(item) = self.find_item(card) else {
+            return;
+        };
+        let Some(expected) = item.actions.get(action).cloned() else {
             return;
         };
         self.take_comment();
@@ -2418,6 +2775,8 @@ impl NotificationCenter {
         });
         input.update(cx, |state, cx| state.focus(window, cx));
         self.comment = Some(CommentDraft {
+            title: item.title,
+            body: item.body_markdown,
             card,
             action,
             expected,
@@ -2442,9 +2801,12 @@ impl NotificationCenter {
                 .toast_window
                 .is_some_and(|handle| handle.window_id() == window.window_handle().window_id());
         if !capture_hidden
-            && self
-                .find_item(card)
-                .is_some_and(|item| item.actions.get(draft.action) == Some(&draft.expected))
+            && self.find_item(card).is_some_and(|item| {
+                item.title == draft.title
+                    && item.body_markdown == draft.body
+                    && item.actions.get(draft.action) == Some(&draft.expected)
+                    && self.action_available(&item, &draft.expected)
+            })
         {
             self.perform_action(card, draft.action, Some(comment), draft.option, cx);
         }
@@ -2470,8 +2832,64 @@ impl NotificationCenter {
 
     // ── 寿命时钟 ────────────────────────────────────────────────────────
 
+    fn update_next_reminder(&mut self) {
+        self.next_reminder = self
+            .history()
+            .iter()
+            .filter_map(|item| item.remind_at)
+            .min_by(f64::total_cmp);
+    }
+
+    pub(crate) fn can_remind(&self, id: Uuid) -> bool {
+        !self.has_waiters(id)
+            && self.log.get(id).is_some_and(|item| {
+                item.resolution.is_none()
+                    && !item
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a.kind, ActionKind::Reply))
+            })
+    }
+
+    pub(crate) fn remind(&mut self, id: Uuid, minutes: Option<u32>, cx: &mut Context<Self>) {
+        if !self.can_remind(id) {
+            return;
+        }
+        let Some(item) = self.log.get_mut(id) else {
+            return;
+        };
+        item.remind_at = minutes.map(|m| now_secs() + 60. * f64::from(m));
+        if minutes.is_some() {
+            self.retire_with_read_state(id, DismissReason::Closed, true, cx);
+        }
+        self.after_history_change(cx);
+        self.start_ticker(cx);
+    }
+
+    fn fire_reminders(&mut self, epoch: f64, cx: &mut Context<Self>) {
+        let ids: Vec<_> = self
+            .history()
+            .iter()
+            .filter(|item| item.remind_at.is_some_and(|at| at <= epoch))
+            .map(|item| item.id)
+            .collect();
+        for id in ids {
+            let Some(mut item) = self.log.get(id).cloned() else {
+                continue;
+            };
+            item.remind_at = None;
+            item.withheld = self.withhold(&item, cx.background_executor().now());
+            self.log.replace(id, item.clone());
+            self.log.mark_unread(id);
+            if !item.withheld && !self.is_live(id) {
+                self.present(item, cx)
+            }
+        }
+        self.after_history_change(cx);
+    }
+
     fn needs_clock(&self) -> bool {
-        self.silenced_until.is_some()
+        self.next_reminder.is_some() || self.silenced_until.is_some()
             || !self.group_silence.is_empty()
             || !self.waiters.is_empty()
             // 定时静默的边界要有人盯着：到点得告诉订阅者状态变了。
@@ -2509,9 +2927,15 @@ impl NotificationCenter {
         let captured = self.redact_for_capture();
         if self.capture_active != captured {
             self.capture_active = captured;
+            if captured {
+                self.toast_menu = None;
+            }
             self.fit_toast_window(cx);
             self.refresh_toast_window(cx);
             cx.notify();
+        }
+        if self.next_reminder.is_some_and(|at| at <= now_secs()) {
+            self.fire_reminders(now_secs(), cx);
         }
         let mut silence_changed = false;
         if self.silenced_until.is_some_and(|t| t <= now) {
@@ -2527,6 +2951,7 @@ impl NotificationCenter {
             silence_changed = true;
         }
         if silence_changed || self.group_silence.len() != before {
+            self.quiet_summary(cx);
             self.refresh_toast_window(cx);
             self.broadcast_unread();
             self.broadcast_silence(cx);
@@ -2587,6 +3012,19 @@ impl NotificationCenter {
             }
         }
         self.waiters.retain(|_, waiters| !waiters.is_empty());
+        if !self.waiters.is_empty()
+            && self.waiters.values().flatten().any(|w| {
+                w.deadline.saturating_duration_since(now).subsec_millis() < TICK.as_millis() as u32
+            })
+        {
+            for card in &self.live {
+                if self.has_waiters(card.item.id) {
+                    card.refresh_view(cx);
+                }
+            }
+            self.refresh_toast_window(cx);
+            cx.notify();
+        }
         if !timed_out.is_empty() {
             if self.comment.as_ref().is_some_and(|draft| {
                 matches!(draft.expected.kind, ActionKind::Reply) && self.ask_has_ended(draft.card)
@@ -2618,6 +3056,7 @@ impl NotificationCenter {
         let mut to_forward = Vec::new();
         for card in &mut self.live {
             if card.escalated
+                || card.item.sensitive
                 || card.item.urgency != Urgency::Critical
                 || card.item.resolution.is_some()
                 || now.saturating_duration_since(card.shown_at) < after
@@ -2849,6 +3288,31 @@ impl NotificationCenter {
         let Some(window) = self.toast_window else {
             return;
         };
+        if self.uses_appkit() {
+            // 折叠态只让 NSPanel 接收鼠标，GPUI 窗口留给展开列表。
+            if self.toast_height != Some(TOAST_HIDDEN_H) {
+                let width = self.config.toast.width;
+                if window
+                    .update(cx, |_, window, _| {
+                        window.resize(size(px(width), px(TOAST_HIDDEN_H)));
+                        window.refresh();
+                    })
+                    .is_err()
+                {
+                    self.fit_toast_window(cx);
+                    return;
+                }
+                self.toast_height = Some(TOAST_HIDDEN_H);
+            }
+            if self.native_toast.is_none() && !self.live.is_empty() {
+                self.native_toast = Some(crate::appkit_toast::Panel::live(cx));
+            }
+            if let Some(panel) = &self.native_toast {
+                panel.refresh(self, cx, true);
+            }
+            return;
+        }
+        self.native_toast = None;
         #[cfg(test)]
         {
             self.toast_fit_count += 1;
@@ -2859,6 +3323,8 @@ impl NotificationCenter {
         let radius_lg = window
             .update(cx, |_, _, cx| f32::from(Theme::global(cx).radius_lg))
             .unwrap_or(8.0);
+        // 这一轮的高度来自前卡实测还是开窗前的估算。
+        let mut from_measurement = false;
         let raw = if self.live.is_empty() {
             TOAST_HIDDEN_H
         } else if self.config.position.is_bottom() {
@@ -2871,6 +3337,7 @@ impl NotificationCenter {
             let extra = self.option_menu_extra_height();
             let heights = match self.measured_toast {
                 Some((id, h)) if self.live.last().is_some_and(|c| c.item.id == id) => {
+                    from_measurement = true;
                     vec![h; self.live.len().min(VISIBLE_STACK)]
                 }
                 _ => self.pending_card_heights(),
@@ -2878,9 +3345,16 @@ impl NotificationCenter {
             let fitted = Self::fitted_toast_height(&heights, screen, &self.config.toast, radius_lg);
             (fitted + extra).min(screen)
         };
+        // 首帧测高回传：窗口还停在开窗前的估算高度上，这一帧卡片 opacity 是 0。
+        // 直接改成实测高度，不等 hold。等到 700ms 后再收，卡片早已完全可见，
+        // setContentSize 之后旧帧会被 WindowServer 按新高度压扁一到两帧，
+        // 看起来就是闪一下。已经有 hold 说明后面的卡还在往上弹，照旧按住。
+        let corrects_estimate =
+            from_measurement && self.toast_height_estimated && self.toast_shrink.is_none();
         let decision = if self.expanded_stack
             || cx.reduce_motion()
             || (self.config.position.is_bottom() && raw != TOAST_HIDDEN_H)
+            || corrects_estimate
         {
             self.toast_shrink = None;
             LayeredHeight {
@@ -2904,11 +3378,39 @@ impl NotificationCenter {
             window.refresh();
         });
         if updated.is_ok() {
+            crate::trace::event(
+                "fit",
+                format_args!(
+                    "height={:.1} resize={} live={} expanded={} from={} hold={}",
+                    height,
+                    height_changed,
+                    self.live.len(),
+                    self.expanded_stack,
+                    if from_measurement {
+                        "measured"
+                    } else {
+                        "estimate"
+                    },
+                    if corrects_estimate {
+                        "bypassed"
+                    } else if decision.arm.is_some() {
+                        "armed"
+                    } else if self.toast_shrink.is_some() {
+                        "held"
+                    } else {
+                        "none"
+                    }
+                ),
+            );
             if height_changed {
                 #[cfg(test)]
                 {
                     self.toast_resize_count += 1;
                 }
+            }
+            // 估算高度只有被实测确认（高度对上、也没被 hold 按住）才算落地。
+            if height_changed || (from_measurement && self.toast_shrink.is_none()) {
+                self.toast_height_estimated = !from_measurement;
             }
             self.toast_height = Some(height);
         } else {
@@ -2949,6 +3451,10 @@ impl NotificationCenter {
 
     /// 一次历史迁移：WS 未读帧（只在变化时）、防抖落盘、通知观察者。
     fn after_history_change(&mut self, cx: &mut Context<Self>) {
+        self.update_next_reminder();
+        if self.next_reminder.is_some() {
+            self.start_ticker(cx)
+        }
         self.broadcast_unread();
         self.schedule_save(cx);
         cx.notify();
@@ -2981,25 +3487,27 @@ impl NotificationCenter {
         self.save_pending = false;
         let log = self.log.clone();
         let store = self.store.clone();
-        cx.background_spawn(async move {
+        let previous = self.save_task.take();
+        self.save_task = Some(cx.background_spawn(async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
             if let Err(e) = store.save(&log) {
                 eprintln!("[history] 保存失败：{e}");
             }
-        })
-        .detach();
+        }));
     }
 }
 
-impl EventEmitter<()> for NotificationCenter {}
-
-/// 录屏 / 共享时的脱敏：标题、正文、状态行换成一句说明，动作按钮留着
-/// （不然录屏时连「稍后」「驳回」都点不了）。历史里仍是原文。
+/// 共享时清除横幅内容和动作，历史仍保留原文。
 pub(crate) fn redact(item: &mut CardPayload) {
-    item.title = "通知（屏幕录制中，内容已隐藏）".into();
+    item.title = "通知（内容已隐藏）".into();
     item.body_markdown.clear();
     item.island = None;
     item.actions.clear();
     item.group = None;
+    item.source = None;
+    item.task_state = None;
     item.script = None;
     item.tags.clear();
     item.click_url = None;
@@ -3428,6 +3936,187 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn native_events_expand_collapse_and_protect_pending_replies(cx: &mut TestAppContext) {
+        use crate::appkit_toast::{CLOSE, EXPAND, handle_event};
+        let actor = center(cx);
+        actor.update(cx, |c, cx| {
+            c.config.toast.backend = crate::config::ToastBackend::AppKit;
+            let first = item("展开");
+            let id = first.id;
+            c.deliver(first, cx);
+            handle_event(c, id, EXPAND, cx);
+            assert!(c.expanded_stack && !c.uses_appkit());
+            handle_event(c, id, CLOSE, cx);
+            assert!(c.is_live(id));
+            c.set_expanded(false, cx);
+            assert!(c.uses_appkit());
+            handle_event(c, id, CLOSE, cx);
+            assert!(!c.is_live(id));
+            let mut ask = item("批准？");
+            ask.actions = vec![reply_action("批准", vec![])];
+            let pending = ask.id;
+            c.ask(ask, Duration::from_secs(30), WaitSink::Broadcast, cx);
+            handle_event(c, id, CLOSE, cx);
+            assert!(c.uses_appkit());
+            handle_event(c, pending, CLOSE, cx);
+            assert!(c.expanded_stack && c.is_live(pending) && c.has_waiters(pending));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn native_management_keeps_the_front_and_rechecks_each_operation(cx: &mut TestAppContext) {
+        use crate::appkit_toast::{MORE, MUTE, REMIND, UNMUTE, UNREAD, handle_event};
+        let actor = center(cx);
+        actor.update(cx, |c, cx| {
+            c.config.toast.backend = crate::config::ToastBackend::AppKit;
+            let mut first = item("构建");
+            first.group = Some("ci".into());
+            let id = first.id;
+            c.deliver(first, cx);
+            handle_event(c, id, REMIND + 5, cx);
+            assert!(c.is_live(id), "未打开菜单的过期点击无效");
+            handle_event(c, id, MORE, cx);
+            c.deliver(item("新消息"), cx);
+            assert_eq!(c.live.last().unwrap().item.id, id);
+            handle_event(c, id, MUTE, cx);
+            assert!(c.is_group_silenced("ci", cx.background_executor().now()));
+            assert!(c.toast_menu.is_none() && c.is_live(id));
+            handle_event(c, id, MORE, cx);
+            handle_event(c, id, MUTE, cx);
+            assert_eq!(c.toast_menu, Some(id), "不能重复执行已失效的静音动作");
+            handle_event(c, id, UNMUTE, cx);
+            assert!(!c.is_group_silenced("ci", cx.background_executor().now()));
+            handle_event(c, id, MORE, cx);
+            handle_event(c, id, REMIND + 9, cx);
+            assert!(c.log.get(id).unwrap().remind_at.is_none());
+            handle_event(c, id, REMIND + 15, cx);
+            assert!(!c.is_live(id));
+            assert!(c.log.get(id).unwrap().remind_at.is_some());
+            let other = c.live.last().unwrap().item.id;
+            c.log.mark_read(other);
+            handle_event(c, other, MORE, cx);
+            handle_event(c, other, UNREAD, cx);
+            assert!(!c.is_live(other) && !c.read_ids().contains(&other));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn native_menu_does_not_outlive_privacy_or_interfere_with_an_ask(cx: &mut TestAppContext) {
+        use crate::appkit_toast::{MORE, REMIND, UNREAD, handle_event};
+        let actor = center(cx);
+        actor.update(cx, |c, cx| {
+            c.config.toast.backend = crate::config::ToastBackend::AppKit;
+            let card = item("私密");
+            let id = card.id;
+            c.deliver(card, cx);
+            handle_event(c, id, MORE, cx);
+            let mut config = c.config.clone();
+            config.focus_mode = FocusMode::Presentation;
+            c.set_config(config, cx);
+            handle_event(c, id, MORE, cx);
+            handle_event(c, id, UNREAD, cx);
+            assert!(c.toast_menu.is_none() && c.is_live(id));
+            c.config.focus_mode = FocusMode::Daily;
+            let mut ask = item("等待审批");
+            ask.actions = vec![reply_action("回复", vec![])];
+            let id = ask.id;
+            c.ask(ask, Duration::from_secs(20), WaitSink::Broadcast, cx);
+            handle_event(c, id, MORE, cx);
+            handle_event(c, id, REMIND + 5, cx);
+            assert!(c.toast_menu.is_none() && c.has_waiters(id));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn task_identity_survives_other_projects_and_dismissal(cx: &mut TestAppContext) {
+        let actor = center(cx);
+        actor.update(cx, |c, cx| {
+            let mut first = item("A");
+            first.task_state = Some(TaskState::Running);
+            first.group = Some("ci".into());
+            let mut other = first.clone();
+            other.id = Uuid::new_v4();
+            other.title = "B".into();
+            let id = first.id;
+            c.deliver(first, cx);
+            c.deliver(other.clone(), cx);
+            assert_eq!(c.live.len(), 2);
+            assert!(!c.update_live("ci", progress_patch(0.1), cx));
+            c.retire(id, DismissReason::Closed, cx);
+            assert!(c.update_card(id, progress_patch(0.7), cx));
+            assert!(c.log.get(other.id).unwrap().island.is_none());
+            assert!(!c.is_live(id));
+            let finish = LivePatch {
+                task_only: true,
+                task_state: Some(TaskState::Failed),
+                ..Default::default()
+            };
+            assert!(c.update_card(id, finish.clone(), cx));
+            assert_eq!(c.history().last().unwrap().id, id);
+            assert!(c.is_live(id));
+            assert!(!c.update_card(id, finish.clone(), cx));
+            let mut old = item("旧客户端");
+            old.group = Some("ci".into());
+            let legacy_id = old.id;
+            c.deliver(old, cx);
+            assert!(!c.update_card(legacy_id, finish, cx));
+            assert_eq!(c.log.get(id).unwrap().task_state, Some(TaskState::Failed));
+            assert!(c.log.get(id).unwrap().island.is_none());
+            assert_eq!(c.history().len(), 3);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reminder_reopens_once_and_can_be_cancelled(cx: &mut TestAppContext) {
+        let actor = center(cx);
+        actor.update(cx, |c, cx| {
+            let m = item("跟进");
+            let id = m.id;
+            c.deliver(m, cx);
+            c.remind(id, Some(5), cx);
+            assert!(!c.is_live(id));
+            let at = c.next_reminder.unwrap();
+            c.fire_reminders(at - 1., cx);
+            assert!(!c.is_live(id));
+            c.fire_reminders(at, cx);
+            assert!(c.is_live(id));
+            assert!(c.next_reminder.is_none());
+            assert_eq!(c.history().len(), 1);
+            c.remind(id, Some(5), cx);
+            c.remind(id, None, cx);
+            c.fire_reminders(at + 400., cx);
+            assert!(!c.is_live(id));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn source_focus_and_sensitive_delivery(cx: &mut TestAppContext) {
+        let actor = center(cx);
+        actor.update(cx, |c, cx| {
+            c.config.focus_mode = FocusMode::Coding;
+            let mut job = item("CI");
+            job.source = Some("构建".into());
+            job.native = Some(true);
+            assert_eq!(c.deliver(job.clone(), cx), PushOutcome::Withheld);
+            job.id = Uuid::new_v4();
+            job.task_state = Some(TaskState::Succeeded);
+            assert_eq!(c.deliver(job.clone(), cx), PushOutcome::Displayed);
+            c.config
+                .source_policies
+                .insert("构建".into(), SourcePolicy::Failures);
+            job.id = Uuid::new_v4();
+            assert_eq!(c.deliver(job.clone(), cx), PushOutcome::Withheld);
+            job.id = Uuid::new_v4();
+            job.sensitive = true;
+            job.task_state = Some(TaskState::Failed);
+            assert_eq!(c.deliver(job, cx), PushOutcome::Displayed);
+            assert_eq!(c.mirrored_count(), 1);
+            c.config.focus_mode = FocusMode::Presentation;
+            assert!(c.redact_for_capture());
+        });
+    }
+
+    #[gpui_kit::test]
     fn deliver_records_history_and_presents(cx: &mut TestAppContext) {
         let center = center(cx);
         center.update(cx, |center, cx| {
@@ -3454,6 +4143,7 @@ mod tests {
             assert!(until > now_secs() + 29.0 * 60.0);
             center.set_silence(None, cx);
             assert!(!center.is_silenced(now));
+            assert_eq!(center.live()[0].item.title, "静默期间收到 1 条通知");
         });
     }
 
@@ -4168,6 +4858,66 @@ mod tests {
         });
     }
 
+    /// 开窗先按估算高度撑开；首帧测高回来就直接改成实测高度，不排 700ms 的
+    /// hold。那一帧卡片还没显形，缩小不会压扁可见内容；等到 hold 到点再收，
+    /// 卡片早已完全可见，旧帧会被 WindowServer 按新高度压扁一到两帧。
+    #[gpui_kit::test]
+    fn first_measurement_corrects_the_estimated_height_without_hold(cx: &mut TestAppContext) {
+        let center = center(cx);
+        let _handle = open_toast(cx, &center);
+        center.update(cx, |center, cx| {
+            let mut card = item("首帧实测");
+            card.body_markdown = "带正文的卡片，估算高度比实测高".into();
+            center.deliver(card, cx);
+        });
+        // 这一轮里：按估算贴合一次，刷新画帧、测高回来、再按实测贴合一次。
+        cx.run_until_parked();
+        let (estimated_card, height, card_height) = center.update(cx, |center, _| {
+            let (_, card_height) = center.measured_toast.expect("首帧应回传实测高度");
+            (
+                center.pending_card_heights()[0],
+                center.toast_height.expect("应已贴合"),
+                card_height,
+            )
+        });
+        let (screen, radius) = cx
+            .update_window(_handle, |_, window, cx| {
+                (
+                    toast_screen_limit(window, cx),
+                    f32::from(Theme::global(cx).radius_lg),
+                )
+            })
+            .expect("window");
+        let toast = cx.update(|cx| center.read(cx).config.toast.clone());
+        let estimated =
+            NotificationCenter::fitted_toast_height(&[estimated_card], screen, &toast, radius);
+        let measured =
+            NotificationCenter::fitted_toast_height(&[card_height], screen, &toast, radius);
+        assert!(
+            measured < estimated - 1.0,
+            "这张卡实测应比估算矮：{measured} vs {estimated}"
+        );
+        assert!(
+            (height - measured).abs() < 0.5,
+            "首帧之后窗口就该是实测高度，而不是估算：{height} vs {measured}（估算 {estimated}）"
+        );
+        center.update(cx, |center, _| {
+            assert!(center.toast_shrink.is_none(), "估算修正不排 hold");
+            assert!(!center.toast_height_estimated, "窗口高度已被实测确认");
+            center.toast_resize_count = 0;
+        });
+
+        // 过了 hold 也没有第二次收缩。
+        cx.background_executor
+            .advance_clock(TOAST_SHRINK_HOLD + Duration::from_millis(200));
+        cx.run_until_parked();
+        center.update(cx, |center, _| {
+            assert_eq!(center.toast_height, Some(measured), "之后窗口不再变矮");
+            assert_eq!(center.toast_resize_count, 0, "没有第二次 resize");
+            assert!(center.toast_shrink.is_none());
+        });
+    }
+
     /// 悬停暂停整叠倒计时，移出后从剩余时间续跑。
     #[gpui_kit::test]
     fn hovering_pauses_the_whole_stack_and_resumes_remaining_time(cx: &mut TestAppContext) {
@@ -4187,14 +4937,12 @@ mod tests {
             assert_eq!(center.live().len(), 2, "悬停期间整叠都停表");
         });
         center.update(cx, |center, cx| center.set_stack_hovered(false, cx));
-        cx.background_executor
-            .advance_clock(Duration::from_secs(3));
+        cx.background_executor.advance_clock(Duration::from_secs(3));
         cx.run_until_parked();
         center.update(cx, |center, _| {
             assert_eq!(center.live().len(), 2, "移出后从剩余时间续上");
         });
-        cx.background_executor
-            .advance_clock(Duration::from_secs(3));
+        cx.background_executor.advance_clock(Duration::from_secs(3));
         cx.run_until_parked();
         center.update(cx, |center, _| {
             assert_eq!(center.live().len(), 0, "剩余倒计时到点收掉");
@@ -4596,6 +5344,9 @@ mod tests {
             window.render_frame(cx);
             let width = window.viewport_size().width;
             for id in [
+                "filter-pending".into(),
+                "filter-failed".into(),
+                "filter-withheld".into(),
                 "clear-history".into(),
                 "clear-selection".into(),
                 format!("history-group-{long}"),
@@ -4686,8 +5437,6 @@ mod tests {
             window.render_frame(cx);
             window.click("history-select", cx);
             window.render_frame(cx);
-            window.click(SharedString::from(format!("history-expand-{keep}")), cx);
-            window.render_frame(cx);
             window.click(SharedString::from(format!("mark-unread-{keep}")), cx);
         })
         .expect("window closed");
@@ -4715,7 +5464,6 @@ mod tests {
             }],
             style: ActionStyle::Default,
         }];
-        let card_id = card_item.id;
         center.update(cx, |center, cx| center.deliver(card_item, cx));
 
         let for_window = center.clone();
@@ -4726,8 +5474,6 @@ mod tests {
             .expect("open history window")
         });
         cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.click(SharedString::from(format!("history-expand-{card_id}")), cx);
             window.render_frame(cx);
             window.click(ElementId::NamedInteger("option".into(), 0), cx);
             window.render_frame(cx);
@@ -5761,6 +6507,34 @@ mod tests {
         .expect("window closed");
     }
 
+    #[gpui_kit::test]
+    fn toast_limits_multiline_preview_and_keeps_full_text_access(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let center = center(cx);
+        let id = center.update(cx, |center, cx| {
+            let mut card = item("构建日志");
+            card.body_markdown = "日志内容\n".repeat(30);
+            let id = card.id;
+            center.deliver(card, cx);
+            id
+        });
+        let handle = open_toast(cx, &center);
+        cx.update_window(handle, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.render_frame(cx);
+            let summary = window
+                .find(SharedString::from(format!("toast-summary-{id}")))
+                .bounds();
+            assert!(summary.size.height < px(100.), "长正文应限制在两行");
+            assert!(window.try_find("toast-full").is_some());
+            assert_eq!(
+                center.read(cx).history()[0].body_markdown.lines().count(),
+                30
+            );
+        })
+        .unwrap();
+    }
+
     /// 横幅上 1~3 个动作都画得出来，不再只有第一个；系统按钮照旧在最后一行。
     #[gpui_kit::test]
     fn toast_separates_actions_from_management(cx: &mut TestAppContext) {
@@ -5783,10 +6557,10 @@ mod tests {
             window.bounds_changed(cx);
             window.render_frame(cx);
             assert!(window.find_all_by_label("静音此组").is_empty());
-            assert!(window.find_all_by_label("稍后").is_empty());
+            assert!(window.find_all_by_label("倒计时收起").is_empty());
             window.click(SharedString::from(format!("toast-manage-{id}")), cx);
             window.render_frame(cx);
-            for label in ["允许", "驳回", "延期", "稍后", "静音此组"] {
+            for label in ["允许", "驳回", "延期…", "倒计时收起", "静音此组"] {
                 assert!(
                     !window.find_all_by_label(label).is_empty(),
                     "横幅上要有「{label}」"
@@ -5803,7 +6577,7 @@ mod tests {
         });
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            for label in ["允许", "驳回", "延期"] {
+            for label in ["允许", "驳回", "延期…"] {
                 assert!(
                     !window.find_all_by_label(label).is_empty(),
                     "退场动画期间「{label}」还在"
@@ -5848,6 +6622,7 @@ mod tests {
             window.click(SharedString::from(format!("toast-retry-{diagnostic}")), cx);
         })
         .expect("window closed");
+        cx.simulate_prompt_answer("重试送达");
         cx.run_until_parked();
         center.update(cx, |center, _| {
             assert!(
@@ -5868,6 +6643,10 @@ mod tests {
                 1
             );
         });
+        center.update(cx, |center, cx| {
+            center.handle_command(Command::RemoveHistory(vec![id]), cx);
+            assert!(center.retryable(id).is_none());
+        });
     }
 
     fn open_history(
@@ -5882,6 +6661,58 @@ mod tests {
             .expect("open history window")
         });
         handle
+    }
+
+    #[gpui_kit::test]
+    fn history_status_tabs_track_decisions_and_delivery(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+        let center = center(cx);
+        let id = center.update(cx, |c, cx| {
+            let mut card = item("部署审批");
+            card.actions = vec![callback_action("部署", vec![])];
+            let id = card.id;
+            c.deliver(card, cx);
+            c.deliver(item("普通通知"), cx);
+            id
+        });
+        let handle = open_history(cx, &center);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_all_by_label("待处理 1").len(), 1);
+            window.click("filter-pending", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(ElementId::Uuid(id)).is_some());
+            assert_eq!(window.find_all_by_label("部署").len(), 1);
+            window.click(ElementId::NamedInteger("action".into(), 0), cx);
+        })
+        .unwrap();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("确认");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_all_by_label("待处理 0").len(), 1);
+            assert_eq!(window.find_all_by_label("未送达 1").len(), 1);
+            window.click("filter-failed", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("history-retry-{id}")))
+                    .is_some()
+            );
+            assert!(window.find_all_by_label("部署").is_empty());
+            window.click(SharedString::from(format!("history-retry-{id}")), cx);
+        })
+        .unwrap();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("取消");
+        cx.run_until_parked();
+        center.update(cx, |c, _| {
+            assert!(matches!(
+                c.log.get(id).unwrap().resolution.as_ref().unwrap().delivery,
+                DeliveryState::Failed { .. }
+            ))
+        });
     }
 
     /// 历史面板的行内操作：置顶把条目排到最前，展开出现复制按钮，
@@ -5916,8 +6747,11 @@ mod tests {
             window.render_frame(cx);
             assert!(above(window, mail, ci));
             // 置顶：标记翻过去，条目排到列表第一行。
-            window.click(row(mail), cx);
-            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("history-pin-{mail}")))
+                    .is_some()
+            );
             window.click(SharedString::from(format!("history-pin-{mail}")), cx);
             window.render_frame(cx);
             assert!(above(window, mail, ci), "置顶的仍在最前");
@@ -6017,7 +6851,15 @@ mod tests {
             !window.find_all_by_label("复制原文").is_empty()
         };
         cx.update_window(handle, |_, window, cx| {
-            assert!(!expanded(window, cx), "默认收起");
+            assert!(expanded(window, cx), "宽窗口默认显示详情");
+            window.click(
+                SharedString::from(format!(
+                    "history-expand-{}",
+                    center.read(cx).history()[0].id
+                )),
+                cx,
+            );
+            assert!(!expanded(window, cx), "可以收起详情");
         })
         .expect("window closed");
 
@@ -6198,8 +7040,11 @@ mod tests {
         let handle = open_history(cx, &center);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            window.click(SharedString::from(format!("history-expand-{id}")), cx);
-            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("history-expand-{id}")))
+                    .is_some()
+            );
             assert!(
                 window.find_all_by_label("批准").is_empty(),
                 "已送达的决策不能再点"
@@ -6310,7 +7155,15 @@ mod tests {
                 action: crate::ingress::RuleAction::Drop,
             }],
             hook: None,
+            allow_script_requests: false,
         });
+        assert_eq!(
+            bridge.run_script("test", Value::Null, Duration::from_secs(1))["error"],
+            "接口调用脚本已禁用"
+        );
+        let mut script = item("脚本");
+        script.script = Some("test".into());
+        assert_eq!(bridge.deliver(script), Some(PushOutcome::Dropped));
         let mut dropped = item("低优先级");
         dropped.group = Some("ci".into());
         // 被丢掉时**不**走 actor 往返：不需要泵，也等不到应答。

@@ -40,6 +40,10 @@ pub trait ApiBridge: Send + Sync + 'static {
     /// 只入了历史。分不清就会把“没送出去”说成“送出去了”。
     fn deliver(&self, item: CardPayload) -> Option<PushOutcome>;
     fn send(&self, command: Command);
+    fn broadcast_ask(&self, item: CardPayload, wait: Duration) -> Option<bool> {
+        self.send(Command::Ask(Box::new(item), wait, WaitSink::Broadcast));
+        Some(true)
+    }
     fn status(&self) -> Option<StatusSnapshot>;
     /// 历史全量 + 已读 id 集（/v1/history 与 unreadCount 的数据源）。
     fn history(&self) -> Option<(Vec<CardPayload>, Vec<uuid::Uuid>)>;
@@ -58,6 +62,9 @@ pub trait ApiBridge: Send + Sync + 'static {
         let _ = (item, wait);
         None
     }
+    fn update_task(&self, _id: uuid::Uuid, _patch: LivePatch) -> Option<bool> {
+        None
+    }
     /// `PATCH /v1/live/{group}`：原地改这一组最新的一张在屏卡。
     /// `Some(true)` = 改到了；`Some(false)` = 该组没有在屏的卡（不是错误）；
     /// `None` = 通知中心没应答。
@@ -68,6 +75,20 @@ pub trait ApiBridge: Send + Sync + 'static {
 }
 
 impl ApiBridge for Bridge {
+    fn broadcast_ask(&self, item: CardPayload, wait: Duration) -> Option<bool> {
+        match self.gate_pass(item) {
+            crate::ingress::GateOutcome::Drop => Some(false),
+            crate::ingress::GateOutcome::Pass(item) => self
+                .send(Command::Ask(item, wait, WaitSink::Broadcast))
+                .then_some(true),
+        }
+    }
+
+    fn update_task(&self, id: uuid::Uuid, mut patch: LivePatch) -> Option<bool> {
+        patch.task_only = true;
+        self.update_card(id, patch)
+    }
+
     fn deliver(&self, item: CardPayload) -> Option<PushOutcome> {
         Bridge::deliver(self, item)
     }
@@ -321,10 +342,10 @@ pub fn origin_gate(headers: &HashMap<String, String>) -> bool {
 pub fn is_loopback_bind(bind: &str) -> bool {
     let host = bind.trim();
     host.is_empty()
-        || host == "127.0.0.1"
         || host == "localhost"
-        || host == "::1"
-        || host.starts_with("127.")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
 }
 
 /// `Authorization: Bearer <令牌>` 对不对。
@@ -488,6 +509,12 @@ fn apply_silence(
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryItemDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_state: Option<crate::model::TaskState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub island: Option<crate::model::StatusLine>,
     pub id: uuid::Uuid,
     pub title: String,
     pub body: String,
@@ -516,6 +543,9 @@ fn is_false(value: &bool) -> bool {
 pub fn history_item_dto(item: &CardPayload, read: bool) -> HistoryItemDto {
     HistoryItemDto {
         id: item.id,
+        source: item.source.clone(),
+        task_state: item.task_state,
+        island: item.island.clone(),
         title: item.title.clone(),
         body: item.body_markdown.clone(),
         urgency: item.urgency.label().to_owned(),
@@ -543,6 +573,7 @@ fn known_path(path: &str) -> bool {
             | "/v1/history"
             | "/v1/status"
     ) || live_group(path).is_some()
+        || path.starts_with("/v1/tasks/")
 }
 
 /// `/v1/live/{group}` 的组名（百分号解码后）。没有组名就不是这条路由。
@@ -619,10 +650,13 @@ pub fn route(
             };
             match validator::validate(body) {
                 Ok(item) => match bridge.deliver(item.clone()) {
-                    Some(outcome) => (
-                        200,
-                        json!({"outcome": outcome.label(), "id": item.id.to_string()}),
-                    ),
+                    Some(outcome) => {
+                        let mut result = json!({"outcome":outcome.label(),"id":item.id});
+                        if item.task_state.is_some() && outcome != PushOutcome::Dropped {
+                            result["taskId"] = json!(item.id);
+                        }
+                        (200, result)
+                    }
                     // 通知中心没应答：不能说成 withheld（那是静默闸门的
                     // 说法）。与 /v1/history 一样回 503。
                     None => validator::error(503, "通知中心不可用", None),
@@ -652,6 +686,19 @@ pub fn route(
                 None => validator::error(503, "通知中心不可用", None),
             }
         }
+        ("PATCH", p) if p.starts_with("/v1/tasks/") => {
+            let Ok(id) = uuid::Uuid::parse_str(&p["/v1/tasks/".len()..]) else {
+                return validator::error(400, "taskId 必须是 UUID", Some("taskId"));
+            };
+            let patch = match validator::validate_patch(body.unwrap_or_default()) {
+                Ok(patch) => patch,
+                Err(error) => return error,
+            };
+            match bridge.update_task(id, patch) {
+                Some(updated) => (200, json!({"ok":true,"updated":updated,"taskId":id})),
+                None => validator::error(503, "通知中心不可用", None),
+            }
+        }
         ("PATCH", p) if live_group(p).is_some() => {
             let Some(body) = body else {
                 return validator::error(400, "请求体不是合法 JSON", None);
@@ -660,6 +707,9 @@ pub fn route(
                 Ok(patch) => patch,
                 Err(error) => return error,
             };
+            if patch.task_state.is_some() {
+                return validator::error(400, "请按 taskId 更新任务", Some("taskState"));
+            }
             let Some(group) = validator::norm_group(live_group(p).as_deref()) else {
                 return validator::error(400, "group 参数缺失或为空", Some("group"));
             };
@@ -734,6 +784,7 @@ pub fn route(
             let Some((items, read_ids)) = bridge.history() else {
                 return validator::error(503, "通知中心不可用", None);
             };
+            let items: Vec<_> = items.into_iter().filter(|item| !item.sensitive).collect();
             let start = items.len().saturating_sub(requested);
             let read: std::collections::HashSet<uuid::Uuid> = read_ids.into_iter().collect();
             let dtos: Vec<Value> = items[start..]
@@ -788,6 +839,10 @@ pub fn route(
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)] // wire 形状即文档：字段齐全才能说清协议
 struct WsCommand {
+    task_id: Option<uuid::Uuid>,
+    task_state: Option<crate::model::TaskState>,
+    source: Option<String>,
+    sensitive: Option<bool>,
     op: String,
     #[serde(rename = "ref")]
     ref_: Option<String>,
@@ -841,6 +896,7 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
             let body = json!({
                 "title": cmd.title,
                 "body": cmd.body,
+                "source":cmd.source, "taskState":cmd.task_state, "sensitive":cmd.sensitive,
                 "urgency": cmd.urgency,
                 "timeout": cmd.timeout,
                 "group": cmd.group,
@@ -857,6 +913,9 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
                     Some(outcome) => {
                         let mut v = ws_result(ref_id, true);
                         v["outcome"] = outcome.label().into();
+                        if item.task_state.is_some() && outcome != PushOutcome::Dropped {
+                            v["taskId"] = json!(item.id);
+                        }
                         v["id"] = item.id.to_string().into();
                         v
                     }
@@ -905,6 +964,7 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
             let body = json!({
                 "title": cmd.title,
                 "body": cmd.body,
+                "source":cmd.source, "taskState":cmd.task_state, "sensitive":cmd.sensitive,
                 "urgency": cmd.urgency,
                 "timeout": cmd.timeout,
                 "group": cmd.group,
@@ -925,10 +985,15 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
             match validator::validate(body.to_string().as_bytes()) {
                 Ok(item) => {
                     let id = item.id.to_string();
-                    bridge.send(Command::Ask(Box::new(item), wait, WaitSink::Broadcast));
+                    let Some(pending) = bridge.broadcast_ask(item, wait) else {
+                        return ws_result_error(ref_id, "通知中心不可用");
+                    };
                     let mut v = ws_result(ref_id, true);
                     v["id"] = id.into();
-                    v["pending"] = true.into();
+                    v["pending"] = pending.into();
+                    if !pending {
+                        v["status"] = "dropped".into();
+                    }
                     v
                 }
                 Err((_, e)) => ws_result_error(ref_id, e["error"].as_str().unwrap_or("非法提问")),
@@ -936,10 +1001,8 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
         }
         "update" => {
             // 原地改在屏的卡。补丁体从帧里现取：缺席的字段不动，不存在的字段忽略。
-            let Some(group) = validator::norm_group(cmd.group.as_deref()) else {
-                return ws_result_error(ref_id, "缺少 group");
-            };
             let patch_body = json!({
+                "taskState":cmd.task_state,
                 "title": cmd.title,
                 "body": cmd.body,
                 "island": cmd.island,
@@ -947,6 +1010,20 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
             });
             match validator::validate_patch(patch_body.to_string().as_bytes()) {
                 Ok(patch) => {
+                    if let Some(id) = cmd.task_id {
+                        let Some(updated) = bridge.update_task(id, patch) else {
+                            return ws_result_error(ref_id, "通知中心不可用");
+                        };
+                        let mut result = ws_result(ref_id, true);
+                        result["updated"] = updated.into();
+                        return result;
+                    }
+                    let Some(group) = validator::norm_group(cmd.group.as_deref()) else {
+                        return ws_result_error(ref_id, "缺少 group");
+                    };
+                    if patch.task_state.is_some() {
+                        return ws_result_error(ref_id, "请按 taskId 更新任务");
+                    }
                     bridge.send(Command::UpdateLive {
                         group,
                         patch: Box::new(patch),
@@ -1378,6 +1455,16 @@ pub fn start_tcp(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, port: u16) -> Option
     start_tcp_on(bridge, hub, "127.0.0.1", port, None)
 }
 
+fn listener_token<'a>(bind: &str, token: Option<&'a str>) -> Result<Option<&'a str>, String> {
+    let token = token.map(str::trim).filter(|s| !s.is_empty());
+    if token.is_none() && !is_loopback_bind(bind) {
+        return Err(format!(
+            "拒绝监听 {bind}：远程访问必须设置 Bearer 令牌（httpToken）"
+        ));
+    }
+    Ok(token)
+}
+
 /// 绑到指定地址。`token` 有值时每个请求都要带 `Authorization: Bearer <令牌>`。
 ///
 /// 绑到**非回环**地址却没给令牌 = 把接口开到网络上还没锁：直接拒绝启动。
@@ -1391,14 +1478,14 @@ pub fn start_tcp_on(
 ) -> Option<u16> {
     let bind = bind.trim();
     let bind = if bind.is_empty() { "127.0.0.1" } else { bind };
-    if !is_loopback_bind(bind) && token.is_none() {
-        *flags().http_error.lock().unwrap() = Some(format!(
-            "拒绝监听 {bind}：远程访问必须设置 Bearer 令牌（httpToken）"
-        ));
-        *HTTP_PORT.lock().unwrap() = None;
-        return None;
-    }
-    let token = token.map(|t| t.to_owned()).filter(|t| !t.is_empty());
+    let token = match listener_token(bind, token) {
+        Ok(token) => token.map(str::to_owned),
+        Err(error) => {
+            *flags().http_error.lock().unwrap() = Some(error);
+            *HTTP_PORT.lock().unwrap() = None;
+            return None;
+        }
+    };
     let listener = match TcpListener::bind((bind, port)) {
         Ok(l) => l,
         Err(e) => {
@@ -2783,6 +2870,21 @@ mod wire_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn ws_ask_obeys_ingress_before_reporting_pending() {
+        let scripts = Arc::new(crate::script::ScriptEngine::new(std::env::temp_dir()));
+        let (bridge, _requests) = Bridge::channel(scripts);
+        bridge.set_ingress(&serde_json::from_value(json!({
+            "hook":null, "rules":[{"name":"quiet","match":{"group":"ci"},"action":{"action":"drop"}}]
+        })).unwrap());
+        let api: Arc<dyn ApiBridge> = Arc::new(bridge);
+        let result = handle_ws_command(&api, r#"{"op":"ask","title":"test","group":"ci"}"#);
+        assert_eq!(result["pending"], false);
+        assert_eq!(result["status"], "dropped");
+        let result = handle_ws_command(&api, r#"{"op":"ask","title":"test","group":"other"}"#);
+        assert_eq!(result["pending"], true);
+    }
+
+    #[::core::prelude::v1::test]
     fn ws_ask_replies_pending_and_leaves_the_ending_to_the_wire() {
         let bridge = ask_bridge(Some(decided_outcome()));
         let v = handle_ws_command(
@@ -2983,7 +3085,7 @@ mod wire_tests {
         for bind in ["127.0.0.1", "localhost", "::1", "127.9.9.9", ""] {
             assert!(is_loopback_bind(bind), "{bind} 是回环");
         }
-        for bind in ["0.0.0.0", "10.0.0.5", "192.168.1.2", "[::]"] {
+        for bind in ["127.invalid", "0.0.0.0", "10.0.0.5", "192.168.1.2", "[::]"] {
             assert!(!is_loopback_bind(bind), "{bind} 不是回环");
         }
     }
@@ -2997,16 +3099,14 @@ mod wire_tests {
             start_tcp_on(bridge.clone(), hub.clone(), "0.0.0.0", 0, None).is_none(),
             "没令牌就不许远程监听"
         );
-        assert!(
-            flags()
-                .http_error
-                .lock()
-                .unwrap()
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Bearer"),
-            "错误信息要说清楚为什么"
-        );
+        // 并行测试也会监听端口，共享的 http_error 会被其他实例覆盖。
+        for empty in [None, Some(""), Some("  ")] {
+            assert!(
+                listener_token("0.0.0.0", empty)
+                    .unwrap_err()
+                    .contains("Bearer")
+            );
+        }
         // 给了令牌就能听。
         let port = start_tcp_on(bridge, hub, "127.0.0.1", 0, Some("secret"));
         assert!(port.is_some());

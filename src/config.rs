@@ -168,11 +168,29 @@ pub struct ToastLayout {
     pub shadow: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToastBackend {
+    #[default]
+    Gpui,
+    AppKit,
+}
+
+impl ToastBackend {
+    pub fn mac_layout(self) -> (f32, f32) {
+        match self {
+            Self::Gpui => (356., 16.),
+            Self::AppKit => (343., 17.),
+        }
+    }
+}
+
 /// 横幅窗口几何。栈间距不在这里：组件库的 Sonner 动画写死 14px，
 /// 配成别的数只会让窗口和卡片错位。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ToastSettings {
+    pub backend: ToastBackend,
     pub style: ToastStyle,
     pub profiles: [ToastOverrides; 4],
     /// 横幅窗口宽度，也是卡片宽度。
@@ -190,6 +208,7 @@ pub struct ToastSettings {
 impl Default for ToastSettings {
     fn default() -> Self {
         Self {
+            backend: ToastBackend::Gpui,
             style: ToastStyle::MacOs,
             profiles: Default::default(),
             width: 382.0,
@@ -202,6 +221,14 @@ impl Default for ToastSettings {
 }
 
 impl ToastSettings {
+    pub fn select_backend(&mut self, backend: ToastBackend) {
+        if self.style == ToastStyle::MacOs && (self.width, self.margin) == self.backend.mac_layout()
+        {
+            (self.width, self.margin) = backend.mac_layout();
+        }
+        self.backend = backend;
+    }
+
     /// 上沿至少留出圆角曲线，否则卡片贴着窗口裁切线。
     pub fn corner_clearance(&self, radius_lg: f32) -> f32 {
         self.corner_inset.max(radius_lg + 4.0)
@@ -238,7 +265,7 @@ pub struct HistoryWindowSettings {
 impl Default for HistoryWindowSettings {
     fn default() -> Self {
         Self {
-            width: 440.0,
+            width: 920.0,
             height: 680.0,
         }
     }
@@ -518,9 +545,53 @@ impl Default for ThemeSettings {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FocusMode {
+    #[default]
+    Daily,
+    Coding,
+    Focus,
+    Presentation,
+    Quiet,
+}
+
+impl FocusMode {
+    pub const ALL: [Self; 5] = [
+        Self::Daily,
+        Self::Coding,
+        Self::Focus,
+        Self::Presentation,
+        Self::Quiet,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Daily => "日常",
+            Self::Coding => "编程",
+            Self::Focus => "专注",
+            Self::Presentation => "演示",
+            Self::Quiet => "勿扰",
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourcePolicy {
+    #[default]
+    Normal,
+    Failures,
+    History,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
+    pub focus_mode: FocusMode,
+    pub source_policies: std::collections::BTreeMap<String, SourcePolicy>,
+    pub history_days: u32,
+    pub follow_pointer: bool,
+    pub check_updates: bool,
     /// `NC_SILENCED=1`：只记录历史，永不显示。运行时状态，不持久化。
     #[serde(skip)]
     pub silenced: bool,
@@ -545,6 +616,9 @@ pub struct Config {
     ///
     /// 只在 `http_bind` 不是回环地址时**必须**有；本机监听时可选（带了也生效）。
     pub http_token: Option<String>,
+    /// 环境变量覆盖监听地址或令牌时，保留原文件里的配对，避免把临时凭据写回。
+    #[serde(skip)]
+    pub file_http: Option<(String, Option<String>)>,
     /// `NC_SOCKET=0`。
     pub socket_enabled: bool,
     /// 系统通知中心镜像档位。
@@ -594,8 +668,14 @@ impl Default for Config {
             http_port: 4770,
             http_bind: "127.0.0.1".into(),
             http_token: None,
+            file_http: None,
             socket_enabled: true,
             system_notification_mode: SystemNotificationMode::Off,
+            focus_mode: FocusMode::Daily,
+            source_policies: Default::default(),
+            history_days: 0,
+            follow_pointer: false,
+            check_updates: false,
             history_limit: 50,
             toast: ToastSettings::default(),
             timing: TimingSettings::default(),
@@ -641,16 +721,20 @@ impl Config {
     pub fn load_with(path: &std::path::Path, env: &impl Fn(&str) -> Option<String>) -> Self {
         let mut config = Self::default();
         if !path.exists() {
-            config.toast.width = 356.;
-            config.toast.margin = 12.;
+            (config.toast.width, config.toast.margin) = config.toast.backend.mac_layout();
         } else {
             match std::fs::read(path) {
                 Ok(bytes) => {
                     match serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|raw| {
                         let legacy = raw.pointer("/toast/style").is_none();
+                        let no_size = raw.pointer("/toast/width").is_none()
+                            && raw.pointer("/toast/margin").is_none();
                         let mut loaded = serde_json::from_value::<Config>(raw)?;
                         if legacy {
                             loaded.toast.style = ToastStyle::Legacy;
+                        } else if no_size && loaded.toast.style == ToastStyle::MacOs {
+                            (loaded.toast.width, loaded.toast.margin) =
+                                loaded.toast.backend.mac_layout();
                         }
                         Ok(loaded)
                     }) {
@@ -686,6 +770,13 @@ impl Config {
         {
             self.http_port = port;
         }
+        if let Some(raw) = env("NC_TOAST_BACKEND") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "gpui" => self.toast.select_backend(ToastBackend::Gpui),
+                "appkit" => self.toast.select_backend(ToastBackend::AppKit),
+                _ => {}
+            }
+        }
         if let Some(raw) = env("NC_POSITION")
             && let Some(position) = ToastPosition::parse(&raw)
         {
@@ -701,13 +792,18 @@ impl Config {
         {
             self.dwell_seconds = dwell;
         }
-        if let Some(raw) = env("NC_HTTP_BIND") {
+        let bind = env("NC_HTTP_BIND");
+        let token = env("NC_HTTP_TOKEN");
+        if (bind.is_some() || token.is_some()) && self.file_http.is_none() {
+            self.file_http = Some((self.http_bind.clone(), self.http_token.clone()));
+        }
+        if let Some(raw) = bind {
             let bind = raw.trim().to_owned();
             if !bind.is_empty() {
                 self.http_bind = bind;
             }
         }
-        if let Some(raw) = env("NC_HTTP_TOKEN") {
+        if let Some(raw) = token {
             let token = raw.trim().to_owned();
             // 空串 = 显式清除：出事时用它把令牌拿掉。
             self.http_token = if token.is_empty() { None } else { Some(token) };
@@ -740,8 +836,14 @@ impl Config {
     /// 写到指定路径。原子写（tmp + rename）：崩溃不留半档。
     /// `silenced` 是运行时状态，`serde` 跳过它，永不落盘。
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        // 缩进写：这个文件是要给人手改的。
-        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        let bytes = if let Some(original) = &self.file_http {
+            let mut persisted = self.clone();
+            (persisted.http_bind, persisted.http_token) = original.clone();
+            serde_json::to_vec_pretty(&persisted)
+        } else {
+            serde_json::to_vec_pretty(self)
+        }
+        .map_err(std::io::Error::other)?;
         crate::atomic_file::write_atomic(path, &bytes)
     }
 
@@ -780,7 +882,7 @@ impl Config {
             finite_clamp_f64(timing.critical_snooze_seconds, 0.0, 86_400.0, 300.0);
 
         let mut history_window = self.history_window;
-        history_window.width = finite_clamp(history_window.width, 280.0, 1600.0, 440.0);
+        history_window.width = finite_clamp(history_window.width, 280.0, 1600.0, 920.0);
         history_window.height = finite_clamp(history_window.height, 240.0, 1600.0, 680.0);
 
         let mut theme = self.theme;
@@ -805,6 +907,7 @@ impl Config {
         Self {
             dwell_seconds: norm_timeout(Some(self.dwell_seconds)).unwrap_or(5.0),
             visible_card_limit: self.visible_card_limit.clamp(1, 10),
+            history_days: self.history_days.min(3650),
             history_limit: self.history_limit.clamp(1, 10_000),
             toast,
             timing,
@@ -1072,12 +1175,33 @@ mod tests {
     }
 
     #[test]
+    fn toast_backend_defaults_to_gpui_and_can_be_overridden() {
+        let mut config: Config = serde_json::from_str(r#"{"toast":{"width":356}}"#).unwrap();
+        assert_eq!(config.toast.backend, ToastBackend::Gpui);
+        config.apply_env_with(&|key| (key == "NC_TOAST_BACKEND").then(|| "AppKit".into()));
+        assert_eq!(config.toast.backend, ToastBackend::AppKit);
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["toast"]["backend"], "appkit");
+        config.apply_env_with(&|key| (key == "NC_TOAST_BACKEND").then(|| "other".into()));
+        assert_eq!(config.toast.backend, ToastBackend::AppKit);
+    }
+
+    #[test]
     fn old_files_preserve_custom_theme_and_new_files_start_with_mac_style() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let fresh = Config::load_with(&path, &|_| None);
         assert_eq!(fresh.toast.style, ToastStyle::MacOs);
         assert_eq!(fresh.toast.width, 356.);
+        let mut native = Config::load_with(&path, &|k| {
+            (k == "NC_TOAST_BACKEND").then(|| "appkit".into())
+        });
+        assert_eq!((native.toast.width, native.toast.margin), (343., 17.));
+        native.toast.select_backend(ToastBackend::Gpui);
+        assert_eq!(native.toast, fresh.toast);
+        native.toast.width = 411.;
+        native.toast.select_backend(ToastBackend::AppKit);
+        assert_eq!((native.toast.width, native.toast.margin), (411., 16.));
         std::fs::write(
             &path,
             r##"{"toast":{"width":404},"theme":{"colors":{"popover":"#110022"}}}"##,
@@ -1215,6 +1339,23 @@ mod tests {
         let loaded: Config = serde_json::from_slice(&bytes).unwrap();
         assert!(!loaded.silenced);
         assert_eq!(loaded.dwell_seconds, 12.0);
+    }
+
+    #[test]
+    fn temporary_listener_credentials_are_not_saved() {
+        let path = std::env::temp_dir().join(format!("nc-token-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, r#"{"httpToken":"original"}"#).unwrap();
+        let config = Config::load_with(&path, &|name| match name {
+            "NC_HTTP_BIND" => Some("0.0.0.0".into()),
+            "NC_HTTP_TOKEN" => Some("temporary".into()),
+            _ => None,
+        });
+        assert_eq!(config.http_token.as_deref(), Some("temporary"));
+        config.save_to(&path).unwrap();
+        let original = Config::load_with(&path, &|_| None);
+        assert_eq!(original.http_token.as_deref(), Some("original"));
+        assert_eq!(original.http_bind, "127.0.0.1");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -196,3 +196,22 @@ Host: evil.example.com
 Content-Type: application/json
 
 {"title": "应被 403 拒绝"}
+
+### 创建独立任务，先执行此请求
+# @name startTask
+POST http://{{host}}:{{port}}/v1/push
+Content-Type: application/json
+
+{"title":"构建中","source":"CI","group":"build","taskState":"running"}
+
+### 横幅离屏后也可更新同一个任务
+PATCH http://{{host}}:{{port}}/v1/tasks/{{startTask.response.body.$.taskId}}
+Content-Type: application/json
+
+{"island":{"text":"60%","progress":0.6}}
+
+### 完成后再发补丁会返回 updated=false
+PATCH http://{{host}}:{{port}}/v1/tasks/{{startTask.response.body.$.taskId}}
+Content-Type: application/json
+
+{"title":"构建完成","taskState":"succeeded"}

@@ -68,6 +68,7 @@ fn icon_button(id: impl Into<ElementId>, icon: IconName, label: &'static str) ->
 /// 搜 `ci` 会把正文里的 `circle` 也带出来；这里要的是「就是这个组」。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Facet {
+    Source(String),
     Group(String),
     Tag(String),
     Urgency(Urgency),
@@ -76,6 +77,7 @@ pub enum Facet {
 /// 条件的类别。同类条件之间是「或」，不同类之间是「与」。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FacetKind {
+    Source,
     Group,
     Tag,
     Urgency,
@@ -84,6 +86,7 @@ enum FacetKind {
 impl Facet {
     fn kind(&self) -> FacetKind {
         match self {
+            Facet::Source(_) => FacetKind::Source,
             Facet::Group(_) => FacetKind::Group,
             Facet::Tag(_) => FacetKind::Tag,
             Facet::Urgency(_) => FacetKind::Urgency,
@@ -92,6 +95,7 @@ impl Facet {
 
     fn matches(&self, item: &CardPayload) -> bool {
         match self {
+            Facet::Source(name) => item.source.as_ref() == Some(name),
             Facet::Group(group) => item.grouping_key() == Some(group.as_str()),
             Facet::Tag(tag) => item.tags.iter().any(|t| t == tag),
             Facet::Urgency(urgency) => item.urgency == *urgency,
@@ -100,6 +104,7 @@ impl Facet {
 
     fn label(&self) -> String {
         match self {
+            Facet::Source(name) => format!("来源 {name}"),
             Facet::Group(group) => format!("分组：{group}"),
             Facet::Tag(tag) => format!("#{tag}"),
             Facet::Urgency(urgency) => format!("紧急度：{}", urgency_label(*urgency)),
@@ -110,15 +115,20 @@ impl Facet {
 /// 同类「或」：选中 ci 和 mail，两个组的都算。跨类「与」：每一类里至少要
 /// 有一个条件命中。没有条件的类别直接放行。
 fn facets_match(item: &CardPayload, facets: &[Facet]) -> bool {
-    [FacetKind::Group, FacetKind::Tag, FacetKind::Urgency]
-        .into_iter()
-        .all(|kind| {
-            let mut of_kind = facets.iter().filter(|facet| facet.kind() == kind);
-            match of_kind.next() {
-                None => true,
-                Some(first) => first.matches(item) || of_kind.any(|facet| facet.matches(item)),
-            }
-        })
+    [
+        FacetKind::Source,
+        FacetKind::Group,
+        FacetKind::Tag,
+        FacetKind::Urgency,
+    ]
+    .into_iter()
+    .all(|kind| {
+        let mut of_kind = facets.iter().filter(|facet| facet.kind() == kind);
+        match of_kind.next() {
+            None => true,
+            Some(first) => first.matches(item) || of_kind.any(|facet| facet.matches(item)),
+        }
+    })
 }
 
 /// 标题、正文（去掉 Markdown 记号）、分组、标签。空白查询不过滤。
@@ -129,6 +139,10 @@ fn query_matches(item: &CardPayload, query: &str) -> bool {
     }
     let query = query.to_lowercase();
     let mut haystack = item.title.to_lowercase();
+    if let Some(source) = &item.source {
+        haystack.push(' ');
+        haystack.push_str(&source.to_lowercase());
+    }
     haystack.push(' ');
     haystack.push_str(&plain_text(&item.body_markdown).to_lowercase());
     if let Some(group) = item.grouping_key() {
@@ -145,21 +159,17 @@ fn query_matches(item: &CardPayload, query: &str) -> bool {
 /// 日志是旧的在前。列表置顶的最前、其余最新的在前，再套筛选和搜索。
 fn visible_history<'a>(
     items: &'a [CardPayload],
-    read: &HashSet<Uuid>,
-    filter: HistoryFilter,
+    mut include: impl FnMut(&CardPayload) -> bool,
     facets: &[Facet],
     query: &str,
 ) -> Vec<&'a CardPayload> {
     let mut pinned = Vec::new();
     let mut rest = Vec::new();
-    for item in items.iter().rev().filter(|item| {
-        let status_ok = match filter {
-            HistoryFilter::All | HistoryFilter::Pending | HistoryFilter::Failed => true,
-            HistoryFilter::Unread => !read.contains(&item.id),
-            HistoryFilter::Withheld => item.withheld,
-        };
-        status_ok && facets_match(item, facets) && query_matches(item, query)
-    }) {
+    for item in items
+        .iter()
+        .rev()
+        .filter(|item| facets_match(item, facets) && query_matches(item, query) && include(item))
+    {
         if item.pinned {
             pinned.push(item);
         } else {
@@ -171,13 +181,52 @@ fn visible_history<'a>(
 }
 
 /// 列表筛选。搜索与精确筛选是另外两层，同时生效。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HistoryFilter {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryFilter {
+    Running,
+    Completed,
+    Issues,
     All,
     Unread,
     Withheld,
     Pending,
     Failed,
+}
+
+const SPLIT_WIDTH: f32 = 760.;
+const FILTERS: [(&str, &str, HistoryFilter); 8] = [
+    ("filter-all", "全部", HistoryFilter::All),
+    ("filter-pending", "待处理", HistoryFilter::Pending),
+    ("filter-running", "进行中", HistoryFilter::Running),
+    ("filter-issues", "任务异常", HistoryFilter::Issues),
+    ("filter-finished", "已结束", HistoryFilter::Completed),
+    ("filter-failed", "未送达", HistoryFilter::Failed),
+    ("filter-unread", "未读", HistoryFilter::Unread),
+    ("filter-withheld", "未上屏", HistoryFilter::Withheld),
+];
+
+impl HistoryFilter {
+    pub(crate) fn matches(self, item: &CardPayload, center: &NotificationCenter) -> bool {
+        match self {
+            Self::Running => item.task_state == Some(crate::model::TaskState::Running),
+            Self::Completed => item.task_state.is_some_and(|state| !state.active()),
+            Self::Issues => matches!(
+                item.task_state,
+                Some(crate::model::TaskState::Failed | crate::model::TaskState::Interrupted)
+            ),
+            Self::All => true,
+            Self::Unread => !center.read_ids().contains(&item.id),
+            Self::Withheld => item.withheld,
+            Self::Pending => item
+                .actions
+                .iter()
+                .any(|action| action.kind.is_decision() && center.action_available(item, action)),
+            Self::Failed => matches!(
+                item.resolution.as_ref().map(|r| &r.delivery),
+                Some(DeliveryState::Failed { .. })
+            ),
+        }
+    }
 }
 
 pub struct HistoryView {
@@ -192,8 +241,9 @@ pub struct HistoryView {
     known_ids: HashSet<Uuid>,
     pending_arrivals: HashSet<Uuid>,
     rendered_ids: Vec<Uuid>,
+    split_open: bool,
     /// 展开全文的行。
-    expanded: HashSet<Uuid>,
+    expanded: Option<Uuid>,
     /// 第一次点「清除」只进入确认，再点才清空。
     clear_armed: bool,
     /// 可见列表里的下标，0 是列表的第一行。勾选是另一套，不跟光标走。
@@ -221,7 +271,7 @@ impl HistoryView {
             let cursor_id = this.rendered_ids.get(this.cursor).copied();
             if this.list_scroll.logical_scroll_top().item_ix > 0
                 || this.list_scroll.logical_scroll_top().offset_in_item > px(2.)
-                || !this.expanded.is_empty()
+                || this.expanded.is_some()
                 || this.selecting
             {
                 this.pending_arrivals
@@ -231,7 +281,7 @@ impl HistoryView {
             this.pending_arrivals
                 .retain(|id| this.known_ids.contains(id));
             this.selected.retain(|id| this.known_ids.contains(id));
-            this.expanded.retain(|id| this.known_ids.contains(id));
+            this.expanded = this.expanded.filter(|id| this.known_ids.contains(id));
             if this.known_ids.is_empty() {
                 this.clear_armed = false;
             }
@@ -251,6 +301,7 @@ impl HistoryView {
             if matches!(event, InputEvent::Change) {
                 this.selected.clear();
                 this.pending_arrivals.clear();
+                this.expanded = None;
                 this.cursor = 0;
                 this.list_scroll.scroll_to(ListOffset::default());
                 cx.notify();
@@ -283,7 +334,8 @@ impl HistoryView {
             known_ids,
             pending_arrivals: HashSet::new(),
             rendered_ids: Vec::new(),
-            expanded: HashSet::new(),
+            split_open: true,
+            expanded: None,
             clear_armed: false,
             cursor: 0,
             list_focus,
@@ -316,8 +368,8 @@ impl HistoryView {
         if let Some(index) = self.visible_now(cx).iter().position(|item| item.id == id) {
             self.selecting = false;
             self.selected.clear();
-            self.expanded.clear();
-            self.expanded.insert(id);
+            self.expanded = Some(id);
+            self.split_open = true;
             self.set_cursor(index, cx);
             window.focus(&self.list_focus, cx);
         }
@@ -328,7 +380,8 @@ impl HistoryView {
         self.search_scope = None;
         self.filter = HistoryFilter::All;
         self.facets.clear();
-        self.expanded.clear();
+        self.expanded = None;
+        self.split_open = true;
         self.selected.clear();
         self.selecting = false;
         self.pending_arrivals.clear();
@@ -361,13 +414,14 @@ impl HistoryView {
             .update(cx, |center, cx| center.handle_command(command, cx));
     }
 
-    fn set_filter(&mut self, filter: HistoryFilter, cx: &mut Context<Self>) {
-        if self.filter == filter {
+    pub(crate) fn set_filter(&mut self, filter: HistoryFilter, cx: &mut Context<Self>) {
+        if self.filter == filter && self.pending_arrivals.is_empty() {
             return;
         }
         self.filter = filter;
         self.selected.clear();
         self.pending_arrivals.clear();
+        self.expanded = None;
         self.cursor = 0;
         self.list_scroll.scroll_to(ListOffset::default());
         cx.notify();
@@ -382,34 +436,36 @@ impl HistoryView {
         } else {
             self.facets.push(facet);
         }
+        self.expanded = None;
         self.cursor = 0;
         self.list_scroll.scroll_to(ListOffset::default());
         cx.notify();
     }
 
     fn visible_now<'a>(&self, cx: &'a App) -> Vec<&'a CardPayload> {
-        let query = self.query.read(cx).value().to_string();
+        self.filtered_rows(cx, None)
+    }
+
+    fn filtered_rows<'a>(
+        &self,
+        cx: &'a App,
+        mut counts: Option<&mut [usize; FILTERS.len()]>,
+    ) -> Vec<&'a CardPayload> {
+        let query = self.query.read(cx).value();
         let center = self.center.read(cx);
         visible_history(
             center.history(),
-            center.read_ids(),
-            self.filter,
+            |item| {
+                if let Some(counts) = counts.as_deref_mut() {
+                    for (count, (_, _, filter)) in counts.iter_mut().zip(FILTERS) {
+                        *count += usize::from(filter.matches(item, center));
+                    }
+                }
+                !self.pending_arrivals.contains(&item.id) && self.filter.matches(item, center)
+            },
             &self.facets,
             &query,
         )
-        .into_iter()
-        .filter(|item| !self.pending_arrivals.contains(&item.id))
-        .filter(|item| match self.filter {
-            HistoryFilter::Pending => item
-                .actions
-                .iter()
-                .any(|action| action.kind.is_decision() && center.action_available(item, action)),
-            HistoryFilter::Failed => item.resolution.as_ref().is_some_and(|resolution| {
-                matches!(resolution.delivery, DeliveryState::Failed { .. })
-            }),
-            _ => true,
-        })
-        .collect()
     }
 
     fn clamp_cursor(&mut self, len: usize) {
@@ -426,12 +482,15 @@ impl HistoryView {
         cx.notify();
     }
 
-    fn toggle_expanded(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let was_open = self.expanded.contains(&id);
-        self.expanded.clear();
-        if !was_open {
-            self.expanded.insert(id);
-        }
+    fn toggle_expanded(&mut self, id: Uuid, index: usize, window: &Window, cx: &mut Context<Self>) {
+        let open = if window.viewport_size().width >= px(SPLIT_WIDTH) {
+            self.split_open && self.cursor == index
+        } else {
+            self.expanded == Some(id)
+        };
+        self.cursor = index;
+        self.expanded = (!open).then_some(id);
+        self.split_open = !open;
         cx.notify();
     }
 
@@ -462,8 +521,11 @@ impl HistoryView {
                 window.focus(&self.list_focus, cx);
             } else if self.query.focus_handle(cx).is_focused(window) {
                 window.focus(&self.list_focus, cx);
-            } else if !self.expanded.is_empty() {
-                self.expanded.clear();
+            } else if self.expanded.is_some()
+                || (self.split_open && window.viewport_size().width >= px(SPLIT_WIDTH))
+            {
+                self.split_open = false;
+                self.expanded = None;
             } else {
                 return;
             }
@@ -491,26 +553,19 @@ impl HistoryView {
             .get(self.cursor)
             .map(|item| (item.id, item.click_url.is_none()));
         match key {
-            "up" => {
-                cx.stop_propagation();
-                self.set_cursor(self.cursor.saturating_sub(1), cx);
-            }
-            "down" => {
-                cx.stop_propagation();
-                let next = if len == 0 {
-                    0
-                } else {
-                    (self.cursor + 1).min(len - 1)
+            "up" | "down" | "home" | "end" => {
+                let last = len.saturating_sub(1);
+                let next = match key {
+                    "up" => self.cursor.saturating_sub(1),
+                    "down" => (self.cursor + 1).min(last),
+                    "home" => 0,
+                    _ => last,
                 };
+                if window.viewport_size().width >= px(SPLIT_WIDTH) && self.split_open {
+                    self.expanded = visible.get(next).map(|item| item.id);
+                }
+                cx.stop_propagation();
                 self.set_cursor(next, cx);
-            }
-            "home" => {
-                cx.stop_propagation();
-                self.set_cursor(0, cx);
-            }
-            "end" => {
-                cx.stop_propagation();
-                self.set_cursor(len.saturating_sub(1), cx);
             }
             // 回车点当前行、空格展开或收起当前行。两个键都只在列表自己持有
             // 焦点时才算数：焦点在某个按钮上时，它们属于那个按钮。
@@ -520,7 +575,7 @@ impl HistoryView {
                 };
                 cx.stop_propagation();
                 if key == "space" || no_url {
-                    self.toggle_expanded(id, cx);
+                    self.toggle_expanded(id, self.cursor, window, cx);
                 } else {
                     self.send(cx, Command::Tap(id));
                 }
@@ -578,6 +633,7 @@ impl HistoryView {
                         self.query.read(cx).value().to_string(),
                     ));
                     self.filter = HistoryFilter::All;
+                    self.expanded = None;
                     self.selected.clear();
                     self.set_cursor(0, cx);
                 }
@@ -615,11 +671,15 @@ impl HistoryView {
     fn filter_button(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: String,
         filter: HistoryFilter,
         cx: &mut Context<Self>,
     ) -> Button {
-        let button = Button::new(id).small().label(label).px_2();
+        let button = Button::new(id)
+            .small()
+            .label(label)
+            .px_2()
+            .selected(self.filter == filter);
         let button = if self.filter == filter {
             button.primary()
         } else {
@@ -628,12 +688,19 @@ impl HistoryView {
         button.on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
     }
 
-    fn toolbar(&self, visible: &[Uuid], total: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toolbar(
+        &self,
+        visible: &[Uuid],
+        total: usize,
+        counts: [usize; FILTERS.len()],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let muted_foreground = theme.muted_foreground;
         let muted = theme.muted;
         let radius = theme.radius;
-        let undo_available = self.center.read(cx).undo_available();
+        let center = self.center.read(cx);
+        let undo_available = center.undo_available();
         // 行内按钮要回调到这个视图：筛选条和撤销条都从这里拿句柄。
         let view = cx.entity();
         let visible_ids = visible.to_vec();
@@ -684,31 +751,13 @@ impl HistoryView {
                             .rounded(radius)
                             .bg(muted)
                             .p_0p5()
-                            .child(self.filter_button("filter-all", "全部", HistoryFilter::All, cx))
-                            .child(self.filter_button(
-                                "filter-unread",
-                                "未读",
-                                HistoryFilter::Unread,
-                                cx,
-                            ))
-                            .child(self.filter_button(
-                                "filter-withheld",
-                                "未上屏",
-                                HistoryFilter::Withheld,
-                                cx,
-                            )),
-                    )
-                    .when(
-                        matches!(self.filter, HistoryFilter::Pending | HistoryFilter::Failed),
-                        |this| {
-                            this.child(div().text_xs().text_color(theme.primary).child(
-                                if self.filter == HistoryFilter::Pending {
-                                    "待处理"
-                                } else {
-                                    "未送达"
+                            .max_w_full()
+                            .flex_wrap()
+                            .children(FILTERS.into_iter().zip(counts).map(
+                                |((id, label, filter), count)| {
+                                    self.filter_button(id, format!("{label} {count}"), filter, cx)
                                 },
-                            ))
-                        },
+                            )),
                     )
                     .child(div().flex_1())
                     .child({
@@ -723,26 +772,9 @@ impl HistoryView {
                         Button::new("filter-sources")
                             .xsmall()
                             .ghost()
-                            .label("筛选")
+                            .label("分组")
+                            .disabled(groups.is_empty())
                             .dropdown_menu(move |menu, _, _| {
-                                let menu = [
-                                    ("待处理", HistoryFilter::Pending),
-                                    ("未送达", HistoryFilter::Failed),
-                                ]
-                                .into_iter()
-                                .fold(
-                                    menu,
-                                    |menu, (label, filter)| {
-                                        let view = view.clone();
-                                        menu.item(PopupMenuItem::new(label).on_click(
-                                            move |_, _, cx| {
-                                                view.update(cx, |view, cx| {
-                                                    view.set_filter(filter, cx)
-                                                });
-                                            },
-                                        ))
-                                    },
-                                );
                                 groups.iter().fold(menu, |menu, group| {
                                     let view = view.clone();
                                     let key = group.clone();
@@ -943,7 +975,7 @@ impl HistoryView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_sm().font_semibold().child("通知中心"))
+                    .child(div().text_size(px(17.)).font_semibold().child("通知中心"))
                     .when(total > 0, |this| {
                         this.child(div().text_xs().text_color(theme.muted_foreground).child(
                             if unread == 0 {
@@ -1073,11 +1105,13 @@ impl HistoryView {
         } else {
             (
                 IconName::Search,
-                if self.filter == HistoryFilter::Unread
-                    && self.facets.is_empty()
-                    && self.query.read(cx).value().is_empty()
-                {
-                    "已全部读完"
+                if self.facets.is_empty() && self.query.read(cx).value().is_empty() {
+                    match self.filter {
+                        HistoryFilter::Unread => "已全部读完",
+                        HistoryFilter::Pending => "暂无待处理请求",
+                        HistoryFilter::Failed => "没有未送达的决定",
+                        _ => "没有匹配的通知",
+                    }
                 } else {
                     "没有匹配的通知"
                 },
@@ -1127,9 +1161,23 @@ impl Render for HistoryView {
             let live_ids: HashSet<Uuid> = center.live().iter().map(|c| c.item.id).collect();
             (total, read, live_ids)
         };
-        let visible = self.visible_now(cx);
+        let mut counts = [0; FILTERS.len()];
+        let visible = self.filtered_rows(cx, Some(&mut counts));
         self.clamp_cursor(visible.len());
         let ids: Vec<_> = visible.iter().map(|item| item.id).collect();
+        let wide = window.viewport_size().width >= px(SPLIT_WIDTH);
+        // 置顶改变排序后，详情和键盘操作仍应指向原通知。
+        if wide && self.split_open && !self.selecting && ids != self.rendered_ids {
+            if let Some(index) = self
+                .expanded
+                .and_then(|id| ids.iter().position(|x| *x == id))
+            {
+                self.cursor = index;
+                self.reveal_cursor = true;
+            } else {
+                self.expanded = None;
+            }
+        }
         if ids != self.rendered_ids {
             let anchor = self.list_scroll.logical_scroll_top();
             self.list_scroll
@@ -1161,17 +1209,11 @@ impl Render for HistoryView {
         let now = now_epoch();
         let view = cx.entity();
         let theme = cx.theme().clone();
-        let wide = window.viewport_size().width >= px(760.);
-        let detail = wide
-            .then(|| {
-                visible
-                    .iter()
-                    .enumerate()
-                    .find(|(_, item)| self.expanded.contains(&item.id))
-                    .map(|(i, item)| (i, (*item).clone()))
-            })
-            .flatten();
-
+        let detail = visible
+            .get(self.cursor)
+            .filter(|_| wide && self.split_open && !self.selecting)
+            .map(|item| (self.cursor, (*item).clone()));
+        let detail_id = detail.as_ref().map(|(_, item)| item.id);
         let list = if visible.is_empty() {
             self.empty_state(total == 0, cx).into_any_element()
         } else {
@@ -1235,9 +1277,9 @@ impl Render for HistoryView {
                                 selected: state.selected.contains(&item.id),
                                 selecting: state.selecting,
                                 index,
-                                expanded: !wide && state.expanded.contains(&item.id),
+                                expanded: !wide && state.expanded == Some(item.id),
                                 detail_pane: false,
-                                detail_open: wide && state.expanded.contains(&item.id),
+                                detail_open: detail_id == Some(item.id),
                                 current: index == state.cursor,
                                 now,
                                 center: state.center.clone(),
@@ -1276,7 +1318,7 @@ impl Render for HistoryView {
                 this.child(self.clear_confirmation(cx))
             })
             .when(total > 0 || self.center.read(cx).undo_available(), |this| {
-                this.child(self.toolbar(&self.rendered_ids, total, cx))
+                this.child(self.toolbar(&self.rendered_ids, total, counts, cx))
             })
             .child(Separator::horizontal())
             .when(!self.pending_arrivals.is_empty(), |this| {
@@ -1298,18 +1340,25 @@ impl Render for HistoryView {
                     .flex_1()
                     .min_h_0()
                     .size_full()
-                    .child(v_flex().flex_1().min_w_0().h_full().child(list))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(theme.muted.opacity(0.45))
+                            .child(list),
+                    )
                     .when_some(detail, |this, (index, item)| {
                         this.child(
                             v_flex()
                                 .id(SharedString::from(format!("history-detail-{}", item.id)))
-                                .w(relative(0.48))
+                                .w(relative(0.57))
                                 .h_full()
                                 .flex_shrink_0()
                                 .overflow_y_scroll()
                                 .border_l_1()
                                 .border_color(theme.border)
-                                .p_3()
+                                .p_4()
                                 .child(HistoryRow {
                                     item: item.clone(),
                                     read: read.contains(&item.id),
@@ -1376,7 +1425,7 @@ fn expanded_body(item: &CardPayload, cx: &App) -> AnyElement {
                     .into_any_element(),
                 BodyBlock::Text(lines) => div()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .text_color(theme.foreground)
                     .child(lines.join("\n"))
                     .into_any_element(),
             }
@@ -1402,7 +1451,7 @@ struct HistoryRow {
 }
 
 impl RenderOnce for HistoryRow {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let id = self.item.id;
         let comment = (!self.detail_open)
@@ -1417,35 +1466,51 @@ impl RenderOnce for HistoryRow {
             .any(|action| center.action_available(&self.item, action));
 
         let view = self.view.clone();
+        let status = match self.item.resolution.as_ref().map(|r| &r.delivery) {
+            Some(DeliveryState::Failed { .. }) => {
+                Some(("未送达", IconName::TriangleAlert, theme.warning))
+            }
+            Some(DeliveryState::Pending) => Some(("发送中", IconName::RotateCcw, theme.info)),
+            Some(DeliveryState::Done) => Some(("已完成", IconName::CircleCheck, theme.success)),
+            None if HistoryFilter::Pending.matches(&self.item, center) => {
+                Some(("待处理", IconName::Inbox, theme.info))
+            }
+            None => self.item.task_state.map(|state| {
+                let (icon, color) = match state {
+                    crate::model::TaskState::Running => (IconName::RotateCcw, theme.info),
+                    crate::model::TaskState::Succeeded => (IconName::CircleCheck, theme.success),
+                    crate::model::TaskState::Cancelled => (IconName::Inbox, theme.muted_foreground),
+                    _ => (IconName::TriangleAlert, theme.warning),
+                };
+                (state.label(), icon, color)
+            }),
+        };
+        let show_tile =
+            !self.detail_pane && !self.selecting && window.viewport_size().width >= px(SPLIT_WIDTH);
         let row_view = view.clone();
         let index = self.index;
         let selecting = self.selecting;
         let selected = self.selected;
         let current = self.current;
         h_flex()
-            .id(ElementId::Uuid(id))
+            .id(if self.detail_pane {
+                ElementId::Name(format!("history-content-{id}").into())
+            } else {
+                ElementId::Uuid(id)
+            })
             .test_support()
             .w_full()
             .items_start()
             .gap_2()
-            .p_2()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(if current {
-                theme.primary.opacity(0.5)
-            } else {
-                theme.border.opacity(0.4)
+            .p_3()
+            .rounded(px(12.))
+            .when(selected || current || self.detail_open, |this| {
+                this.bg(theme.info.opacity(0.13))
             })
-            .bg(if selected {
-                theme.primary.opacity(0.12)
-            } else if self.expanded {
-                theme.muted.opacity(0.5)
-            } else {
-                theme.background
-            })
-            .when(!selected, |this| {
-                this.hover(|this| this.bg(theme.accent.opacity(0.35)))
-            })
+            .when(
+                !selected && !current && !self.detail_open && !self.detail_pane,
+                |this| this.hover(|this| this.bg(theme.accent.opacity(0.55))),
+            )
             .cursor_pointer()
             .when(current, |this| {
                 this.child(
@@ -1456,7 +1521,7 @@ impl RenderOnce for HistoryRow {
                         .bottom_2()
                         .w(px(2.))
                         .rounded_full()
-                        .bg(theme.primary)
+                        .bg(theme.info)
                         .id(SharedString::from(format!("history-cursor-{id}")))
                         .test_support(),
                 )
@@ -1464,17 +1529,40 @@ impl RenderOnce for HistoryRow {
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 row_view.update(cx, |view, cx| {
-                    view.cursor = index;
                     window.focus(&view.list_focus, cx);
                     if selecting {
+                        view.cursor = index;
                         if !view.selected.remove(&id) {
                             view.selected.insert(id);
                         }
                         cx.notify();
                     } else {
-                        view.toggle_expanded(id, cx);
+                        if window.viewport_size().width >= px(SPLIT_WIDTH) {
+                            view.cursor = index;
+                            view.expanded = Some(id);
+                            view.split_open = true;
+                            cx.notify();
+                        } else {
+                            view.toggle_expanded(id, index, window, cx);
+                        }
                     }
                 });
+            })
+            .when(show_tile, |this| {
+                let (_, icon, color) = status.unwrap_or_else(|| match self.item.urgency {
+                    Urgency::Critical => ("", IconName::TriangleAlert, theme.danger),
+                    _ => ("", IconName::Bell, theme.info),
+                });
+                this.child(
+                    h_flex()
+                        .size(px(34.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(10.))
+                        .bg(color.opacity(0.12))
+                        .child(Icon::new(icon).text_color(color)),
+                )
             })
             .when(selecting, |this| {
                 this.child(
@@ -1500,6 +1588,37 @@ impl RenderOnce for HistoryRow {
                     .flex_1()
                     .min_w_0()
                     .gap_1()
+                    .when(self.detail_pane, |this| this.gap_3())
+                    .when_some(status, |this, (label, icon, color)| {
+                        this.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .flex_wrap()
+                                .text_xs()
+                                .font_medium()
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded_full()
+                                        .px_2()
+                                        .py_0p5()
+                                        .bg(color.opacity(0.13))
+                                        .when(!show_tile, |this| {
+                                            this.child(Icon::new(icon).xsmall().text_color(color))
+                                        })
+                                        .child(label),
+                                )
+                                .when(self.expanded && center.has_waiters(id), |this| {
+                                    this.child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(center.wait_label(id, cx)),
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         h_flex()
                             .w_full()
@@ -1511,8 +1630,12 @@ impl RenderOnce for HistoryRow {
                                     .min_w_0()
                                     .text_sm()
                                     .font_medium()
+                                    .when(self.expanded, |this| {
+                                        this.text_size(px(if self.detail_pane { 21. } else { 17. }))
+                                            .font_semibold()
+                                    })
                                     .when(!self.read, |this| this.font_semibold())
-                                    .line_clamp(2)
+                                    .when(!self.expanded, |this| this.line_clamp(2))
                                     .child(self.item.title.clone()),
                             )
                             .child(
@@ -1523,9 +1646,7 @@ impl RenderOnce for HistoryRow {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .when(!self.read, |this| {
-                                        this.child(
-                                            div().size_1p5().rounded_full().bg(theme.primary),
-                                        )
+                                        this.child(div().size_1p5().rounded_full().bg(theme.info))
                                     })
                                     .child(format_timestamp(self.item.timestamp, self.now)),
                             ),
@@ -1544,7 +1665,10 @@ impl RenderOnce for HistoryRow {
                         }
                     })
                     .when_some(
-                        self.item.island.clone().filter(|_| self.expanded),
+                        self.item
+                            .island
+                            .clone()
+                            .filter(|_| self.expanded || self.item.task_state.is_some()),
                         |this, island| this.child(island_view(&island, theme)),
                     )
                     .when(!self.detail_open && !self.item.tags.is_empty(), |this| {
@@ -1570,20 +1694,35 @@ impl RenderOnce for HistoryRow {
                         self.expanded && !self.selecting && has_actions && comment.is_none(),
                         |this| this.child(self.actions_row(cx)),
                     )
-                    .when(
-                        self.item.resolution.is_none()
-                            && self.item.actions.iter().any(|action| {
-                                action.kind.is_decision()
-                                    && center.action_available(&self.item, action)
-                            }),
-                        |this| {
-                            this.child(div().text_xs().text_color(theme.primary).child("待处理"))
-                        },
-                    )
                     .when_some(
-                        self.item.resolution.as_ref().filter(|_| !self.detail_open),
+                        self.item.resolution.as_ref().filter(|_| self.expanded),
                         |this, resolution| this.child(self.resolution_line(resolution, cx)),
                     )
+                    .when(self.expanded && self.item.task_state.is_some(), |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!("copy-task-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .label("复制任务 ID")
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()))
+                                }),
+                        )
+                    })
+                    .when_some(self.item.remind_at, |this, at| {
+                        let actor = self.center.clone();
+                        this.child(
+                            Button::new(SharedString::from(format!("cancel-reminder-{id}")))
+                                .xsmall()
+                                .ghost()
+                                .label(format!("{} 提醒 · 取消", crate::timefmt::format_clock(at)))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    actor.update(cx, |c, cx| c.remind(id, None, cx));
+                                }),
+                        )
+                    })
                     .when_some(comment, |this, input: Entity<InputState>| {
                         this.child(CommentEntry {
                             card: id,
@@ -1597,6 +1736,19 @@ impl RenderOnce for HistoryRow {
                             .w_full()
                             .items_center()
                             .gap_2()
+                            .when(self.detail_open, |this| {
+                                this.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(
+                                            self.item.grouping_key().unwrap_or_default().to_owned(),
+                                        ),
+                                )
+                            })
                             .when(!self.detail_open, |this| this.child(self.meta_line(cx)))
                             .child(self.row_actions()),
                     ),
@@ -1629,6 +1781,23 @@ impl HistoryRow {
             .items_center()
             .text_xs()
             .text_color(theme.muted_foreground)
+            .when_some(self.item.source.clone(), |line, source| {
+                let view = self.view.clone();
+                line.child(
+                    Button::new(SharedString::from(format!("source-{id}")))
+                        .xsmall()
+                        .ghost()
+                        .label(source.clone())
+                        .tooltip("只看此来源")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view.update(cx, |view, cx| {
+                                view.toggle_facet(Facet::Source(source.clone()), cx)
+                            });
+                        }),
+                )
+            })
+            .when(self.item.sensitive, |this| this.child("仅本次会话"))
             .when(self.item.pinned, |this| {
                 this.child(
                     h_flex()
@@ -1778,12 +1947,11 @@ impl HistoryRow {
                         .xsmall()
                         .primary()
                         .icon(IconName::RotateCcw)
-                        .label("重试")
-                        .on_click(move |_, _, cx| {
+                        .label("重试送达")
+                        .tooltip("沿用原决定、选项和批注重新发送")
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            center.update(cx, |center, cx| {
-                                center.handle_command(Command::RetryAction(id), cx)
-                            });
+                            center.update(cx, |center, cx| center.request_retry(id, window, cx));
                         }),
                 )
             })
@@ -1795,6 +1963,7 @@ impl HistoryRow {
         let id = self.item.id;
 
         let view = self.view.clone();
+        let index = self.index;
         let expanded = self.expanded || self.detail_open;
         let view_pin = self.view.clone();
         let pinned = self.item.pinned;
@@ -1812,9 +1981,9 @@ impl HistoryRow {
                         if expanded { "收起" } else { "展开全文" },
                     )
                     .xsmall()
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        view.update(cx, |view, cx| view.toggle_expanded(id, cx));
+                        view.update(cx, |view, cx| view.toggle_expanded(id, index, window, cx));
                     }),
                 )
             })
@@ -1853,6 +2022,8 @@ impl HistoryRow {
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         view_pin.update(cx, |view, cx| {
+                            view.expanded = Some(id);
+                            view.cursor = index;
                             view.send(cx, Command::SetPinned(vec![id], !pinned))
                         });
                     }),
@@ -1914,7 +2085,7 @@ impl HistoryRow {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{Facet, HistoryFilter, facets_match, replacement_label, visible_history};
+    use super::{Facet, facets_match, replacement_label, visible_history};
     use crate::model::CardPayload;
 
     #[test]
@@ -1938,30 +2109,30 @@ mod tests {
         let read = HashSet::from([older.id]);
         let none: Vec<Facet> = Vec::new();
 
-        let all = visible_history(&items, &read, HistoryFilter::All, &none, "  ");
+        let all = visible_history(&items, |_| true, &none, "  ");
         assert_eq!(all[0].id, newer.id, "最新的在前");
         assert_eq!(all[1].id, older.id);
 
-        let unread = visible_history(&items, &read, HistoryFilter::Unread, &none, "");
+        let unread = visible_history(&items, |item| !read.contains(&item.id), &none, "");
         assert_eq!(unread.len(), 1);
         assert_eq!(unread[0].id, newer.id);
 
-        let withheld = visible_history(&items, &read, HistoryFilter::Withheld, &none, "");
+        let withheld = visible_history(&items, |item| item.withheld, &none, "");
         assert_eq!(withheld.len(), 1);
         assert_eq!(withheld[0].id, newer.id);
 
-        let by_body = visible_history(&items, &HashSet::new(), HistoryFilter::All, &none, "红了");
+        let by_body = visible_history(&items, |_| true, &none, "红了");
         assert_eq!(by_body.len(), 1);
         assert_eq!(by_body[0].id, older.id, "搜的是去掉记号的正文");
 
-        let by_group = visible_history(&items, &HashSet::new(), HistoryFilter::All, &none, "CI");
+        let by_group = visible_history(&items, |_| true, &none, "CI");
         assert_eq!(by_group.len(), 1);
         assert_eq!(by_group[0].id, older.id);
 
-        let by_tag = visible_history(&items, &HashSet::new(), HistoryFilter::All, &none, "inbox");
+        let by_tag = visible_history(&items, |_| true, &none, "inbox");
         assert_eq!(by_tag.len(), 1);
 
-        let missed = visible_history(&items, &read, HistoryFilter::Unread, &none, "构建");
+        let missed = visible_history(&items, |item| !read.contains(&item.id), &none, "构建");
         assert!(missed.is_empty(), "未读筛选和搜索同时生效");
     }
 
@@ -2013,7 +2184,7 @@ mod tests {
         newer.timestamp = 300.0;
         let items = vec![older, middle, newer];
 
-        let rows = visible_history(&items, &HashSet::new(), HistoryFilter::All, &[], "");
+        let rows = visible_history(&items, |_| true, &[], "");
         let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
         assert_eq!(
             titles,

@@ -8,6 +8,7 @@
 pub mod ack_store;
 pub mod api;
 pub mod app;
+mod appkit_toast;
 pub mod atomic_file;
 pub mod card;
 pub mod center;
@@ -27,6 +28,7 @@ pub mod script;
 pub mod settings_view;
 pub mod timefmt;
 pub mod toast;
+mod trace;
 pub mod tray;
 pub mod url_ingress;
 pub mod validator;

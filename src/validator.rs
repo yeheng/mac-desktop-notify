@@ -215,6 +215,9 @@ fn norm_island(raw: Option<Value>) -> Option<StatusLine> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Push {
+    source: Option<String>,
+    task_state: Option<crate::model::TaskState>,
+    sensitive: Option<bool>,
     title: Option<String>,
     body: Option<String>,
     urgency: Option<String>,
@@ -318,7 +321,14 @@ pub fn validate(body: &[u8]) -> Result<CardPayload, (u16, Value)> {
         Some(Some(markdown)) => markdown,
         _ => push.body.unwrap_or_default(),
     };
+    if push.task_state == Some(crate::model::TaskState::Interrupted) {
+        return Err(error(400, "interrupted 仅用于本机恢复", Some("taskState")));
+    }
     Ok(CardPayload {
+        source: norm_group(push.source.as_deref()),
+        task_state: push.task_state,
+        sensitive: push.sensitive.unwrap_or(false),
+        remind_at: None,
         id: Uuid::new_v4(),
         title,
         body_markdown: norm_body(&body),
@@ -345,6 +355,7 @@ pub fn validate(body: &[u8]) -> Result<CardPayload, (u16, Value)> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LivePatchDto {
+    task_state: Option<crate::model::TaskState>,
     title: Option<String>,
     body: Option<String>,
     island: Option<Value>,
@@ -375,6 +386,13 @@ fn validate_patch_inner(body: &[u8]) -> Result<(LivePatch, Vec<String>), (u16, V
     }
     let mut patch = LivePatch::default();
     let mut keys: Vec<String> = Vec::new();
+    if let Some(state) = dto.task_state {
+        if state == crate::model::TaskState::Interrupted {
+            return Err(error(400, "interrupted 仅用于本机恢复", Some("taskState")));
+        }
+        patch.task_state = Some(state);
+        keys.push("taskState".into());
+    }
     if let Some(title) = dto.title {
         let title = norm_title(&title);
         if title.is_empty() {

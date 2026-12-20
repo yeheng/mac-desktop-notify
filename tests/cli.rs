@@ -26,6 +26,15 @@ impl ApiBridge for FakeBridge {
         Some(PushOutcome::Displayed)
     }
 
+    fn update_task(&self, id: uuid::Uuid, patch: gpui_nc::model::LivePatch) -> Option<bool> {
+        let mut pushed = self.pushed.lock().unwrap();
+        let Some(item) = pushed.iter_mut().find(|item| item.id == id) else {
+            return Some(false);
+        };
+        patch.apply(item);
+        Some(true)
+    }
+
     fn send(&self, command: gpui_nc::center::Command) {
         // Command 没有 Debug：只记它是不是「静默类」的命令，够断言就行。
         let label = match command {
@@ -154,6 +163,21 @@ fn push_accepts_a_raw_json_body() {
 }
 
 #[test]
+fn raw_json_cannot_override_the_privacy_flag() {
+    let server = server();
+    let output = server.mdn(&[
+        "push",
+        "--sensitive",
+        "--json",
+        r#"{"title":"私密","sensitive":false}"#,
+    ]);
+    assert!(output.status.success());
+    assert!(server.bridge.pushed.lock().unwrap()[0].sensitive);
+    let bad = server.mdn(&["ask", "--json", "[]"]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
 fn missing_title_is_a_usage_error() {
     let server = server();
     let output = server.mdn(&["push", "--body", "没有标题"]);
@@ -258,6 +282,33 @@ fn an_option_pointing_at_no_action_is_a_usage_error() {
 }
 
 #[test]
+fn task_update_uses_the_id_returned_by_push() {
+    let server = server();
+    let push = server.mdn(&[
+        "push",
+        "--title",
+        "CI",
+        "--source",
+        "Terminal",
+        "--task-state",
+        "running",
+    ]);
+    assert!(push.status.success());
+    let result = stdout_json(&push);
+    assert_eq!(result["taskId"], result["id"]);
+    let id = result["id"].as_str().unwrap();
+    let patch = server.mdn(&["update", id, "--json", r#"{"taskState":"succeeded"}"#]);
+    assert!(patch.status.success());
+    assert_eq!(stdout_json(&patch)["updated"], true);
+    let items = server.bridge.pushed.lock().unwrap();
+    assert_eq!(items[0].source.as_deref(), Some("Terminal"));
+    assert_eq!(
+        items[0].task_state,
+        Some(gpui_nc::model::TaskState::Succeeded)
+    );
+}
+
+#[test]
 fn wrap_returns_the_command_exit_code_and_reports_failure() {
     let server = server();
     let output = server.mdn(&["wrap", "--", "sh", "-c", "exit 3"]);
@@ -269,6 +320,11 @@ fn wrap_returns_the_command_exit_code_and_reports_failure() {
     assert!(pushed[0].title.contains('3'));
     assert_eq!(pushed[0].urgency, gpui_nc::model::Urgency::Critical);
     assert_eq!(pushed[0].group.as_deref(), Some("wrap:sh"));
+    assert_eq!(
+        pushed[0].task_state,
+        Some(gpui_nc::model::TaskState::Failed)
+    );
+    assert!(!pushed[0].body_markdown.contains("exit 3"));
 }
 
 #[test]
@@ -380,4 +436,44 @@ fn a_dead_port_is_a_transport_error_not_a_crash() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("连不上"), "{stderr}");
     let _ = json!(null);
+}
+
+#[test]
+fn backups_are_private_and_invalid_restore_leaves_data_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let settings = dir.join("settings.json");
+    let history = dir.join("history.json");
+    std::fs::write(&settings, r#"{"historyLimit":14}"#).unwrap();
+    std::fs::write(&history, r#"{"schemaVersion":1,"items":[],"readIds":[]}"#).unwrap();
+    let run = |op: &str| {
+        Command::new(env!("CARGO_BIN_EXE_mdn"))
+            .env("HOME", dir)
+            .env("NC_SETTINGS_PATH", &settings)
+            .env("NC_HISTORY_PATH", &history)
+            .args(["--port", "0", op])
+            .arg(dir.join("archive"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run("backup"));
+    assert!(!run("backup"));
+    let archived = dir.join("archive/settings.json");
+    assert_eq!(
+        archived.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    std::fs::write(&settings, "{}").unwrap();
+    assert!(run("restore"));
+    assert_eq!(
+        std::fs::read(&settings).unwrap(),
+        std::fs::read(archived).unwrap()
+    );
+    std::fs::write(dir.join("archive/history.json"), "{").unwrap();
+    std::fs::write(&settings, "{}").unwrap();
+    assert!(!run("restore"));
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), "{}");
 }

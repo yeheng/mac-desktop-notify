@@ -63,10 +63,41 @@ impl NotificationLog {
     /// 记录一条消息，容量在此执行。淘汰的已读标记由 prune 收口。
     pub fn record(&mut self, notification: CardPayload) {
         self.history.push(notification);
-        let overflow = self.history.len().saturating_sub(self.limit);
-        if overflow > 0 {
-            self.history.drain(0..overflow);
-            self.prune_read_state();
+        self.enforce_limit();
+    }
+
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.max(1);
+        self.enforce_limit();
+    }
+
+    pub fn expire(&mut self, days: u32, now: f64) {
+        if days == 0 {
+            return;
+        }
+        let cutoff = now - f64::from(days) * 86400.;
+        self.history.retain(|item| {
+            item.timestamp >= cutoff
+                || item.remind_at.is_some()
+                || item.pinned
+                || item.task_state.is_some_and(|state| state.active())
+        });
+        self.prune_read_state();
+    }
+
+    fn enforce_limit(&mut self) {
+        while self.history.len() > self.limit {
+            // 优先淘汰普通历史，仍保持用户配置的硬上限。
+            let index = self.history[..self.history.len() - 1]
+                .iter()
+                .position(|m| {
+                    !m.task_state.is_some_and(|state| state.active())
+                        && m.remind_at.is_none()
+                        && !m.pinned
+                })
+                .unwrap_or(0);
+            let old = self.history.remove(index);
+            self.read_ids.remove(&old.id);
         }
     }
 
@@ -133,23 +164,26 @@ impl NotificationLog {
             }
             restored += 1;
         }
-        let overflow = self.history.len().saturating_sub(self.limit);
-        if overflow > 0 {
-            self.history.drain(0..overflow);
-            self.prune_read_state();
-        }
+        self.enforce_limit();
         restored
     }
 
-    /// 按 id 换掉内容，位置和已读标记不动。id 对不上或已不在册则不动。
+    /// 按 id 更新，任务结束时移到最新位置。保留已读标记。
     pub fn replace(&mut self, id: Uuid, item: CardPayload) -> bool {
         if item.id != id {
             return false;
         }
-        let Some(slot) = self.history.iter_mut().find(|message| message.id == id) else {
+        let Some(index) = self.history.iter().position(|message| message.id == id) else {
             return false;
         };
-        *slot = item;
+        if self.history[index].task_state.is_some_and(|s| s.active())
+            && item.task_state.is_some_and(|s| !s.active())
+        {
+            self.history.remove(index);
+            self.history.push(item);
+        } else {
+            self.history[index] = item;
+        }
         true
     }
 
@@ -168,8 +202,9 @@ impl NotificationLog {
 
     /// 恢复自磁盘快照。
     pub fn restore(&mut self, items: Vec<CardPayload>, read: HashSet<Uuid>) {
-        self.history = items.into_iter().rev().take(self.limit).rev().collect();
+        self.history = items;
         self.read_ids = read;
+        self.enforce_limit();
         self.prune_read_state();
     }
 
@@ -216,6 +251,26 @@ mod tests {
         assert_eq!(log.history().len(), 3);
         assert!(!log.contains(Uuid::from_u64_pair(0, 0)));
         assert!(log.contains(Uuid::from_u64_pair(4, 0)));
+    }
+
+    #[test]
+    fn retention_prioritizes_active_tasks_and_prunes_read_ids() {
+        let mut log = NotificationLog::with_limit(2);
+        let mut running = item(1, None);
+        running.task_state = Some(crate::model::TaskState::Running);
+        let id = running.id;
+        log.record(running);
+        let old = item(2, None);
+        let old_id = old.id;
+        log.record(old);
+        log.mark_read(old_id);
+        log.record(item(3, None));
+        assert!(log.contains(id));
+        assert!(!log.contains(old_id));
+        assert!(log.read_ids().is_empty());
+        log.expire(1, now_secs() + 172800.);
+        assert_eq!(log.history().len(), 1);
+        assert!(log.contains(id));
     }
 
     #[test]

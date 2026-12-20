@@ -35,7 +35,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::card::{BannerCard, BannerStyle, status_view};
+use crate::card::{BannerCard, BannerStyle};
 use crate::center::{Command, ConfigSaveState, NotificationCenter, refresh_appearance};
 use crate::config::ToastStyle;
 use crate::config::{
@@ -349,6 +349,8 @@ impl Filter {
     }
 }
 
+const NOTIFY_PAGE_IX: usize = 1;
+
 pub struct SettingsView {
     center: Entity<NotificationCenter>,
     /// 页面是数据：行里的闭包每次渲染都读 actor，所以建一次就够。
@@ -371,6 +373,7 @@ pub struct SettingsView {
     draft: Entity<Config>,
     preview_plain: bool,
     trial: Option<AnyWindowHandle>,
+    native_trial: Option<crate::appkit_toast::Panel>,
     /// 面板根焦点：接收 ⌘F 这类窗口级快捷键，首次出现后接管焦点。
     panel_focus: FocusHandle,
     focused_once: bool,
@@ -386,12 +389,24 @@ impl SettingsView {
         // 中心也会为投递、已读和退场发通知，设置内容只依赖配置与保存状态。
         let mut last_config = center.read(cx).config.clone();
         let mut last_save = center.read(cx).config_save_state().clone();
-        let observe = cx.observe(&center, move |_, actor, cx| {
+        let mut last_sources = known_sources(center.read(cx));
+        let observe = cx.observe(&center, move |view, actor, cx| {
             let current = actor.read(cx);
+            let mut changed = false;
+            if view.selected == NOTIFY_PAGE_IX {
+                let sources = known_sources(current);
+                if sources != last_sources {
+                    last_sources = sources;
+                    changed = true;
+                }
+            }
             if last_config != current.config || &last_save != current.config_save_state() {
                 last_config.clone_from(&current.config);
                 last_save.clone_from(current.config_save_state());
-                cx.notify();
+                changed = true;
+            }
+            if changed {
+                cx.notify()
             }
         });
         // 跟随系统外观时，系统切明暗这个窗口也要跟着换。
@@ -418,8 +433,7 @@ impl SettingsView {
         let draft = cx.new(|_| snapshot);
         subscriptions.push(cx.observe(&draft, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&preview, |_, _, cx| cx.notify()));
-        let palette_slots: Vec<PickerSlot> =
-            (0..4).map(|_| Rc::new(RefCell::new(None))).collect();
+        let palette_slots: Vec<PickerSlot> = (0..4).map(|_| Rc::new(RefCell::new(None))).collect();
         let picker_slots: Vec<PickerSlot> = COLOR_FIELDS
             .iter()
             .map(|_| Rc::new(RefCell::new(None)))
@@ -450,6 +464,7 @@ impl SettingsView {
             draft,
             preview_plain: false,
             trial: None,
+            native_trial: None,
             panel_focus: cx.focus_handle(),
             focused_once: false,
             _subscriptions: subscriptions,
@@ -458,12 +473,7 @@ impl SettingsView {
 
     /// 首次进入需要重资源的页面时才创建色盘、工坊编辑器；字体列表在首次渲染
     /// 字体那一行时再枚举。未打开过的页面只有静态标题和关键词，搜索照样能用。
-    fn ensure_page_resources(
-        &mut self,
-        ix: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn ensure_page_resources(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         match ix {
             2 => {
                 for index in 0..self.palette_slots.len() {
@@ -473,9 +483,8 @@ impl SettingsView {
                     let picker = cx.new(|cx| ColorPickerState::new(window, cx));
                     let writer = self.draft.clone();
                     let sample = self.preview.clone();
-                    let subscription = cx.subscribe(
-                        &picker,
-                        move |_, _, event: &ColorPickerEvent, cx| {
+                    let subscription =
+                        cx.subscribe(&picker, move |_, _, event: &ColorPickerEvent, cx| {
                             let ColorPickerEvent::Change(color) = event;
                             let dark = cx.theme().is_dark();
                             writer.update(cx, |d, cx| {
@@ -490,8 +499,7 @@ impl SettingsView {
                                     cx.notify();
                                 });
                             }
-                        },
-                    );
+                        });
                     self._subscriptions.push(subscription);
                     *self.palette_slots[index].borrow_mut() = Some(picker);
                 }
@@ -516,12 +524,10 @@ impl SettingsView {
                     let get = field.get;
                     let set = field.set;
                     // 连续拖色时同一帧只落最后一个值，避免每个中间色都触发一次全量 set_config。
-                    let pending: Rc<RefCell<Option<Option<String>>>> =
-                        Rc::new(RefCell::new(None));
+                    let pending: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
                     let scheduled = Rc::new(Cell::new(false));
-                    let subscription = cx.subscribe(
-                        &picker,
-                        move |_, _, event: &ColorPickerEvent, cx| {
+                    let subscription =
+                        cx.subscribe(&picker, move |_, _, event: &ColorPickerEvent, cx| {
                             let ColorPickerEvent::Change(color) = event;
                             *pending.borrow_mut() = Some(color.map(|color| color.to_hex()));
                             if scheduled.replace(true) {
@@ -537,8 +543,7 @@ impl SettingsView {
                                     assign_color(&writer, get, set, next, cx);
                                 }
                             });
-                        },
-                    );
+                        });
                     self._subscriptions.push(subscription);
                     self.color_pickers[slot_ix] = Some(picker.clone());
                     *self.picker_slots[slot_ix].borrow_mut() = Some(picker);
@@ -550,6 +555,8 @@ impl SettingsView {
             }
             5 if self.workshop_slot.borrow().is_none() => {
                 let workshop = cx.new(|cx| crate::workshop_view::WorkshopState::new(window, cx));
+                self._subscriptions
+                    .push(cx.observe(&workshop, |_, _, cx| cx.notify()));
                 *self.workshop_slot.borrow_mut() = Some(workshop);
             }
             _ => {}
@@ -745,7 +752,7 @@ impl SettingsView {
                     .gap(px(18.))
                     .children(cards),
             )
-            .child(self.status_bar(p, cx))
+            .child(self.status_bar(ix == 2, p, cx))
             .into_any_element()
     }
 
@@ -1089,8 +1096,7 @@ impl SettingsView {
             &self.center.read(cx).config
         };
         let kind = *self.preview.read(cx);
-        let dirty = d.toast != self.center.read(cx).config.toast
-            || d.position != self.center.read(cx).config.position;
+        let dirty = editing && self.banner_dirty(cx);
         let width = d.toast.width;
         let style = BannerStyle::resolve(&d.toast, cx.theme());
         let sample = test_card(kind);
@@ -1194,7 +1200,13 @@ impl SettingsView {
                         .child(div().text_xs().flex_1().child(format!(
                             "{anchor} · {} px · {}",
                             width,
-                            if dirty { "未应用" } else { "实时预览" }
+                            if dirty {
+                                "未应用"
+                            } else if d.toast.backend == crate::config::ToastBackend::AppKit {
+                                "AppKit"
+                            } else {
+                                "GPUI"
+                            }
                         )))
                         .child(
                             Button::new("toast-trial")
@@ -1206,7 +1218,14 @@ impl SettingsView {
                                     if let Some(previous) = this.trial.take() {
                                         let _ = previous.update(cx, |_, w, _| w.remove_window());
                                     }
-                                    this.trial = open_trial(d, sample, cx);
+                                    this.native_trial = None;
+                                    if d.toast.backend == crate::config::ToastBackend::AppKit {
+                                        this.native_trial = Some(
+                                            crate::appkit_toast::Panel::trial(&d, &sample, cx),
+                                        );
+                                    } else {
+                                        this.trial = open_trial(d, sample, cx);
+                                    }
                                 })),
                         )
                         .child(
@@ -1254,10 +1273,22 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn status_bar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn banner_dirty(&self, cx: &App) -> bool {
+        let draft = self.draft.read(cx);
+        let config = &self.center.read(cx).config;
+        draft.toast != config.toast || draft.position != config.position
+    }
+
+    fn status_bar(&self, editing: bool, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let path = self.center.read(cx).settings_path().display().to_string();
         let (label, color) = match self.center.read(cx).config_save_state() {
-            ConfigSaveState::Idle => ("尚未修改".to_owned(), p.secondary),
+            ConfigSaveState::Idle | ConfigSaveState::Saved if self.banner_dirty(cx) => {
+                ("横幅草稿未应用".to_owned(), cx.theme().foreground)
+            }
+            ConfigSaveState::Idle if editing => {
+                ("点击「应用」保存横幅设置".to_owned(), p.secondary)
+            }
+            ConfigSaveState::Idle => ("更改将自动保存".to_owned(), p.secondary),
             ConfigSaveState::Saving => ("保存中…".to_owned(), p.secondary),
             ConfigSaveState::Saved => ("已保存到设置文件".to_owned(), cx.theme().success),
             ConfigSaveState::Failed(reason) => (format!("保存失败：{reason}"), cx.theme().danger),
@@ -1268,7 +1299,7 @@ impl SettingsView {
         );
         h_flex()
             .w_full()
-            .h(px(24.))
+            .h(px(30.))
             .flex_shrink_0()
             .items_center()
             .gap(px(12.))
@@ -1276,7 +1307,7 @@ impl SettingsView {
             .bg(p.window)
             .border_t_1()
             .border_color(p.separator)
-            .text_size(px(11.))
+            .text_size(px(12.))
             .text_color(p.secondary)
             .child(
                 div()
@@ -1345,7 +1376,11 @@ impl Render for SettingsView {
         {
             self.filter = Some(Filter::build(&self.pages, &query));
         }
-        let visible = self.filter.as_ref().map(Filter::visible).unwrap_or_default();
+        let visible = self
+            .filter
+            .as_ref()
+            .map(Filter::visible)
+            .unwrap_or_default();
         // 搜索把当前页过滤掉时先显示第一个匹配页，选择本身留着，清空搜索就回来。
         let selected = if visible.contains(&self.selected) {
             Some(self.selected)
@@ -1377,11 +1412,108 @@ impl Render for SettingsView {
 
 // ── 页 ────────────────────────────────────────────────────────────────────
 
+fn link_cli(binary: &std::path::Path, home: &std::path::Path) -> std::io::Result<()> {
+    let dir = home.join(".local/bin");
+    if !binary.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "未找到随应用安装的 mdn",
+        ));
+    }
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("mdn");
+    if std::fs::read_link(&path).is_ok_and(|target| target == binary) {
+        return Ok(());
+    }
+    std::os::unix::fs::symlink(binary, path)
+}
+
+fn quick_start() -> Group {
+    const EXAMPLES: [(&str, &str); 4] = [
+        ("复制连通检查", "~/.local/bin/mdn status"),
+        ("复制任务示例", "~/.local/bin/mdn wrap --track -- sleep 3"),
+        (
+            "复制审批示例",
+            "~/.local/bin/mdn ask --title '继续构建？' --action 继续 --action 取消 --wait 60",
+        ),
+        (
+            "仅失败时提醒",
+            "~/.local/bin/mdn wrap --only-fail -- cargo test",
+        ),
+    ];
+    Group::new()
+        .title("快速接入")
+        .footer("安装到 ~/.local/bin/mdn，不覆盖已有文件。将该目录加入 PATH 后，在终端粘贴示例。")
+        .row(
+            Row::element(|_, _| {
+                let install = Button::new("install-cli")
+                    .small()
+                    .outline()
+                    .label("安装 mdn")
+                    .on_click(|_, window, cx| {
+                        let result = std::env::current_exe().and_then(|app| {
+                            let home = std::env::var_os("HOME")
+                                .ok_or_else(|| std::io::Error::other("未找到主目录"))?;
+                            link_cli(&app.with_file_name("mdn"), std::path::Path::new(&home))
+                        });
+                        let text = match result {
+                            Ok(()) => "已安装到 ~/.local/bin/mdn".to_owned(),
+                            Err(e) => format!("未安装 mdn · {e}"),
+                        };
+                        drop(window.prompt(PromptLevel::Info, &text, None, &["好"], cx));
+                    });
+                let examples = EXAMPLES.into_iter().map(|(label, cmd)| {
+                    Button::new(label)
+                        .small()
+                        .ghost()
+                        .label(label)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(cmd.into()))
+                        })
+                });
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(install)
+                    .children(examples)
+                    .into_any_element()
+            })
+            .keywords(["快速接入", "安装", "命令行", "mdn", "CLI", "测试", "终端"]),
+        )
+}
+
 fn general_page(center: &Entity<NotificationCenter>) -> Page {
     Page::new("通用", IconName::Settings, (0xADADB5, 0x77777F))
+        .group(quick_start())
+        .group(
+            Group::new()
+                .title("测试")
+                .footer("发一条通知看看横幅和历史面板的样子，不用敲 curl。静默时它只会进历史。")
+                .row(
+                    Row::element({
+                        let center = center.clone();
+                        move |_, _| test_cards(&center).into_any_element()
+                    })
+                    .keywords(["测试", "通知", "横幅", "预览"]),
+                ),
+        )
         .group(
             Group::new()
                 .title("启动与隐私")
+                .row(
+                    Row::new(
+                        "启动时检查更新",
+                        switch_field(center, |c| c.check_updates, |c, v| c.check_updates = v),
+                    )
+                    .description("向 GitHub 查询正式版本。发现新版本时提示，手动确认下载。"),
+                )
+                .row(
+                    Row::new(
+                        "横幅跟随鼠标所在屏幕",
+                        switch_field(center, |c| c.follow_pointer, |c, v| c.follow_pointer = v),
+                    )
+                    .description("新一叠通知到达时选屏，操作期间保持原位"),
+                )
                 .row(
                     Row::new(
                         "开机自启",
@@ -1406,6 +1538,18 @@ fn general_page(center: &Entity<NotificationCenter>) -> Page {
         .group(
             Group::new()
                 .title("历史")
+                .row(
+                    Row::new(
+                        "保留天数",
+                        number_field(
+                            center,
+                            number_options(0., 3650., 1.),
+                            |c| c.history_days as f64,
+                            |c, v| c.history_days = v.round() as u32,
+                        ),
+                    )
+                    .description("0 不按时间清理。置顶、活动任务和提醒除外，仍受总条数限制"),
+                )
                 .row(
                     Row::new(
                         "保留条数",
@@ -1444,21 +1588,92 @@ fn general_page(center: &Entity<NotificationCenter>) -> Page {
                     .description("历史面板窗口的初始高度（像素）"),
                 ),
         )
-        .group(
-            Group::new()
-                .title("测试")
-                .footer("发一条通知看看横幅和历史面板的样子，不用敲 curl。静默时它只会进历史。")
-                .row(
-                    Row::element({
-                        let center = center.clone();
-                        move |_, _| test_cards(&center).into_any_element()
+}
+
+fn known_sources(actor: &NotificationCenter) -> std::collections::BTreeSet<String> {
+    actor
+        .history()
+        .iter()
+        .filter(|m| !m.sensitive)
+        .filter_map(|m| m.source.clone())
+        .chain(actor.config.source_policies.keys().cloned())
+        .collect()
+}
+
+fn source_rules(center: &Entity<NotificationCenter>) -> Group {
+    use crate::config::SourcePolicy;
+    let center = center.clone();
+    Group::new()
+        .title("来源规则")
+        .footer("按发送方提供的来源名称匹配。仅失败模式会拦下审批。")
+        .row(
+            Row::element(move |_, cx| {
+                let actor = center.read(cx);
+                let names = known_sources(actor);
+                v_flex()
+                    .gap_2()
+                    .when(names.is_empty(), |v| {
+                        v.child("收到带来源的通知后，可在此设置提醒规则")
                     })
-                    .keywords(["测试", "通知", "横幅", "预览"]),
-                ),
+                    .children(names.into_iter().map(|name| {
+                        let center = center.clone();
+                        let current = actor
+                            .config
+                            .source_policies
+                            .get(&name)
+                            .copied()
+                            .unwrap_or_default();
+                        let choices = [
+                            (SourcePolicy::Normal, "跟随模式"),
+                            (SourcePolicy::Failures, "仅失败"),
+                            (SourcePolicy::History, "仅历史"),
+                        ];
+                        let label = choices.iter().find(|(p, _)| *p == current).unwrap().1;
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                            .child(
+                                Button::new(SharedString::from(format!("source-{name}")))
+                                    .small()
+                                    .outline()
+                                    .dropdown_caret(true)
+                                    .label(label)
+                                    .dropdown_menu(move |menu, _, _| {
+                                        choices.into_iter().fold(menu, |menu, (policy, text)| {
+                                            let center = center.clone();
+                                            let name = name.clone();
+                                            menu.item(
+                                                PopupMenuItem::new(text)
+                                                    .checked(policy == current)
+                                                    .on_click(move |_, _, cx| {
+                                                        apply(
+                                                            &center,
+                                                            |c| {
+                                                                if policy == SourcePolicy::Normal {
+                                                                    c.source_policies.remove(&name);
+                                                                } else {
+                                                                    c.source_policies.insert(
+                                                                        name.clone(),
+                                                                        policy,
+                                                                    );
+                                                                }
+                                                            },
+                                                            cx,
+                                                        )
+                                                    }),
+                                            )
+                                        })
+                                    }),
+                            )
+                    }))
+                    .into_any_element()
+            })
+            .keywords(["来源", "规则", "静音", "失败"]),
         )
 }
 
 fn notify_page(center: &Entity<NotificationCenter>) -> Page {
+    use crate::config::FocusMode;
     Page::new("通知", IconName::BellRing, (0xFF6B6B, 0xD92D3A))
         .group(
             Group::new()
@@ -1516,7 +1731,7 @@ fn notify_page(center: &Entity<NotificationCenter>) -> Page {
                 )
                 .row(
                     Row::new(
-                        "关键通知稍后停留",
+                        "关键通知收起倒计时",
                         number_field(
                             center,
                             number_options(0.0, 86_400.0, 30.0),
@@ -1524,10 +1739,27 @@ fn notify_page(center: &Entity<NotificationCenter>) -> Page {
                             |c, v| c.timing.critical_snooze_seconds = v,
                         ),
                     )
-                    .description("点「稍后」后的停留时间，到期后收起")
+                    .description("点「倒计时收起」后的停留时间")
                     .keywords(["稍后", "snooze", "critical"]),
                 ),
         )
+        .group(
+            Group::new().title("专注模式").row(
+                Row::new("通知方式", dropdown_field(
+                    center,
+                    FocusMode::ALL.into_iter().map(|m| (m.label().into(), m.label().into())).collect(),
+                    |c| c.focus_mode.label().into(),
+                    |c, v| {
+                        if let Some(mode) = FocusMode::ALL.into_iter().find(|m| m.label() == v) {
+                            c.focus_mode = mode;
+                        }
+                    },
+                ))
+                .description("编程保留任务结果和重要通知。专注只提醒关键、失败和审批。演示同时隐藏内容。勿扰只记历史。")
+                .keywords(["专注", "编程", "演示", "勿扰"]),
+            ),
+        )
+        .group(source_rules(center))
         .group(
             Group::new().title("系统通知").row(
                 Row::new(
@@ -1703,8 +1935,8 @@ fn restore_layout(d: &mut Config, style: ToastStyle) {
     d.toast.body_max_lines = 2;
     d.toast.corner_inset = 12.;
     d.toast.shadow_pad = 16.;
-    d.toast.width = [356., 364., 360., 382.][i];
-    d.toast.margin = if i == 3 { 8. } else { 12. };
+    let mac = d.toast.backend.mac_layout();
+    (d.toast.width, d.toast.margin) = [mac, (364., 12.), (360., 12.), (382., 8.)][i];
     d.position = if matches!(style, ToastStyle::Windows10 | ToastStyle::Windows11) {
         ToastPosition::BottomRight
     } else {
@@ -1714,9 +1946,38 @@ fn restore_layout(d: &mut Config, style: ToastStyle) {
 type PickerSlot = Rc<RefCell<Option<Entity<ColorPickerState>>>>;
 
 fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
+    use crate::config::ToastBackend;
     let mut skin = Group::new()
         .title("横幅样式")
         .footer("配色按明暗模式分别保存。可在外观页切换明暗模式。")
+        .row(
+            Row::new(
+                "横幅实现",
+                draft_choice(
+                    center,
+                    vec![
+                        ("gpui".into(), "GPUI".into()),
+                        ("appkit".into(), "AppKit（实验）".into()),
+                    ],
+                    |d| {
+                        match d.toast.backend {
+                            ToastBackend::Gpui => "gpui",
+                            ToastBackend::AppKit => "appkit",
+                        }
+                        .into()
+                    },
+                    |d, v| {
+                        d.toast.select_backend(if v == "appkit" {
+                            ToastBackend::AppKit
+                        } else {
+                            ToastBackend::Gpui
+                        })
+                    },
+                ),
+            )
+            .description("AppKit 仿照 macOS 通知中心，悬停显示操作。用桌面试弹查看原生效果。展开和审批使用 GPUI。")
+            .keywords(["AppKit", "GPUI", "原生", "渲染"]),
+        )
         .row(Row::new(
             "系统风格",
             draft_choice(
@@ -1921,12 +2182,9 @@ fn appearance_page(
                 .keywords(["深色", "浅色", "dark", "light"]),
             )
             .row(
-                Row::new(
-                    "字体",
-                    font_family_field(center, font_names),
-                )
-                .description("从本机已安装的字体里选。跟随默认用组件库的字体")
-                .keywords(["字体", "font"]),
+                Row::new("字体", font_family_field(center, font_names))
+                    .description("从本机已安装的字体里选。跟随默认用组件库的字体")
+                    .keywords(["字体", "font"]),
             )
             .row(Row::new(
                 "字号",
@@ -2033,6 +2291,9 @@ fn api_page(center: &Entity<NotificationCenter>) -> Page {
                 ),
         )
         .group(
+            Group::new().title("调用权限").row(Row::new("允许接口调用脚本",switch_field(center,|c|c.ingress.allow_script_requests,|c,v|c.ingress.allow_script_requests=v)).description("关闭后拒绝接口执行、推送回填和脚本动作。已配置的入口钩子和定时探针仍会运行。")),
+        )
+        .group(
             Group::new().title("链接").row(
                 Row::new(
                     "额外放行的 URL scheme",
@@ -2112,12 +2373,15 @@ impl Render for TrialBanner {
         let t = if cx.reduce_motion() {
             1.
         } else {
-            crate::toast::enter_progress(elapsed)
+            crate::toast::enter_progress(
+                elapsed,
+                crate::toast::enter_duration(&d.toast, d.position),
+            )
         };
         if t < 1. {
             window.request_animation_frame();
         }
-        let (dx, dy) = crate::toast::entry_vector(style.kind, d.position);
+        let (dx, dy) = crate::toast::entry_vector(style.kind, d.position, d.toast.width);
         let card = BannerCard {
             style,
             prepared: None,
@@ -2190,20 +2454,14 @@ fn open_trial(config: Config, sample: CardPayload, cx: &mut App) -> Option<AnyWi
 }
 
 fn sample_content(sample: &CardPayload, style: BannerStyle, cx: &App) -> Option<AnyElement> {
-    if let Some(status) = &sample.island {
-        Some(status_view(
-            status,
-            cx.theme(),
-            style.accent,
-            style.secondary,
-        ))
-    } else if !sample.actions.is_empty() {
-        Some(crate::card::action_buttons_row(
+    if !sample.actions.is_empty() {
+        Some(crate::card::banner_actions(
             &WeakEntity::new_invalid(),
             sample.id,
             &sample.actions,
             Anchor::TopRight,
             false,
+            (style.kind == ToastStyle::MacOs).then_some(cx),
         ))
     } else {
         None
@@ -2214,24 +2472,24 @@ fn test_card(kind: TestCard) -> CardPayload {
     match kind {
         TestCard::Long=>CardPayload{body_markdown:"集成测试在连接数据库时超时，已重试三次。请检查测试环境的连接配置和服务日志，修复后重新运行构建。".repeat(3),group:Some("BuildKit".into()),..CardPayload::minimal("构建失败")},
         TestCard::Plain => CardPayload {
-            body_markdown: "这是一条测试通知，8 秒后自己离开。".into(),
+            body_markdown: "本机测试包已生成，可以开始试用了 🎉".into(),
             timeout: Some(8.0),
-            ..CardPayload::minimal("测试通知")
+            ..CardPayload::minimal("构建完成")
         },
         TestCard::Progress => CardPayload {
-            body_markdown: "第 42 次构建，正在编译。".into(),
+            body_markdown: "正在编译主分支的最新改动。".into(),
             group: Some("demo".into()),
             tags: vec!["demo".into()],
             island: Some(StatusLine {
-                text: Some("构建中".into()),
-                icon: Some("rocket".into()),
+                text: Some("编译".into()),
+                icon: None,
                 progress: Some(0.42),
             }),
             timeout: Some(20.0),
             ..CardPayload::minimal("构建进度")
         },
         TestCard::Approval => CardPayload {
-            body_markdown: "关键通知会一直留着，直到你点一个动作、点「稍后」或关掉它。".into(),
+            body_markdown: "是否将这次构建发布到测试环境？".into(),
             urgency: Urgency::Critical,
             group: Some("demo".into()),
             tags: vec!["demo".into()],
@@ -2510,11 +2768,7 @@ fn font_family_field(
 
 /// 色盘一行。没选过是「跟随默认」；选中写 `#RRGGBB`（半透明带 alpha）。
 /// 恢复默认清掉覆盖，不把组件库当前色写进文件。
-fn color_item(
-    center: &Entity<NotificationCenter>,
-    field: &ColorField,
-    picker: PickerSlot,
-) -> Row {
+fn color_item(center: &Entity<NotificationCenter>, field: &ColorField, picker: PickerSlot) -> Row {
     let title = SharedString::from(field.title);
     let get = field.get;
     let set = field.set;
@@ -2774,7 +3028,6 @@ mod tests {
     use ::core::prelude::v1::test;
 
     /// 各页在 `SettingsView::render` 里的顺序。
-    const NOTIFY_PAGE_IX: usize = 1;
     const APPEARANCE_PAGE_IX: usize = 3;
 
     /// 开一个带测试窗口的面板。
@@ -2957,6 +3210,23 @@ mod tests {
     }
 
     #[test]
+    fn cli_link_is_idempotent_and_preserves_existing_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let bin = home.join("mdn");
+        std::fs::write(&bin, "test").unwrap();
+        link_cli(&bin, home).unwrap();
+        link_cli(&bin, home).unwrap();
+        let other = home.join("other");
+        std::fs::write(&other, "other").unwrap();
+        assert!(link_cli(&other, home).is_err());
+        assert_eq!(
+            std::fs::read_link(home.join(".local/bin/mdn")).unwrap(),
+            bin
+        );
+    }
+
+    #[::core::prelude::v1::test]
     fn test_cards_cover_the_shapes_the_panel_can_show() {
         let plain = test_card(TestCard::Plain);
         assert_eq!(plain.urgency, Urgency::Normal);
@@ -3149,22 +3419,37 @@ mod tests {
     #[gpui_kit::test]
     fn heavy_page_resources_initialize_lazily(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (_center, handle, view) =
-            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        let (_center, handle, view) = open_panel(
+            cx,
+            dir.path().join("settings.json"),
+            Config::default(),
+            dir.path(),
+        );
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             view.read_with(cx, |view, _| {
                 assert!(view.font_names.borrow().is_none(), "打开面板不枚举本机字体");
                 assert!(view.color_pickers.iter().all(Option::is_none));
-                assert!(view.palette_slots.iter().all(|slot| slot.borrow().is_none()));
+                assert!(
+                    view.palette_slots
+                        .iter()
+                        .all(|slot| slot.borrow().is_none())
+                );
                 assert!(view.workshop_slot.borrow().is_none());
             });
 
             view.update(cx, |view, cx| view.select_page(2, cx));
             window.render_frame(cx);
             view.read_with(cx, |view, _| {
-                assert!(view.palette_slots.iter().all(|slot| slot.borrow().is_some()));
-                assert!(view.color_pickers.iter().all(Option::is_none), "外观色盘还没建");
+                assert!(
+                    view.palette_slots
+                        .iter()
+                        .all(|slot| slot.borrow().is_some())
+                );
+                assert!(
+                    view.color_pickers.iter().all(Option::is_none),
+                    "外观色盘还没建"
+                );
                 assert!(view.font_names.borrow().is_none(), "字体列表还没枚举");
                 assert!(view.workshop_slot.borrow().is_none());
             });
@@ -3192,8 +3477,12 @@ mod tests {
     fn clearing_search_returns_to_the_selected_page(cx: &mut TestAppContext) {
         use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
         let dir = tempfile::tempdir().unwrap();
-        let (_center, handle, view) =
-            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        let (_center, handle, view) = open_panel(
+            cx,
+            dir.path().join("settings.json"),
+            Config::default(),
+            dir.path(),
+        );
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| view.select_page(2, cx));
             window.render_frame(cx);
@@ -3204,7 +3493,10 @@ mod tests {
             window.render_frame(cx);
             view.read_with(cx, |view, _| {
                 assert_eq!(view.filter.as_ref().unwrap().query, "字体");
-                assert_eq!(view.filter.as_ref().unwrap().visible(), vec![APPEARANCE_PAGE_IX]);
+                assert_eq!(
+                    view.filter.as_ref().unwrap().visible(),
+                    vec![APPEARANCE_PAGE_IX]
+                );
                 assert_eq!(view.selected, 2, "过滤只影响显示，不改写选择");
             });
             let nav = |window: &mut Window| window.find_all_by_role(Role::TreeItem).len();
@@ -3229,8 +3521,12 @@ mod tests {
     fn cmd_f_focuses_search_and_escape_clears_it(cx: &mut TestAppContext) {
         use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
         let dir = tempfile::tempdir().unwrap();
-        let (_center, handle, view) =
-            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        let (_center, handle, view) = open_panel(
+            cx,
+            dir.path().join("settings.json"),
+            Config::default(),
+            dir.path(),
+        );
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.simulate_next_frame(cx);
@@ -3261,8 +3557,12 @@ mod tests {
     #[gpui_kit::test]
     fn banner_apply_preserves_cross_page_edits(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (center, handle, view) =
-            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        let (center, handle, view) = open_panel(
+            cx,
+            dir.path().join("settings.json"),
+            Config::default(),
+            dir.path(),
+        );
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| {
                 view.select_page(2, cx);
@@ -3286,7 +3586,11 @@ mod tests {
         cx.update(|cx| {
             let config = &center.read(cx).config;
             assert_eq!(config.toast.style, ToastStyle::Windows11, "横幅草稿生效");
-            assert_eq!(config.theme.mode, ThemeAppearance::Dark, "别页的修改不被旧草稿覆盖");
+            assert_eq!(
+                config.theme.mode,
+                ThemeAppearance::Dark,
+                "别页的修改不被旧草稿覆盖"
+            );
         });
     }
 
@@ -3294,8 +3598,12 @@ mod tests {
     #[gpui_kit::test]
     fn rapid_color_changes_keep_the_last_value(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (center, handle, view) =
-            open_panel(cx, dir.path().join("settings.json"), Config::default(), dir.path());
+        let (center, handle, view) = open_panel(
+            cx,
+            dir.path().join("settings.json"),
+            Config::default(),
+            dir.path(),
+        );
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| view.select_page(APPEARANCE_PAGE_IX, cx));
             window.render_frame(cx);

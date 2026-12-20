@@ -7,6 +7,7 @@
 //! 静态表：`menu_rows` 是纯函数，actor 每次状态变化把 [`TrayState`] 推过来，
 //! 托盘按需重建菜单、换图标与提示。
 
+use crate::history_view::HistoryFilter;
 use std::cell::RefCell;
 
 use futures::channel::mpsc::UnboundedSender;
@@ -15,6 +16,8 @@ use futures::channel::mpsc::UnboundedSender;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
     History,
+    Filter(HistoryFilter),
+    ToggleFocus,
     Settings,
     Quit,
     /// 全部标为已读。
@@ -42,6 +45,11 @@ pub const MAX_TRAY_GROUPS: usize = 5;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayState {
     pub unread: usize,
+    pub pending: usize,
+    pub running: usize,
+    pub issues: usize,
+    pub failed: usize,
+    pub mode: crate::config::FocusMode,
     pub silenced: bool,
     pub manually_silenced: bool,
     pub scheduled_until: Option<String>,
@@ -102,6 +110,27 @@ pub fn menu_rows(state: &TrayState) -> Vec<TrayRow> {
             true,
         ),
     ];
+    let shortcuts = [
+        ("pending", "待处理", state.pending),
+        ("running", "进行中", state.running),
+        ("issues", "任务异常", state.issues),
+        ("failed", "未送达", state.failed),
+    ];
+    rows.splice(
+        1..1,
+        shortcuts
+            .into_iter()
+            .filter(|(_, _, count)| *count > 0)
+            .map(|(id, label, count)| item(id, format!("{label} · {count}"), true)),
+    );
+    rows.push(item(
+        "focus",
+        match state.mode {
+            crate::config::FocusMode::Daily => "开启专注模式".to_owned(),
+            mode => format!("{}模式 · 返回日常", mode.label()),
+        },
+        true,
+    ));
     if let Some(until) = &state.scheduled_until {
         rows.push(item(
             "quiet-hours-status",
@@ -132,6 +161,11 @@ pub fn menu_rows(state: &TrayState) -> Vec<TrayRow> {
 pub fn command_for_menu_id(id: &str) -> Option<TrayCommand> {
     Some(match id {
         HISTORY_ID => TrayCommand::History,
+        "focus" => TrayCommand::ToggleFocus,
+        "pending" => TrayCommand::Filter(HistoryFilter::Pending),
+        "running" => TrayCommand::Filter(HistoryFilter::Running),
+        "issues" => TrayCommand::Filter(HistoryFilter::Issues),
+        "failed" => TrayCommand::Filter(HistoryFilter::Failed),
         SETTINGS_ID => TrayCommand::Settings,
         QUIT_ID => TrayCommand::Quit,
         MARK_ALL_READ_ID => TrayCommand::MarkAllRead,
@@ -144,6 +178,16 @@ pub fn command_for_menu_id(id: &str) -> Option<TrayCommand> {
 /// 提示文字：未读数与静默都写在上面。
 pub fn tooltip(state: &TrayState) -> String {
     let mut parts = vec!["通知中心".to_owned()];
+    for (name, count) in [
+        ("待处理", state.pending),
+        ("进行中", state.running),
+        ("任务异常", state.issues),
+        ("未送达", state.failed),
+    ] {
+        if count > 0 {
+            parts.push(format!("{name} {count}"));
+        }
+    }
     if state.unread > 0 {
         parts.push(format!("{} 条未读", state.unread));
     }
@@ -184,7 +228,7 @@ impl StatusTray {
             self.icon.set_menu(Some(Box::new(menu)));
         }
         let _ = self.icon.set_tooltip(Some(tooltip(state)));
-        if let Ok(icon) = bell_icon(state.unread > 0, state.silenced) {
+        if let Ok(icon) = status_icon(state) {
             let _ = self.icon.set_icon(Some(icon));
         }
         *applied = Some(state.clone());
@@ -239,12 +283,34 @@ fn build_menu(rows: &[TrayRow]) -> Result<tray_icon::menu::Menu, String> {
 
 /// 32×32 的铃铛，按 2x 画，菜单栏上大约 16pt。颜色在三端都看得见。
 /// `unread` 在铃铛右上角点一个红点，`muted` 画一道斜杠。
+fn status_icon(state: &TrayState) -> Result<tray_icon::Icon, tray_icon::BadIcon> {
+    let dot = if state.failed + state.issues > 0 {
+        Some((229, 72, 77))
+    } else if state.pending > 0 {
+        Some((245, 155, 30))
+    } else if state.running > 0 {
+        Some((37, 99, 235))
+    } else if state.unread > 0 {
+        Some((123, 129, 139))
+    } else {
+        None
+    };
+    draw_icon(dot, state.silenced)
+}
+
 fn bell_icon(unread: bool, muted: bool) -> Result<tray_icon::Icon, tray_icon::BadIcon> {
+    draw_icon(unread.then_some((229, 72, 77)), muted)
+}
+
+fn draw_icon(
+    dot: Option<(u8, u8, u8)>,
+    muted: bool,
+) -> Result<tray_icon::Icon, tray_icon::BadIcon> {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let Some((r, g, b)) = bell_color(x, y, unread, muted) else {
+            let Some((r, g, b)) = bell_color(x, y, dot, muted) else {
                 continue;
             };
             let i = ((y * SIZE + x) * 4) as usize;
@@ -258,13 +324,13 @@ fn bell_icon(unread: bool, muted: bool) -> Result<tray_icon::Icon, tray_icon::Ba
 }
 
 /// 一个像素的颜色；`None` = 透明。红点压过斜杠，斜杠压过铃铛。
-fn bell_color(x: u32, y: u32, unread: bool, muted: bool) -> Option<(u8, u8, u8)> {
+fn bell_color(x: u32, y: u32, dot: Option<(u8, u8, u8)>, muted: bool) -> Option<(u8, u8, u8)> {
     const BELL: (u8, u8, u8) = (0x25, 0x63, 0xeb);
-    const DOT: (u8, u8, u8) = (0xe5, 0x48, 0x4d);
+
     const SLASH: (u8, u8, u8) = (0x6b, 0x72, 0x80);
 
-    if unread && unread_dot(x, y) {
-        return Some(DOT);
+    if dot.is_some() && unread_dot(x, y) {
+        return dot;
     }
     if muted && slash_pixel(x, y) {
         return Some(SLASH);
@@ -326,6 +392,7 @@ mod tests {
                     silenced: *silenced,
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -412,7 +479,10 @@ mod tests {
         assert!(unread_dot(25, 7) && !unread_dot(2, 2));
         assert!(slash_pixel(10, 10) && !slash_pixel(28, 4));
         assert!(bell_pixel(8, 8));
-        assert_eq!(bell_color(25, 7, true, false), Some((0xe5, 0x48, 0x4d)));
-        assert!(bell_color(2, 2, false, false).is_none(), "空白处仍透明");
+        assert_eq!(
+            bell_color(25, 7, Some((229, 72, 77)), false),
+            Some((0xe5, 0x48, 0x4d))
+        );
+        assert!(bell_color(2, 2, None, false).is_none(), "空白处仍透明");
     }
 }

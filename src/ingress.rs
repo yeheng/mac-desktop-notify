@@ -28,6 +28,7 @@ use crate::script::{ScriptEngine, ScriptHost};
 #[serde(rename_all = "camelCase", default)]
 pub struct IngressConfig {
     pub rules: Vec<IngressRule>,
+    pub allow_script_requests: bool,
     /// 钩子脚本名。缺省 `on_ingress`——把那个文件放进脚本目录就生效；
     /// 文件不存在就安静跳过（不必每次推送都报一次「找不到脚本」）。
     pub hook: Option<String>,
@@ -37,6 +38,7 @@ impl Default for IngressConfig {
     fn default() -> Self {
         Self {
             rules: Vec::new(),
+            allow_script_requests: true,
             hook: Some("on_ingress".into()),
         }
     }
@@ -91,6 +93,7 @@ pub struct IngressRule {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RuleMatch {
+    pub source: Option<String>,
     /// 分组完全相等（trim 后比）。
     pub group: Option<String>,
     /// 命中任意一个标签即可。
@@ -132,6 +135,11 @@ pub struct Rewrite {
 impl RuleMatch {
     /// 这条推送命中吗。
     pub fn matches(&self, item: &CardPayload) -> bool {
+        if let Some(source) = &self.source
+            && item.source.as_deref() != Some(source.trim())
+        {
+            return false;
+        }
         if let Some(group) = &self.group {
             let group = group.trim();
             if item.group.as_deref().map(str::trim) != Some(group) {
@@ -272,6 +280,7 @@ pub fn hook_input(item: &CardPayload) -> Value {
     let mut input = serde_json::json!({
         "title": item.title,
         "body": item.body_markdown,
+        "source":item.source, "taskState":item.task_state,
         "urgency": item.urgency.label(),
     });
     if let Some(timeout) = item.timeout {
@@ -381,6 +390,14 @@ impl Gate {
         self.config.set(config);
     }
 
+    pub fn allows_scripts(&self) -> bool {
+        self.config
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_script_requests
+    }
+
     /// 跑一遍入口闸门。
     ///
     /// 顺序：规则 → 钩子。规则是纯数据，微秒级；钩子是脚本，可能慢。
@@ -388,6 +405,9 @@ impl Gate {
     pub fn run(&self, item: CardPayload, host: &mut dyn ScriptHost) -> GateOutcome {
         let config = self.config.get();
         let mut item = item;
+        if !config.allow_script_requests && item.script.is_some() {
+            return GateOutcome::Drop;
+        }
         if apply_rules(&config.rules, &mut item) == RuleOutcome::Drop {
             return GateOutcome::Drop;
         }
@@ -441,6 +461,30 @@ mod tests {
             matcher,
             action,
         }
+    }
+
+    #[test]
+    fn overlay_preserves_task_identity_and_privacy() {
+        let mut original = item("build");
+        original.source = Some("Terminal".into());
+        original.task_state = Some(crate::model::TaskState::Running);
+        original.sensitive = true;
+        let HookOutcome::Keep(updated) = apply_hook(
+            &original,
+            &serde_json::json!({"title":"new","sensitive":false}),
+        ) else {
+            panic!("hook")
+        };
+        assert_eq!(updated.source, original.source);
+        assert_eq!(updated.task_state, original.task_state);
+        assert!(updated.sensitive);
+        assert!(
+            RuleMatch {
+                source: Some("Terminal".into()),
+                ..Default::default()
+            }
+            .matches(&updated)
+        );
     }
 
     #[test]
@@ -669,6 +713,7 @@ mod tests {
                 }),
             )],
             hook: Some("on_ingress".into()),
+            ..Default::default()
         });
         assert_eq!(shared.get().rules.len(), 1);
         assert_eq!(shared.get().hook.as_deref(), Some("on_ingress"));
@@ -688,7 +733,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gpui-nc-ingress-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let scripts = Arc::new(ScriptEngine::new(dir.clone()));
-        let config = SharedConfig::new(IngressConfig { rules, hook });
+        let config = SharedConfig::new(IngressConfig {
+            rules,
+            hook,
+            ..Default::default()
+        });
         (Gate::new(Arc::new(config), scripts), dir)
     }
 

@@ -8,19 +8,19 @@
 # 每个场景默认跑 1 轮做视觉对照；做性能统计时设 REPLAY_WARMUP=1 REPLAY_ROUNDS=30，
 # 并在关闭录屏的情况下用 Instruments 采集。
 
-set -u
+set -eu
 
 BASE="${NC_URL:-http://127.0.0.1:4770}"
 ROUNDS="${REPLAY_ROUNDS:-1}"
 WARMUP="${REPLAY_WARMUP:-0}"
 
 post() {
-    curl -sS --max-time 5 -X POST -H 'Content-Type: application/json' -d "$2" "$BASE$1"
+    curl -fsS --max-time 5 -X POST -H 'Content-Type: application/json' -d "$2" "$BASE$1"
     printf '\n'
 }
 
 patch_live() {
-    curl -sS --max-time 5 -X PATCH -H 'Content-Type: application/json' -d "$2" "$BASE$1"
+    curl -fsS --max-time 5 -X PATCH -H 'Content-Type: application/json' -d "$2" "$BASE$1"
     printf '\n'
 }
 

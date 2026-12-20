@@ -434,9 +434,32 @@ fn de_actions<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<NotificationAction
         .collect())
 }
 
-/// 一条消息。`read` 与 `withheld` 都不是推送字段。
-/// `read` 只服务于历史；`withheld` 由中心在静默闸门之后写入，
-/// 发送方 JSON 里的同名字段会被入口清掉。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskState {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl TaskState {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Interrupted)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "进行中",
+            Self::Succeeded => "成功",
+            Self::Failed => "失败",
+            Self::Cancelled => "已取消",
+            Self::Interrupted => "状态待确认",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardPayload {
@@ -456,6 +479,14 @@ pub struct CardPayload {
     pub actions: Vec<NotificationAction>,
     #[serde(default)]
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_state: Option<TaskState>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<f64>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -495,6 +526,8 @@ fn is_false(value: &bool) -> bool {
 /// 原地改会把它变成另一条通知。`island` 传 `{}` 归一后即空，等于清掉状态行。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LivePatch {
+    pub task_state: Option<TaskState>,
+    pub task_only: bool,
     pub title: Option<String>,
     pub body: Option<String>,
     pub island: Option<Option<StatusLine>>,
@@ -503,14 +536,26 @@ pub struct LivePatch {
 
 impl LivePatch {
     pub fn is_empty(&self) -> bool {
-        self.title.is_none()
+        self.task_state.is_none()
+            && self.title.is_none()
             && self.body.is_none()
             && self.island.is_none()
             && self.actions.is_none()
     }
 
-    /// 把补丁盖到一条消息上。只碰这四个字段——已读、置顶、决策记录都不动。
+    /// 应用内容或任务状态补丁，保留已读、置顶和决策记录。
     pub fn apply(&self, item: &mut CardPayload) {
+        if let Some(state) = self.task_state {
+            item.task_state = Some(state);
+            if !state.active() {
+                item.island = None;
+                item.remind_at = None;
+                item.timestamp = now_secs();
+                if state == TaskState::Failed {
+                    item.urgency = Urgency::Critical;
+                }
+            }
+        }
         if let Some(title) = &self.title {
             item.title = title.clone();
         }
@@ -538,6 +583,14 @@ pub fn now_secs() -> f64 {
 }
 
 impl CardPayload {
+    pub fn replace_key(&self) -> Option<&str> {
+        if self.task_state.is_some() || self.remind_at.is_some() {
+            None
+        } else {
+            self.grouping_key()
+        }
+    }
+
     /// Swift `CardPayload.groupingKey`：非空 trim 后的组，空白组永不折叠。
     pub fn grouping_key(&self) -> Option<&str> {
         self.group
@@ -557,6 +610,10 @@ impl CardPayload {
             timestamp: now_secs(),
             actions: Vec::new(),
             group: None,
+            source: None,
+            task_state: None,
+            sensitive: false,
+            remind_at: None,
             tags: Vec::new(),
             read: false,
             click_url: None,
@@ -682,6 +739,10 @@ mod tests {
                 },
             ],
             group: Some("g".into()),
+            source: None,
+            task_state: None,
+            sensitive: false,
+            remind_at: None,
             tags: vec!["ci".into()],
             read: true,
             click_url: Some("https://x.example".into()),

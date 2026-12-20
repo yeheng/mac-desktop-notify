@@ -84,6 +84,9 @@ pub fn parse_push(url: &str) -> Result<CardPayload, String> {
     let timeout: Option<f64> = q.get("timeout").and_then(|s| s.parse::<f64>().ok());
     let body = json!({
         "title": q.get("title").cloned().unwrap_or_default(),
+        "source":q.get("source"),
+        "sensitive":parse_flag(q.get("sensitive").map(String::as_str)),
+        "taskState":q.get("taskState"),
         "body": q.get("body"),
         "urgency": q.get("urgency"),
         "timeout": timeout,

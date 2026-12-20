@@ -242,6 +242,47 @@ fn handle_open_urls(cx: &mut App, urls: Vec<String>) {
     }
 }
 
+fn release_version(tag: &str) -> Option<[u32; 3]> {
+    let mut parts = tag.trim_start_matches('v').split('.');
+    let version = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(version)
+}
+
+fn check_release(center: Entity<NotificationCenter>, cx: &mut App) {
+    use std::io::Read;
+    let task = cx.background_spawn(async {
+        let response =
+            ureq::get("https://api.github.com/repos/yeheng/mac-desktop-notify/releases/latest")
+                .set("User-Agent", "MacDesktopNotify")
+                .timeout(std::time::Duration::from_secs(10))
+                .call()
+                .ok()?;
+        let info: serde_json::Value =
+            serde_json::from_reader(response.into_reader().take(256 * 1024)).ok()?;
+        let tag = info["tag_name"].as_str()?;
+        let latest = release_version(tag)?;
+        let current = release_version(option_env!("VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))?;
+        (latest > current).then(|| tag.to_owned())
+    });
+    cx.spawn(async move |cx| {
+        if let Some(version) = task.await {
+            let mut note = model::CardPayload::minimal(format!("通知中心 {version} 可用"));
+            note.group = Some("mdn-release".into());
+            note.click_url =
+                Some("https://github.com/yeheng/mac-desktop-notify/releases/latest".into());
+            note.body_markdown = "查看版本说明与下载".into();
+            center.update(cx, |center, cx| {
+                center.handle_command(center::Command::Deliver(Box::new(note), None), cx)
+            });
+        }
+    })
+    .detach();
+}
+
 pub fn run() {
     let config = Config::load();
     // 额外放行的 URL scheme 是进程级策略：校验闸与历史解码共用一份。
@@ -354,21 +395,30 @@ pub fn run() {
             center.attach_toast_window(toast_handle, cx)
         });
 
+        if config.check_updates {
+            check_release(center.clone(), cx);
+        }
+
         // 开发用：`NC_OPEN_SETTINGS=1` 启动时直接打开设置面板，实机验证和截图
-        // 不用去点托盘。正常启动不设这个变量，面板仍只从托盘进。
-        if std::env::var_os("NC_OPEN_SETTINGS").is_some() {
+        // 不用去点托盘。应用包首次启动时自动展示快速接入。
+        let first_launch = std::env::current_exe().is_ok_and(|path| {
+            path.ends_with("MacDesktopNotify.app/Contents/MacOS/MacDesktopNotify")
+        }) && !config::settings_path().exists()
+            && !config::history_path().exists();
+        if first_launch || std::env::var_os("NC_OPEN_SETTINGS").is_some() {
             open_settings_window(cx);
         }
 
         // 历史面板不在这里开。托盘「历史记录」才开。
         let (tray_tx, mut tray_rx) = futures::channel::mpsc::unbounded();
         if let Some(tray) = StatusTray::install(tray_tx) {
+            tray.apply(&tray_state(center.read(cx), cx));
             cx.set_global(tray);
         } else {
             eprintln!("[tray] 菜单栏图标没装上，历史面板没有入口");
         }
         // 托盘菜单跟着 actor 的状态走：未读数、静默、按组租约。
-        cx.subscribe(&center, |center, _event: &(), cx| {
+        cx.observe(&center, |center, cx| {
             let state = tray_state(center.read(cx), cx);
             if let Some(tray) = cx.try_global::<StatusTray>() {
                 tray.apply(&state);
@@ -442,7 +492,20 @@ fn tray_state(center: &NotificationCenter, cx: &App) -> TrayState {
             push(key);
         }
     }
+    use crate::history_view::HistoryFilter;
+    let count = |filter: HistoryFilter| {
+        center
+            .history()
+            .iter()
+            .filter(|item| filter.matches(item, center))
+            .count()
+    };
     TrayState {
+        mode: center.config.focus_mode,
+        pending: count(HistoryFilter::Pending),
+        running: count(HistoryFilter::Running),
+        issues: count(HistoryFilter::Issues),
+        failed: count(HistoryFilter::Failed),
         unread: center.unread_count(),
         silenced: center.is_silenced(now),
         manually_silenced: center.is_manually_silenced(now),
@@ -460,6 +523,28 @@ fn handle_tray_command(command: TrayCommand, cx: &mut App) {
     let center = slot.center;
     match command {
         TrayCommand::History => open_history_window(cx),
+        TrayCommand::Filter(filter) => {
+            open_history_window(cx);
+            let windows = cx.global::<AppWindows>().clone();
+            if let (Some(handle), Some(view)) = (windows.history_window, windows.history_view) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.reveal_all(window, cx);
+                        view.set_filter(filter, cx);
+                    })
+                });
+            }
+        }
+        TrayCommand::ToggleFocus => center.update(cx, |actor, cx| {
+            use crate::config::FocusMode;
+            let mut config = actor.config.clone();
+            config.focus_mode = if config.focus_mode == FocusMode::Daily {
+                FocusMode::Focus
+            } else {
+                FocusMode::Daily
+            };
+            actor.set_config(config, cx)
+        }),
         TrayCommand::Settings => open_settings_window(cx),
         TrayCommand::Quit => cx.quit(),
         TrayCommand::MarkAllRead => {
@@ -498,4 +583,14 @@ pub(crate) fn send_test_notification(center: &Entity<NotificationCenter>, cx: &m
     center.update(cx, |center, cx| {
         center.handle_command(center::Command::Deliver(Box::new(card), None), cx)
     });
+}
+#[cfg(test)]
+mod tests {
+    #[::core::prelude::v1::test]
+    fn compare_stable_versions() {
+        use super::release_version;
+        assert!(release_version("v0.10.0") > release_version("0.9.5"));
+        assert_eq!(release_version("1.0.0-preview"), None);
+        assert_eq!(release_version("1.0.0.1"), None);
+    }
 }

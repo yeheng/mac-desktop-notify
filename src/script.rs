@@ -112,6 +112,7 @@ pub fn backfill_input(item: &CardPayload) -> Value {
     let mut input = json!({
         "id": item.id.to_string(),
         "title": item.title,
+        "source":item.source, "taskState":item.task_state,
         "body": item.body_markdown,
         "urgency": item.urgency.label(),
     });
@@ -206,6 +207,10 @@ pub fn apply_overlay(
     let mut item = validator::validate(&bytes)
         .map_err(|(_, error)| error["error"].as_str().unwrap_or("回填被拒绝").to_owned())?;
     item.id = original.id;
+    item.task_state = original.task_state;
+    item.sensitive = original.sensitive;
+    item.source.clone_from(&original.source);
+    item.remind_at = original.remind_at;
     item.timestamp = original.timestamp;
     item.read = original.read;
     item.occurrences = original.occurrences;

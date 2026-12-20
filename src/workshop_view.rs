@@ -8,7 +8,7 @@ use gpui_kit::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{Textarea, TextareaState},
+        input::{Input, InputState, Textarea, TextareaState},
         v_flex,
     },
     *,
@@ -21,6 +21,10 @@ use crate::workshop::{self, RunReport};
 pub struct WorkshopState {
     /// 正在编辑的脚本名（空 = 新脚本）。
     pub name: String,
+    filename: Entity<InputState>,
+    input: Entity<InputState>,
+    runs: Vec<String>,
+    running: bool,
     /// 编辑器。
     pub editor: Entity<TextareaState>,
     /// 上一次跑的结果。
@@ -38,9 +42,39 @@ impl WorkshopState {
         });
         Self {
             name: String::new(),
+            filename: cx.new(|cx| InputState::new(window, cx).placeholder("脚本名，不含 .js")),
+            input: cx.new(|cx| InputState::new(window, cx).placeholder("测试输入 JSON，默认 {}")),
+            runs: vec![],
+            running: false,
             editor,
             report: None,
             status: String::new(),
+        }
+    }
+
+    fn save(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) -> bool {
+        let source = self.editor.read(cx).value();
+        let name = self.filename.read(cx).value().trim().to_owned();
+        let result = if self.name != name
+            && crate::model::valid_script(&name)
+            && dir.join(format!("{name}.js")).exists()
+        {
+            Err("同名脚本已存在，请先打开它".to_owned())
+        } else {
+            workshop::write_script(dir, &name, &source)
+        };
+        cx.notify();
+        match result {
+            Ok(()) => {
+                self.status = format!("已保存 {name}");
+                self.name = name;
+                self.report = None;
+                true
+            }
+            Err(error) => {
+                self.status = error;
+                false
+            }
         }
     }
 
@@ -55,6 +89,8 @@ impl WorkshopState {
         match workshop::read_script(dir, name) {
             Ok(source) => {
                 self.name = name.to_owned();
+                self.filename
+                    .update(cx, |field, cx| field.set_value(name.to_owned(), window, cx));
                 self.editor
                     .update(cx, |editor, cx| editor.set_value(source, window, cx));
                 self.status = format!("已打开 {name}");
@@ -64,15 +100,20 @@ impl WorkshopState {
                 self.status = error;
             }
         }
+        cx.notify();
     }
 
     /// 新建一个空脚本。
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.name = String::new();
+        self.input.update(cx, |field, cx| field.clean(window, cx));
+        self.filename
+            .update(cx, |field, cx| field.clean(window, cx));
         self.editor
             .update(cx, |editor, cx| editor.set_value("", window, cx));
         self.report = None;
         self.status = "新脚本（填个名字再保存）".into();
+        cx.notify();
     }
 }
 
@@ -87,6 +128,14 @@ pub fn render(state: &gpui_kit::Entity<WorkshopState>, cx: &mut gpui_kit::App) -
         .w_full()
         .child(script_list(&scripts, state, cx))
         .child(editor_area(state, cx))
+        .children(
+            state
+                .read(cx)
+                .runs
+                .iter()
+                .rev()
+                .map(|line| div().text_xs().child(line.clone())),
+        )
         .child(
             v_flex()
                 .gap_2()
@@ -131,6 +180,36 @@ fn script_list(
                     state.update(cx, |state, cx| state.reset(window, cx));
                 })
         })
+        .child({
+            let state = state.clone();
+            Button::new("workshop-summary")
+                .small()
+                .outline()
+                .label("测试摘要模板")
+                .on_click(move |_, window, cx| {
+                    state.update(cx, |state, cx| {
+                        if !state.editor.read(cx).value().is_empty()
+                            || !state.filename.read(cx).value().is_empty()
+                            || !state.input.read(cx).value().is_empty()
+                            || !state.name.is_empty()
+                        {
+                            state.status = "请先保存当前内容，再点「新建」使用模板".into();
+                        } else {
+                            state
+                                .filename
+                                .update(cx, |f, cx| f.set_value("test_summary", window, cx));
+                            state.editor.update(cx, |e, cx| {
+                                e.set_value(workshop::SUMMARY_TEMPLATE, window, cx)
+                            });
+                            state.input.update(cx, |f, cx| {
+                                f.set_value(r#"{"total":12,"failed":1}"#, window, cx)
+                            });
+                            state.status = "修改失败数后点「运行」，会先保存脚本".into();
+                        }
+                        cx.notify();
+                    });
+                })
+        })
         .children(scripts.iter().map(|script| {
             let state = state.clone();
             let dir = dir.clone();
@@ -162,7 +241,6 @@ fn script_list(
 fn editor_area(state: &gpui_kit::Entity<WorkshopState>, cx: &mut gpui_kit::App) -> gpui_kit::Div {
     let theme = cx.theme().clone();
     let dir = crate::script::scripts_dir();
-    let name = state.read(cx).name.clone();
     let status = state.read(cx).status.clone();
 
     v_flex()
@@ -171,11 +249,12 @@ fn editor_area(state: &gpui_kit::Entity<WorkshopState>, cx: &mut gpui_kit::App) 
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(div().text_sm().child(if name.is_empty() {
-                    "新脚本".to_owned()
-                } else {
-                    name
-                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&state.read(cx).filename).small()),
+                )
                 .child({
                     let state = state.clone();
                     let dir = dir.clone();
@@ -184,16 +263,8 @@ fn editor_area(state: &gpui_kit::Entity<WorkshopState>, cx: &mut gpui_kit::App) 
                         .primary()
                         .label("保存")
                         .on_click(move |_, _, cx| {
-                            state.update(cx, |state, inner| {
-                                let source = state.editor.read(inner).value().to_string();
-                                let name = state.name.trim().to_owned();
-                                match workshop::write_script(&dir, &name, &source) {
-                                    Ok(()) => {
-                                        state.status = format!("已保存 {name}");
-                                        state.report = None;
-                                    }
-                                    Err(error) => state.status = error,
-                                }
+                            state.update(cx, |state, cx| {
+                                state.save(&dir, cx);
                             });
                         })
                 })
@@ -204,23 +275,65 @@ fn editor_area(state: &gpui_kit::Entity<WorkshopState>, cx: &mut gpui_kit::App) 
                         .outline()
                         .label("运行")
                         .on_click(move |_, _, cx| {
-                            let source = state.read(cx).editor.read(cx).value().to_string();
-                            let name = state.read(cx).name.trim().to_owned();
-                            // 先存再跑：跑的就是编辑器里的内容，不是磁盘上的旧版。
-                            let dir = crate::script::scripts_dir();
-                            if !name.is_empty() {
-                                let _ = workshop::write_script(&dir, &name, &source);
+                            let view = state.read(cx);
+                            if view.running {
+                                return;
                             }
-                            let engine = ScriptEngine::new(dir);
-                            let report = workshop::run_script(
-                                &engine,
-                                &name,
-                                &serde_json::json!({}),
-                                std::time::Duration::from_secs(10),
-                            );
-                            state.update(cx, |state, _| {
-                                state.report = Some(report.clone());
-                                state.status = report.summary();
+                            let name = view.filename.read(cx).value().trim().to_owned();
+                            let raw = view.input.read(cx).value();
+                            let input = match serde_json::from_str(if raw.trim().is_empty() {
+                                "{}"
+                            } else {
+                                raw.as_ref()
+                            }) {
+                                Ok(input) => input,
+                                Err(e) => {
+                                    state.update(cx, |state, cx| {
+                                        state.status = format!("输入 JSON 无效 · {e}");
+                                        cx.notify()
+                                    });
+                                    return;
+                                }
+                            };
+                            let dir = crate::script::scripts_dir();
+                            state.update(cx, |state, cx| {
+                                if !state.save(&dir, cx) {
+                                    return;
+                                }
+                                state.running = true;
+                                state.status = "运行中…".into();
+                                cx.notify();
+                                cx.spawn(async move |weak, cx| {
+                                    let target = name.clone();
+                                    let report = cx
+                                        .background_spawn(async move {
+                                            workshop::run_script(
+                                                &ScriptEngine::new(dir),
+                                                &target,
+                                                &input,
+                                                std::time::Duration::from_secs(10),
+                                            )
+                                        })
+                                        .await;
+                                    let _ = weak.update(cx, |state, cx| {
+                                        state.running = false;
+                                        if state.runs.len() >= 5 {
+                                            state.runs.remove(0);
+                                        }
+                                        let time =
+                                            crate::timefmt::format_clock(crate::model::now_secs());
+                                        state.runs.push(format!(
+                                            "{time} · {name} · {}",
+                                            report.summary()
+                                        ));
+                                        if state.name == name {
+                                            state.status = report.summary();
+                                            state.report = Some(report);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
                             });
                         })
                 })
@@ -230,20 +343,46 @@ fn editor_area(state: &gpui_kit::Entity<WorkshopState>, cx: &mut gpui_kit::App) 
                         .small()
                         .danger()
                         .label("删除")
-                        .on_click(move |_, _, cx| {
-                            let name = state.read(cx).name.trim().to_owned();
-                            state.update(cx, |state, _| {
-                                match workshop::delete_script(&dir, &name) {
-                                    Ok(()) => {
-                                        state.name.clear();
-                                        state.status = format!("已删除 {name}");
+                        .on_click(move |_, window, cx| {
+                            let name = state.read(cx).name.clone();
+                            if name.is_empty() {
+                                return;
+                            }
+                            let reply = window.prompt(
+                                PromptLevel::Warning,
+                                "删除脚本？",
+                                Some(&name),
+                                &["取消", "删除"],
+                                cx,
+                            );
+                            let state = state.clone();
+                            let dir = dir.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    if reply.await != Ok(1) {
+                                        return;
                                     }
-                                    Err(error) => state.status = error,
-                                }
-                            });
+                                    let _ = cx.update(|window, cx| {
+                                        state.update(cx, |state, cx| {
+                                            if state.name != name {
+                                                return;
+                                            }
+                                            match workshop::delete_script(&dir, &name) {
+                                                Ok(()) => {
+                                                    state.reset(window, cx);
+                                                    state.status = format!("已删除 {name}");
+                                                }
+                                                Err(error) => state.status = error,
+                                            }
+                                            cx.notify();
+                                        })
+                                    });
+                                })
+                                .detach();
                         })
                 }),
         )
+        .child(Input::new(&state.read(cx).input).small())
         .child(
             h_flex()
                 .h(px(220.))

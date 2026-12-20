@@ -32,7 +32,7 @@ if [ -z "$VERSION" ]; then
 fi
 
 if [ "${NC_SKIP_BUILD:-0}" != "1" ]; then
-  cargo build --release
+  VERSION="$VERSION" cargo build --release
 fi
 
 BIN="${BIN:-target/release/gpui-nc}"
@@ -41,10 +41,17 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
+CLI_BIN="${CLI_BIN:-target/release/mdn}"
+if [ ! -x "$CLI_BIN" ]; then
+  echo "找不到命令行工具：$CLI_BIN" >&2
+  exit 1
+fi
+
 rm -rf "$APP_DIR"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 
 cp "$BIN" "$CONTENTS/MacOS/$APP_NAME"
+cp "$CLI_BIN" "$CONTENTS/MacOS/mdn"
 chmod +x "$CONTENTS/MacOS/$APP_NAME"
 
 sed -e "s/__VERSION__/$VERSION/g" \
@@ -52,12 +59,25 @@ sed -e "s/__VERSION__/$VERSION/g" \
   -e "s/__APP_NAME__/$APP_NAME/g" \
   packaging/Info.plist > "$CONTENTS/Info.plist"
 
-# ad-hoc 签名：没签名的包 Gatekeeper 会拦。CI 上没有开发者证书，
-# ad-hoc 足够——用户第一次打开可能要 `xattr -dr com.apple.quarantine`。
-if command -v codesign >/dev/null 2>&1; then
-  if ! codesign --force --sign - "$APP_DIR" >/dev/null 2>&1; then
-    echo "ad-hoc 签名失败（不影响本机运行）" >&2
+# 未配置 Developer ID 时仅生成本机测试包。
+if [ -n "${MDN_SIGN_IDENTITY:-}" ]; then
+  for file in "$CONTENTS/MacOS/mdn" "$APP_DIR"; do
+    codesign --force --options runtime --timestamp --sign "$MDN_SIGN_IDENTITY" "$file"
+  done
+  codesign --verify --deep --strict "$APP_DIR"
+  if [ -n "${MDN_NOTARY_PROFILE:-}" ]; then
+    ditto -c -k --keepParent "$APP_DIR" "$BUILD_DIR/notarize.zip"
+    xcrun notarytool submit "$BUILD_DIR/notarize.zip" --keychain-profile "$MDN_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP_DIR"
+    xcrun stapler validate "$APP_DIR"
   fi
+elif [ -n "${MDN_NOTARY_PROFILE:-}" ]; then
+  echo "公证需要 MDN_SIGN_IDENTITY" >&2
+  exit 1
+elif command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$CONTENTS/MacOS/mdn"
+  codesign --force --sign - "$APP_DIR"
+  codesign --verify --deep --strict "$APP_DIR"
 fi
 
 echo "打好了：${APP_DIR}（版本 ${VERSION}）"

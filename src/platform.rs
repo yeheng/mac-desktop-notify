@@ -61,6 +61,40 @@ pub fn set_launch_at_login(enabled: bool) -> bool {
     }
 }
 
+/// 用 Quartz 获取指针所在的显示器 ID，避免在 AppKit 和 GPUI 之间换算坐标。
+pub fn pointer_display() -> Option<gpui_kit::DisplayId> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Point {
+        x: f64,
+        y: f64,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreate(source: *const c_void) -> *const c_void;
+        fn CGEventGetLocation(event: *const c_void) -> Point;
+        fn CGGetDisplaysWithPoint(
+            point: Point,
+            max: u32,
+            displays: *mut u32,
+            count: *mut u32,
+        ) -> i32;
+        fn CFRelease(object: *const c_void);
+    }
+    // SAFETY: 事件由 Create 持有，读取位置后释放。列表缓冲区只允许写入一项。
+    unsafe {
+        let event = CGEventCreate(std::ptr::null());
+        if event.is_null() {
+            return None;
+        }
+        let point = CGEventGetLocation(event);
+        CFRelease(event);
+        let (mut id, mut count) = (0, 0);
+        let result = CGGetDisplaysWithPoint(point, 1, &mut id, &mut count);
+        (result == 0 && count == 1).then(|| gpui_kit::DisplayId::new(id.into()))
+    }
+}
+
 #[cfg(not(test))]
 mod macos {
     use objc2::msg_send;

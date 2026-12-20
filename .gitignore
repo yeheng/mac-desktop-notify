@@ -14,3 +14,6 @@ repomix-output.xml
 node_modules/
 dist/
 .local/agent-work/
+!src/bin/
+!src/bin/mdn.rs
+/target/

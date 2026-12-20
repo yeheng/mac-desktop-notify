@@ -2752,6 +2752,7 @@ dependencies = [
 name = "gpui-nc"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "futures",
  "gpui-kit",
  "objc2 0.6.5",

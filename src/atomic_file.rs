@@ -15,41 +15,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    use std::os::unix::fs::OpenOptionsExt;
     let tmp = tmp_path(path);
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    tighten(&tmp)?;
-    std::fs::rename(&tmp, path)?;
-    // rename 保留源文件的权限位，但目录被换过之后仍显式收一次：
-    // 目标路径上可能已经有别的进程写的旧文件。
-    tighten(path)
+    result
 }
 
-/// 临时文件路径：与目标同名加后缀，同目录 → rename 是原子的。
 pub fn tmp_path(path: &Path) -> std::path::PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_owned());
-    name.push_str(".tmp");
-    path.with_file_name(name)
-}
-
-/// 权限收紧到 `0600`。非 Unix 平台跳过（没有权限位这回事）。
-fn tighten(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
+    path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()))
 }
 
 #[cfg(test)]
@@ -62,7 +46,11 @@ mod tests {
         let path = dir.join("history.json");
         write_atomic(&path, b"{\"a\":1}").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":1}");
-        assert!(!tmp_path(&path).exists(), "临时文件不能留在盘上");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "临时文件不能留在盘上"
+        );
         // 覆盖一次：旧内容不能残留。
         write_atomic(&path, b"{\"a\":2}").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":2}");

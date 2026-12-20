@@ -15,6 +15,16 @@ use crate::script::{ScriptEngine, ScriptOutput};
 /// 脚本文件的大小上限。与引擎的 256 KiB 上限一致。
 pub const MAX_SCRIPT_BYTES: u64 = 256 * 1024;
 
+/// 工坊示例只读取输入，不联网、不调用其他脚本。
+pub const SUMMARY_TEMPLATE: &str = r#"const total = Number(input.total || 0);
+const failed = Number(input.failed || 0);
+console.log("失败数", failed);
+return {
+  title: failed ? "测试需要检查" : "测试通过",
+  body: "共 " + total + " 项，失败 " + failed + " 项",
+  urgency: failed ? "critical" : "normal"
+};"#;
+
 /// 一个脚本文件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptInfo {
@@ -199,6 +209,27 @@ mod tests {
         let huge = "x".repeat(MAX_SCRIPT_BYTES as usize + 1);
         assert!(write_script(&dir, "huge", &huge).is_err());
         assert!(list_scripts(&dir).is_empty());
+    }
+
+    #[test]
+    fn summary_template_reflects_the_input() {
+        let dir = temp_dir();
+        write_script(&dir, "summary", SUMMARY_TEMPLATE).unwrap();
+        let engine = ScriptEngine::new(dir.clone());
+        for (failed, urgency) in [(0, "normal"), (1, "critical")] {
+            let report = run_script(
+                &engine,
+                "summary",
+                &json!({"total":12,"failed":failed}),
+                std::time::Duration::from_secs(2),
+            );
+            assert!(report.ok, "{:?}", report.error);
+            assert_eq!(
+                serde_json::from_str::<Value>(&report.result).unwrap()["urgency"],
+                urgency
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

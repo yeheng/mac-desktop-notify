@@ -23,9 +23,8 @@ const ENTER_SETTLE: Duration = Duration::from_millis(210);
 const EXIT_DURATION: Duration = Duration::from_millis(175);
 const STACK_RESPONSE: Duration = Duration::from_millis(175);
 /// 入场起点透明度。从透明淡入，避免首帧闪出一张半透明的卡。
-/// 具体淡入曲线与距离待系统横幅录屏校准。
 const ENTER_START_OPACITY: f32 = 0.;
-/// 滑入距离：Windows 角落从侧面滑入，macOS 右上角从右边缘滑入。
+const MAC_ENTER: Duration = Duration::from_millis(420);
 const SIDE_SLIDE: f32 = 32.;
 
 /// 由投递和原地更新维护的不可变快照。动效只保留引用，不复制正文和动作。
@@ -33,7 +32,7 @@ const SIDE_SLIDE: f32 = 32.;
 pub(crate) struct BannerView {
     center: WeakEntity<NotificationCenter>,
     item: Rc<CardPayload>,
-    copy: ToastCopy,
+    pub(crate) copy: ToastCopy,
     overflow: Option<(f32, usize, bool)>,
     first_frame: Cell<Option<Instant>>,
     /// 最后一次在屏上看到时冻结的倒计时进度。退场后卡片已不在 live 里，
@@ -51,6 +50,15 @@ impl BannerView {
             countdown: Cell::new(None),
         }
     }
+    /// Both renderers share a clock so an uncovered card never re-enters as new.
+    pub(crate) fn begin_presentation(&self, now: Instant) -> (Instant, bool) {
+        if let Some(started) = self.first_frame.get() {
+            return (started, false);
+        }
+        self.first_frame.set(Some(now));
+        (now, true)
+    }
+
     pub(crate) fn set_item(&mut self, item: &CardPayload) {
         self.item = Rc::new(item.clone());
         self.copy = toast_copy(item);
@@ -82,7 +90,7 @@ impl Render for BannerView {
         };
         let style = BannerStyle::resolve(&center.config.toast, cx.theme());
         let body_lines = center.config.toast.body_max_lines;
-        let width = style.text_width(center.config.toast.width);
+        let width = style.text_width();
         let full_text = !captured
             && !frozen
             && match self.overflow {
@@ -127,7 +135,7 @@ impl Render for BannerView {
             content: if captured {
                 None
             } else {
-                center.toast_content(item, &content_center, cx)
+                center.toast_content(item, &content_center, style, cx)
             },
             opacity: 1.,
         }
@@ -154,7 +162,11 @@ struct ExitBanner {
 }
 
 /// 入场方向：Windows 角落和 macOS 右上角从侧面滑入，其余位置沿垂直方向移动。
-pub(crate) fn entry_vector(kind: crate::config::ToastStyle, position: ToastPosition) -> (f32, f32) {
+pub(crate) fn entry_vector(
+    kind: crate::config::ToastStyle,
+    position: ToastPosition,
+    width: f32,
+) -> (f32, f32) {
     let (x, y) = position.normalized();
     if matches!(
         kind,
@@ -164,13 +176,21 @@ pub(crate) fn entry_vector(kind: crate::config::ToastStyle, position: ToastPosit
         ((2. * x - 1.) * SIDE_SLIDE, 0.)
     } else if kind == crate::config::ToastStyle::MacOs && position == ToastPosition::TopRight {
         // 系统横幅从屏幕右边缘滑入：起点在右，向左减速到位。
-        (SIDE_SLIDE, 0.)
+        (width, 0.)
     } else {
         (0., (2. * y - 1.) * 22.)
     }
 }
-pub(crate) fn enter_progress(elapsed: Duration) -> f32 {
-    let t = (elapsed.as_secs_f32() / ENTER_SETTLE.as_secs_f32()).min(1.);
+pub(crate) fn enter_duration(settings: &ToastSettings, position: ToastPosition) -> Duration {
+    if settings.style == crate::config::ToastStyle::MacOs && position == ToastPosition::TopRight {
+        MAC_ENTER
+    } else {
+        ENTER_SETTLE
+    }
+}
+
+pub(crate) fn enter_progress(elapsed: Duration, duration: Duration) -> f32 {
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.);
     1. - (1. - t).powi(3)
 }
 
@@ -198,7 +218,7 @@ fn exit_progress(elapsed: Duration) -> f32 {
     (elapsed.as_secs_f32() / EXIT_DURATION.as_secs_f32()).min(1.)
 }
 
-fn countdown(card: &LiveCard, now: Instant) -> Option<f32> {
+pub(crate) fn countdown(card: &LiveCard, now: Instant) -> Option<f32> {
     if card.hold_until.is_some()
         || card
             .item
@@ -266,6 +286,12 @@ impl Render for ToastRoot {
             return div();
         };
         let center = actor.read(cx);
+        if center.uses_appkit() {
+            self.front = None;
+            self.exiting.clear();
+            self.expanded_ids.clear();
+            return div();
+        }
         let theme = cx.theme();
         let style = crate::card::BannerStyle::resolve(&center.config.toast, theme);
         let position = center.config.position;
@@ -344,6 +370,8 @@ impl Render for ToastRoot {
                 .gap_1()
                 .p_1()
                 .bg(style.background)
+                .border_1()
+                .border_color(style.border)
                 .rounded(px(style.radius.min(10.)))
                 .child(
                     Button::new("toast-collapse")
@@ -437,18 +465,15 @@ impl Render for ToastRoot {
             // 寿命从收到通知时起算。动效从首次可绘制帧起算，避免长帧吞掉入场。
             // 无论屏上有没有正在退场的旧卡，新卡的第一帧都从此刻开始计时；
             // 用 shown_at 会让它带着一段已经过去的时间出生，直接跳到入场中段。
-            let clock = &card.view.read(cx).first_frame;
-            let started = clock.get().unwrap_or_else(|| {
-                clock.set(Some(now));
-                now
-            });
+            let (started, _) = card.view.read(cx).begin_presentation(now);
             let elapsed = now.saturating_duration_since(started);
-            let entering = !reduce_motion && elapsed < ENTER_SETTLE;
+            let duration = enter_duration(&center.config.toast, position);
+            let entering = !reduce_motion && elapsed < duration;
             // 保留实测高度，退场从当前帧的位置接续。
             let continuing = self.front.as_ref().filter(|front| front.item.id == item.id);
             let height =
                 continuing.map_or_else(|| Rc::new(Cell::new(px(0.))), |front| front.height.clone());
-            let (dx, dy) = entry_vector(style.kind, position);
+            let (dx, dy) = entry_vector(style.kind, position, center.config.toast.width);
             let horizontal = dx != 0.;
             let travel = px(dx + dy);
             let start = center.live().len().saturating_sub(VISIBLE_STACK);
@@ -467,6 +492,7 @@ impl Render for ToastRoot {
                         content: center.toast_content(
                             &older_card.item,
                             &WeakEntity::new_invalid(),
+                            style,
                             cx,
                         ),
                         center: None,
@@ -486,7 +512,7 @@ impl Render for ToastRoot {
                         .rounded(px(style.radius))
                         .bg(style.background)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(style.border)
                         .into_any_element()
                 };
                 stack = stack.item(ElementId::Uuid(older_card.item.id), element);
@@ -495,11 +521,24 @@ impl Render for ToastRoot {
             let enter = if reduce_motion {
                 1.
             } else {
-                enter_progress(elapsed)
+                enter_progress(elapsed, duration)
             };
             let offset = entry_offset(travel, enter);
             next_frame |= entering;
             let opacity = enter_opacity(enter);
+            crate::trace::event(
+                "render",
+                format_args!(
+                    "card={} live={} entering={} entering_ms={:.1} offset_x={:.2} offset_y={:.2} opacity={:.3}",
+                    crate::trace::card_seq(item.id),
+                    center.live().len(),
+                    entering,
+                    elapsed.as_secs_f32() * 1000.0,
+                    f32::from(if horizontal { offset } else { px(0.) }),
+                    f32::from(if horizontal { px(0.) } else { offset }),
+                    opacity
+                ),
+            );
             let view = card.view.clone();
             let content =
                 if !entering && !self.exiting.is_empty() && height.get() > px(0.) && !captured {
@@ -532,11 +571,20 @@ impl Render for ToastRoot {
             let front_bounds = front_bounds.clone();
             let weak = self.center.clone();
             let id = item.id;
+            let trace_card = crate::trace::card_seq(id);
             stack = stack.item(
                 ElementId::Uuid(item.id),
                 banner.on_prepaint(move |bounds, window, cx| {
                     front_bounds.set(bounds);
                     if height.replace(bounds.size.height) != bounds.size.height {
+                        crate::trace::event(
+                            "prepaint",
+                            format_args!(
+                                "card={trace_card} height={:.1} width={:.1}",
+                                f32::from(bounds.size.height),
+                                f32::from(bounds.size.width)
+                            ),
+                        );
                         if !bottom {
                             let measured = f32::from(bounds.size.height);
                             cx.defer(move |cx| {
@@ -775,12 +823,12 @@ mod tests {
     #[::core::prelude::v1::test]
     fn enter_eases_out_without_overshoot() {
         let mut last = 0.;
-        for ms in 0..=300 {
-            let next = enter_progress(Duration::from_millis(ms));
+        for ms in 0..=420 {
+            let next = enter_progress(Duration::from_millis(ms), MAC_ENTER);
             assert!((last..=1.).contains(&next));
             last = next;
         }
-        assert_eq!(enter_progress(ENTER_SETTLE), 1.);
+        assert_eq!(enter_progress(MAC_ENTER, MAC_ENTER), 1.);
     }
 
     #[::core::prelude::v1::test]
@@ -802,22 +850,22 @@ mod tests {
     fn macos_top_right_slides_in_from_the_right_edge() {
         use crate::config::ToastStyle;
         assert_eq!(
-            entry_vector(ToastStyle::MacOs, ToastPosition::TopRight),
-            (SIDE_SLIDE, 0.),
+            entry_vector(ToastStyle::MacOs, ToastPosition::TopRight, 356.),
+            (356., 0.),
             "系统默认横幅从右边缘向左滑入"
         );
         assert_eq!(
-            entry_vector(ToastStyle::MacOs, ToastPosition::TopCenter),
+            entry_vector(ToastStyle::MacOs, ToastPosition::TopCenter, 356.),
             (0., -22.),
             "顶部居中仍沿垂直方向"
         );
         assert_eq!(
-            entry_vector(ToastStyle::Legacy, ToastPosition::TopRight),
+            entry_vector(ToastStyle::Legacy, ToastPosition::TopRight, 356.),
             (0., -22.),
             "Legacy 保持原有方向"
         );
         assert_eq!(
-            entry_vector(ToastStyle::Windows11, ToastPosition::BottomRight),
+            entry_vector(ToastStyle::Windows11, ToastPosition::BottomRight, 356.),
             (SIDE_SLIDE, 0.)
         );
     }
@@ -825,16 +873,22 @@ mod tests {
     #[::core::prelude::v1::test]
     fn entry_trajectory_endpoints_and_monotonic_progress() {
         let travel = px(SIDE_SLIDE);
-        assert_eq!(entry_offset(travel, enter_progress(Duration::ZERO)), travel);
-        assert_eq!(entry_offset(travel, enter_progress(ENTER_SETTLE)), px(0.));
-        let start_opacity = enter_opacity(enter_progress(Duration::ZERO));
+        assert_eq!(
+            entry_offset(travel, enter_progress(Duration::ZERO, MAC_ENTER)),
+            travel
+        );
+        assert_eq!(
+            entry_offset(travel, enter_progress(MAC_ENTER, MAC_ENTER)),
+            px(0.)
+        );
+        let start_opacity = enter_opacity(enter_progress(Duration::ZERO, MAC_ENTER));
         assert_eq!(start_opacity, ENTER_START_OPACITY);
-        assert_eq!(enter_opacity(enter_progress(ENTER_SETTLE)), 1.);
+        assert_eq!(enter_opacity(enter_progress(MAC_ENTER, MAC_ENTER)), 1.);
 
         let mut previous_offset = f32::from(travel);
         let mut previous_opacity = start_opacity;
-        for ms in 0..=300 {
-            let enter = enter_progress(Duration::from_millis(ms));
+        for ms in 0..=420 {
+            let enter = enter_progress(Duration::from_millis(ms), MAC_ENTER);
             let offset = f32::from(entry_offset(travel, enter));
             let opacity = enter_opacity(enter);
             assert!((0. ..=f32::from(travel)).contains(&offset));
@@ -851,7 +905,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn interrupted_exit_continues_from_the_current_frame() {
         let travel = px(SIDE_SLIDE);
-        let mid = enter_progress(Duration::from_millis(70));
+        let mid = enter_progress(Duration::from_millis(70), MAC_ENTER);
         let offset = entry_offset(travel, mid);
         let opacity = enter_opacity(mid);
         assert!(f32::from(offset) > 0., "入场中途还在路上");
@@ -892,10 +946,10 @@ mod tests {
                 socket_enabled: false,
                 ..crate::config::Config::default()
             };
-            let store = crate::history_store::NotificationHistoryStore::new(dir.join("history.json"));
-            let scripts = std::sync::Arc::new(crate::script::ScriptEngine::new(
-                dir.join("scripts"),
-            ));
+            let store =
+                crate::history_store::NotificationHistoryStore::new(dir.join("history.json"));
+            let scripts =
+                std::sync::Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
             cx.new(|cx| {
                 NotificationCenter::new(
                     cx,
@@ -908,28 +962,24 @@ mod tests {
             })
         });
         let weak = center.downgrade();
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(
-                    toast_window_options(Bounds {
-                        origin: point(px(0.), px(0.)),
-                        size: size(px(382.), px(2.)),
-                    }),
-                    cx,
-                    move |window, cx| cx.new(|cx| ToastRoot::new(weak, window, cx)),
-                )
-                .expect("open toast window")
-            });
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(
+                toast_window_options(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(382.), px(2.)),
+                }),
+                cx,
+                move |window, cx| cx.new(|cx| ToastRoot::new(weak, window, cx)),
+            )
+            .expect("open toast window")
+        });
         center.update(cx, |center, cx| center.attach_toast_window(handle, cx));
         cx.run_until_parked();
 
         let first = center.update(cx, |center, cx| {
             let card = CardPayload::minimal("先来");
             let id = card.id;
-            center.handle_command(
-                crate::center::Command::Deliver(Box::new(card), None),
-                cx,
-            );
+            center.handle_command(crate::center::Command::Deliver(Box::new(card), None), cx);
             id
         });
         cx.run_until_parked();
@@ -938,9 +988,8 @@ mod tests {
             window.render_frame(cx);
         })
         .expect("window");
-        // 走进场中段后把第一张关掉，留下退场卡。
-        cx.background_executor
-            .advance_clock(Duration::from_millis(60));
+        // 整宽滑入到关闭键可见后再点击，此时仍未落位。
+        cx.background_executor.advance_clock(MAC_ENTER * 3 / 4);
         cx.update_window(handle, |_, window, cx| {
             window.bounds_changed(cx);
             window.render_frame(cx);
@@ -958,10 +1007,7 @@ mod tests {
         let second = center.update(cx, |center, cx| {
             let card = CardPayload::minimal("后来");
             let id = card.id;
-            center.handle_command(
-                crate::center::Command::Deliver(Box::new(card), None),
-                cx,
-            );
+            center.handle_command(crate::center::Command::Deliver(Box::new(card), None), cx);
             id
         });
         cx.run_until_parked();
@@ -985,7 +1031,11 @@ mod tests {
         .expect("window");
         cx.update(|cx| {
             let center = center.read(cx);
-            let live = center.live().iter().find(|card| card.item.id == second).unwrap();
+            let live = center
+                .live()
+                .iter()
+                .find(|card| card.item.id == second)
+                .unwrap();
             assert_eq!(
                 live.view.read(cx).first_frame.get(),
                 Some(render_now),
