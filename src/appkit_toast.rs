@@ -188,7 +188,7 @@ pub(crate) fn handle_event(
             center.click_banner(id, cx)
         }
         HISTORY if center.config.toast.backend == ToastBackend::AppKit => {
-            cx.defer(|cx| crate::app::open_history_window(cx))
+            cx.defer(crate::app::open_history_window)
         }
         HISTORY
             if center.config.toast.backend == ToastBackend::Island

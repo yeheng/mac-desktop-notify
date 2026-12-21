@@ -295,7 +295,7 @@ pub(crate) fn handle(
             if !active.editing() && comment.is_empty() {
                 c.hide_island(cx);
             }
-            cx.defer(|cx| crate::app::open_history_manager(cx));
+            cx.defer(crate::app::open_history_manager);
             return;
         }
     }
