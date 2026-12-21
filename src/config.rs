@@ -174,13 +174,19 @@ pub enum ToastBackend {
     #[default]
     Gpui,
     AppKit,
+    Island,
 }
 
 impl ToastBackend {
+    pub fn uses_appkit(self) -> bool {
+        matches!(self, Self::AppKit | Self::Island)
+    }
+
     pub fn mac_layout(self) -> (f32, f32) {
         match self {
             Self::Gpui => (356., 16.),
             Self::AppKit => (343., 17.),
+            Self::Island => (448., 8.),
         }
     }
 }
@@ -704,6 +710,14 @@ fn env_flag_from(name: &str, env: &impl Fn(&str) -> Option<String>) -> Option<bo
 }
 
 impl Config {
+    pub fn toast_position(&self) -> ToastPosition {
+        if self.toast.backend == ToastBackend::Island {
+            ToastPosition::TopCenter
+        } else {
+            self.position
+        }
+    }
+
     /// 默认值 → 文件 → 环境变量。读不动的设置文件忽略而不是覆盖。
     pub fn load() -> Self {
         Self::load_from(&settings_path())
@@ -774,6 +788,7 @@ impl Config {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "gpui" => self.toast.select_backend(ToastBackend::Gpui),
                 "appkit" => self.toast.select_backend(ToastBackend::AppKit),
+                "island" => self.toast.select_backend(ToastBackend::Island),
                 _ => {}
             }
         }
@@ -1172,6 +1187,24 @@ mod tests {
         .sanitized();
         assert_eq!(fixed.start, "22:00");
         assert_eq!(fixed.end, "08:00");
+    }
+
+    #[test]
+    fn island_preserves_preferred_position_and_custom_width() {
+        let mut config = Config {
+            position: ToastPosition::BottomLeft,
+            ..Default::default()
+        };
+        config.toast.width = 420.;
+        config.apply_env_with(&|key| (key == "NC_TOAST_BACKEND").then(|| "island".into()));
+        assert!(config.toast.backend.uses_appkit());
+        assert_eq!(config.toast_position(), ToastPosition::TopCenter);
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["toast"]["backend"], "island");
+        let mut restored: Config = serde_json::from_value(saved).unwrap();
+        restored.toast.select_backend(ToastBackend::AppKit);
+        assert_eq!(restored.toast_position(), ToastPosition::BottomLeft);
+        assert_eq!(restored.toast.width, 420.);
     }
 
     #[test]

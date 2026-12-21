@@ -564,6 +564,7 @@ pub struct NotificationCenter {
     timing: DwellTiming,
     /// 横幅窗口（Root 包着 `ToastRoot`，所以这里只拿 Any 句柄）。
     toast_window: Option<AnyWindowHandle>,
+    pub(crate) island_page: Option<Box<crate::appkit_toast::island::Page>>,
     native_toast: Option<crate::appkit_toast::Panel>,
     toast_height: Option<f32>,
     measured_toast: Option<(Uuid, f32)>,
@@ -668,6 +669,7 @@ impl NotificationCenter {
             group_silence: BTreeMap::new(),
             timing,
             toast_window: None,
+            island_page: None,
             native_toast: None,
             toast_height: None,
             measured_toast: None,
@@ -846,7 +848,7 @@ impl NotificationCenter {
             self.sync_schedules(cx);
         }
         let theme_changed = previous.theme != self.config.theme
-            || previous.position != self.config.position
+            || previous.toast_position() != self.config.toast_position()
             || previous.toast.width != self.config.toast.width
             || previous.toast.margin != self.config.toast.margin
             || previous.toast.corner_inset != self.config.toast.corner_inset;
@@ -859,11 +861,13 @@ impl NotificationCenter {
             refresh_appearance(&self.config, None, cx);
         }
         if previous.toast.backend != self.config.toast.backend {
+            self.native_toast = None;
+            self.island_page = None;
             self.set_expanded(false, cx);
             self.measured_toast = None;
             self.toast_shrink = None;
         }
-        let rebuild = previous.position != self.config.position
+        let rebuild = previous.toast_position() != self.config.toast_position()
             || previous.toast.width != self.config.toast.width
             || previous.toast.margin != self.config.toast.margin;
         if previous.follow_pointer != self.config.follow_pointer {
@@ -927,7 +931,7 @@ impl NotificationCenter {
         self.toast_height_estimated = false;
         self.toast_shrink = None;
         self.stack_hovered = false;
-        let position = self.config.position;
+        let position = self.config.toast_position();
         let display_id = self.toast_display;
         let toast = self.config.toast.clone();
         let weak = cx.weak_entity();
@@ -1020,15 +1024,16 @@ impl NotificationCenter {
             .island
             .as_ref()
             .is_some_and(|s| s.progress.is_some());
+        let has_detail = has_progress || !copy.context.is_empty();
         let extra_actions = self.live.len() > 1
+            || (has_detail && row_width < crate::card::MIN_INLINE_FOOTER)
             || crate::card::body_overflows(&copy.body, row_width, self.config.toast.body_max_lines);
         // Stack and full-text links share the footer unless there is metadata or too little room.
-        let extra =
-            if extra_actions && (has_progress || !copy.context.is_empty() || row_width < 280.) {
-                28.
-            } else {
-                0.
-            };
+        let extra = if extra_actions && (has_detail || row_width < 280.) {
+            28.
+        } else {
+            0.
+        };
         let wait_status_height = if card.is_ask { 24.0 } else { 0.0 };
         let skin = crate::card::BannerStyle::metrics(&self.config.toast);
         let height = extra
@@ -1514,7 +1519,7 @@ impl NotificationCenter {
         self.deliver(diagnostic, cx);
     }
 
-    fn retryable(&self, id: Uuid) -> Option<&ActionResolution> {
+    pub(crate) fn retryable(&self, id: Uuid) -> Option<&ActionResolution> {
         let item = self.log.get(id)?;
         let resolution = item.resolution.as_ref()?;
         let action = item.actions.get(resolution.action_index)?;
@@ -1899,7 +1904,7 @@ impl NotificationCenter {
         } else if !item.actions.is_empty() {
             // 底部锚点的横幅贴屏幕下沿，菜单往上开；顶部锚点的往下开，
             // 窗口会因此长高（见 option_menu_extra_height）。
-            let anchor = if self.config.position.is_bottom() {
+            let anchor = if self.config.toast_position().is_bottom() {
                 Anchor::BottomRight
             } else {
                 Anchor::TopRight
@@ -2277,8 +2282,26 @@ impl NotificationCenter {
         cx.notify();
     }
 
+    pub(crate) fn show_island(
+        &mut self,
+        page: Option<crate::appkit_toast::island::Page>,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_menu = None;
+        self.stack_hovered = false;
+        self.island_page = page.map(Box::new);
+        if self.island_page.is_some() {
+            let now = cx.background_executor().now();
+            for card in &mut self.live {
+                card.pause_countdown(now)
+            }
+            self.start_ticker(cx);
+        }
+        self.fit_toast_window(cx);
+    }
+
     pub(crate) fn uses_appkit(&self) -> bool {
-        self.config.toast.backend == crate::config::ToastBackend::AppKit && !self.expanded_stack
+        self.config.toast.backend.uses_appkit() && !self.expanded_stack
     }
 
     fn refresh_toast_window(&self, cx: &mut Context<Self>) {
@@ -2367,7 +2390,7 @@ impl NotificationCenter {
 
     // ── 点击 / 动作 ─────────────────────────────────────────────────────
 
-    fn tap(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub(crate) fn tap(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let click_url = self.find_item(id).and_then(|item| item.click_url);
         if let Some(url) = click_url {
             cx.open_url(&url);
@@ -2501,7 +2524,7 @@ impl NotificationCenter {
     }
 
     /// 消息可能只在历史里（历史面板的按钮）：照样执行，只标已读、不退役。
-    fn find_item(&self, id: Uuid) -> Option<CardPayload> {
+    pub(crate) fn find_item(&self, id: Uuid) -> Option<CardPayload> {
         self.live
             .iter()
             .find(|c| c.item.id == id)
@@ -2511,7 +2534,7 @@ impl NotificationCenter {
 
     /// 执行第 `action` 个动作，并把这次决策记进历史。屏上的卡随动作退役
     /// （标已读）；只在历史里的条目只标已读。
-    fn perform_action(
+    pub(crate) fn perform_action(
         &mut self,
         card: Uuid,
         action: usize,
@@ -2895,7 +2918,7 @@ impl NotificationCenter {
             // 定时静默的边界要有人盯着：到点得告诉订阅者状态变了。
             || self.config.quiet_hours.enabled
             || self.scheduler.is_active()
-            || (self.config.privacy.redact_when_captured && !self.live.is_empty())
+            || (self.config.privacy.redact_when_captured && (!self.live.is_empty() || self.island_page.is_some()))
             || self.live.iter().any(|card| {
                 card.remaining.is_some() || card.age_out_at.is_some() || card.hold_until.is_some()
             })
@@ -2957,7 +2980,10 @@ impl NotificationCenter {
             self.broadcast_silence(cx);
             cx.notify();
         }
-        let stack_hovered = self.stack_hovered || self.expanded_stack || self.toast_menu.is_some();
+        let stack_hovered = self.stack_hovered
+            || self.expanded_stack
+            || self.island_page.is_some()
+            || self.toast_menu.is_some();
         let comment_card = self.comment.as_ref().map(|draft| draft.card);
         let option_card = self.option_menu_open.map(|(card, _)| card);
         let held_by_stack = |card: &LiveCard| {
@@ -3229,7 +3255,7 @@ impl NotificationCenter {
     ///
     /// 底部锚点的横幅窗口本来就是整屏高，菜单往上开就行，不用加高。
     fn option_menu_extra_height(&self) -> f32 {
-        if self.config.position.is_bottom() {
+        if self.config.toast_position().is_bottom() {
             return 0.0;
         }
         let Some((card, index)) = self.option_menu_open else {
@@ -3304,8 +3330,12 @@ impl NotificationCenter {
                 }
                 self.toast_height = Some(TOAST_HIDDEN_H);
             }
-            if self.native_toast.is_none() && !self.live.is_empty() {
-                self.native_toast = Some(crate::appkit_toast::Panel::live(cx));
+            if self.native_toast.is_none() && (!self.live.is_empty() || self.island_page.is_some())
+            {
+                self.native_toast = Some(crate::appkit_toast::Panel::live(
+                    self.config.toast.backend,
+                    cx,
+                ));
             }
             if let Some(panel) = &self.native_toast {
                 panel.refresh(self, cx, true);
@@ -3327,7 +3357,7 @@ impl NotificationCenter {
         let mut from_measurement = false;
         let raw = if self.live.is_empty() {
             TOAST_HIDDEN_H
-        } else if self.config.position.is_bottom() {
+        } else if self.config.toast_position().is_bottom() {
             screen
         } else if self.expanded_stack {
             let count = self.live.len() - self.pending_toasts.len();
@@ -3353,7 +3383,7 @@ impl NotificationCenter {
             from_measurement && self.toast_height_estimated && self.toast_shrink.is_none();
         let decision = if self.expanded_stack
             || cx.reduce_motion()
-            || (self.config.position.is_bottom() && raw != TOAST_HIDDEN_H)
+            || (self.config.toast_position().is_bottom() && raw != TOAST_HIDDEN_H)
             || corrects_estimate
         {
             self.toast_shrink = None;
@@ -3451,6 +3481,9 @@ impl NotificationCenter {
 
     /// 一次历史迁移：WS 未读帧（只在变化时）、防抖落盘、通知观察者。
     fn after_history_change(&mut self, cx: &mut Context<Self>) {
+        if self.island_page.is_some() {
+            self.fit_toast_window(cx)
+        }
         self.update_next_reminder();
         if self.next_reminder.is_some() {
             self.start_ticker(cx)
@@ -3662,7 +3695,7 @@ pub fn apply_theme_settings(config: &Config, cx: &mut App) {
     Theme::update(cx, |theme| {
         overlay_theme(&config.theme, theme);
         let inset = config.toast.corner_clearance(f32::from(theme.radius_lg));
-        theme.notification.placement = toast_anchor(config.position);
+        theme.notification.placement = toast_anchor(config.toast_position());
         theme.notification.margins = gpui_kit::component::Edges {
             top: px(inset),
             ..gpui_kit::component::Edges::all(px(0.))
@@ -3932,6 +3965,105 @@ mod tests {
                 px(24.0),
                 "圆角变大后上沿留白要跟着抬，否则上圆角又被裁掉"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn island_reply_and_history_navigate_independently(cx: &mut TestAppContext) {
+        use crate::appkit_toast::{EXPAND, handle_event, island};
+        use crate::history_view::HistoryFilter;
+
+        fn click(
+            c: &mut NotificationCenter,
+            label: &str,
+            cx: &mut Context<NotificationCenter>,
+        ) -> Uuid {
+            assert!(!c.expanded_stack && c.uses_appkit());
+            let p = c.island_page.as_ref().unwrap();
+            let token = p.token;
+            let mut rows = vec![];
+            let data = p.render(c, cx, &mut rows);
+            let button = data["buttons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b[1].as_str().unwrap().ends_with(label))
+                .unwrap();
+            island::handle(
+                c,
+                token,
+                button[0].as_i64().unwrap() as i32,
+                rows.first().copied(),
+                "同意".into(),
+                cx,
+            );
+            token
+        }
+        center(cx).update(cx, |c, cx| {
+            c.config.toast.backend = crate::config::ToastBackend::Island;
+            let mut ask = item("部署");
+            let id = ask.id;
+            let mut action = reply_action(
+                "批准",
+                vec![option("预发", "staging"), option("生产", "prod")],
+            );
+            action.wants_comment = true;
+            ask.actions = vec![action];
+            c.ask(ask, Duration::from_secs(30), WaitSink::Broadcast, cx);
+            handle_event(c, id, EXPAND, cx);
+            let form = |c: &NotificationCenter, cx: &App| {
+                c.island_page.as_ref().unwrap().render(c, cx, &mut vec![])
+            };
+            let before = form(c, cx);
+            assert_eq!(before["needsChoice"], true);
+            assert!(before["comment"].is_string());
+            click(c, "确认批准", cx);
+            assert!(c.has_waiters(id));
+            click(c, "预发", cx);
+            let old = click(c, "生产", cx);
+            let after = form(c, cx);
+            assert_eq!(after["needsChoice"], false);
+            assert_eq!(before["comment"], after["comment"]);
+            assert_eq!(after["selected"], after["buttons"][1][0]);
+            island::handle(c, old, EXPAND, None, String::new(), cx);
+            assert!(c.has_waiters(id));
+            click(c, "确认批准", cx);
+            let result = c.history()[0].resolution.as_ref().unwrap();
+            assert_eq!(result.comment.as_deref(), Some("同意"));
+            assert_eq!(result.option, Some(option("生产", "prod")));
+            assert!(c.island_page.is_none() && c.live().is_empty());
+            c.show_island(Some(island::Page::history(HistoryFilter::All)), cx);
+            click(c, "部署", cx);
+            let page = c.island_page.as_ref().unwrap();
+            assert_eq!(page.render(c, cx, &mut vec![])["title"], "部署");
+            island::handle(c, page.token, EXPAND, None, String::new(), cx);
+            let page = c.island_page.as_ref().unwrap();
+            assert_eq!(page.render(c, cx, &mut vec![])["source"], "通知历史");
+            c.config.focus_mode = crate::config::FocusMode::Presentation;
+            assert!(!page.render(c, cx, &mut vec![]).to_string().contains("部署"));
+            c.config.focus_mode = crate::config::FocusMode::Daily;
+            c.show_island(None, cx);
+            let mut ask = item("审批");
+            let id = ask.id;
+            let mut reject = reply_action("驳回", vec![]);
+            reject.wants_comment = true;
+            reject.style = ActionStyle::Danger;
+            ask.actions = vec![reply_action("允许", vec![]), reject];
+            c.ask(ask, Duration::from_secs(30), WaitSink::Broadcast, cx);
+            handle_event(c, id, EXPAND, cx);
+            assert!(form(c, cx)["comment"].is_null());
+            click(c, "驳回", cx);
+            assert_eq!(form(c, cx)["danger"], true);
+            island::handle(
+                c,
+                c.island_page.as_ref().unwrap().token,
+                EXPAND,
+                None,
+                String::new(),
+                cx,
+            );
+            assert!(form(c, cx)["comment"].is_null());
+            assert!(c.has_waiters(id));
         });
     }
 

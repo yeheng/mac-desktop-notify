@@ -897,7 +897,8 @@ impl SettingsView {
                     .map(|(_, label)| label.clone())
                     .unwrap_or_else(|| value.clone());
                 let write = write.clone();
-                Button::new("btn")
+                // The popover shares its trigger ID. Use the original row index even when filtered.
+                Button::new(SharedString::from(format!("dropdown-{key}-{row_ix}")))
                     .accessibility_label(format!("{title}: {label}"))
                     .label(label)
                     .dropdown_caret(true)
@@ -1101,10 +1102,10 @@ impl SettingsView {
         let style = BannerStyle::resolve(&d.toast, cx.theme());
         let sample = test_card(kind);
         let content = sample_content(&sample, style, cx);
-        let (anchor_x, _) = d.position.normalized();
+        let (anchor_x, _) = d.toast_position().normalized();
         let anchor = position_options()
             .into_iter()
-            .find(|(k, _)| k.as_ref() == d.position.as_str())
+            .find(|(k, _)| k.as_ref() == d.toast_position().as_str())
             .map(|(_, label)| label)
             .unwrap_or_default();
         let mut tabs = h_flex().flex_wrap().gap_1();
@@ -1202,10 +1203,12 @@ impl SettingsView {
                             width,
                             if dirty {
                                 "未应用"
-                            } else if d.toast.backend == crate::config::ToastBackend::AppKit {
-                                "AppKit"
                             } else {
-                                "GPUI"
+                                match d.toast.backend {
+                                    crate::config::ToastBackend::Island => "灵动岛",
+                                    crate::config::ToastBackend::AppKit => "AppKit",
+                                    crate::config::ToastBackend::Gpui => "GPUI",
+                                }
                             }
                         )))
                         .child(
@@ -1219,7 +1222,7 @@ impl SettingsView {
                                         let _ = previous.update(cx, |_, w, _| w.remove_window());
                                     }
                                     this.native_trial = None;
-                                    if d.toast.backend == crate::config::ToastBackend::AppKit {
+                                    if d.toast.backend.uses_appkit() {
                                         this.native_trial = Some(
                                             crate::appkit_toast::Panel::trial(&d, &sample, cx),
                                         );
@@ -1958,25 +1961,27 @@ fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
                     vec![
                         ("gpui".into(), "GPUI".into()),
                         ("appkit".into(), "AppKit（实验）".into()),
+                        ("island".into(), "灵动岛（AppKit）".into()),
                     ],
                     |d| {
                         match d.toast.backend {
                             ToastBackend::Gpui => "gpui",
                             ToastBackend::AppKit => "appkit",
+                            ToastBackend::Island => "island",
                         }
                         .into()
                     },
                     |d, v| {
-                        d.toast.select_backend(if v == "appkit" {
-                            ToastBackend::AppKit
-                        } else {
-                            ToastBackend::Gpui
+                        d.toast.select_backend(match v.as_str() {
+                            "island" => ToastBackend::Island,
+                            "appkit" => ToastBackend::AppKit,
+                            _ => ToastBackend::Gpui,
                         })
                     },
                 ),
             )
-            .description("AppKit 仿照 macOS 通知中心，悬停显示操作。用桌面试弹查看原生效果。展开和审批使用 GPUI。")
-            .keywords(["AppKit", "GPUI", "原生", "渲染"]),
+            .description("灵动岛固定在屏幕顶部中央，悬停展开。上方为 GPUI 示意，点「桌面试弹」查看原生效果。")
+            .keywords(["AppKit", "GPUI", "原生", "渲染", "灵动岛", "island"]),
         )
         .row(Row::new(
             "系统风格",
@@ -2086,7 +2091,7 @@ fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
                             },
                         ),
                     )
-                    .description("横幅靠屏幕的哪个角")
+                    .description("切换到灵动岛时保留此设置，切回其他横幅后生效")
                     .keywords(["位置", "position", "角落"]),
                 )
                 .row(
@@ -2507,7 +2512,7 @@ fn test_card(kind: TestCard) -> CardPayload {
         },
         TestCard::Choice => CardPayload {
             body_markdown:
-                "带选项的动作是下拉：挑一项，需要的话写一句批注，选择和批注一起写进回执。".into(),
+                "选择部署环境，可附上批注。确认后，环境和批注会一起写入回执。".into(),
             group: Some("demo".into()),
             tags: vec!["demo".into()],
             timeout: Some(60.0),
@@ -3372,6 +3377,41 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
         choose_style(&mut restored, ToastStyle::Windows10);
         assert_eq!(restored.toast.width, 390.);
+    }
+
+    #[gpui_kit::test]
+    fn banner_dropdowns_open_only_their_own_menu(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.toast.backend = crate::config::ToastBackend::AppKit;
+        let (_, handle, view) =
+            open_panel(cx, dir.path().join("settings.json"), config, dir.path());
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |v, cx| v.select_page(2, cx));
+            w.render_frame(cx);
+            w.click("dropdown-2-0-0", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find_all_by_label("GPUI").len(), 1);
+            assert_eq!(w.find_all_by_label("灵动岛（AppKit）").len(), 1);
+            assert!(w.find_all_by_label("Windows 11").is_empty());
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, "escape");
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("dropdown-2-0-1", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find_all_by_label("Windows 11").len(), 1);
+            assert!(w.find_all_by_label("GPUI").is_empty());
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle, "down down enter");
+        cx.update(|cx| {
+            let draft = view.read(cx).draft.read(cx);
+            assert_eq!(draft.toast.style, ToastStyle::Windows11);
+            assert_eq!(draft.toast.backend, crate::config::ToastBackend::AppKit);
+        });
     }
 
     #[gpui_kit::test]

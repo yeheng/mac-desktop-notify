@@ -37,7 +37,7 @@ const BODY_LINE: f32 = 20.0;
 const COMMENT_ROW: f32 = 40.0;
 /// 动作按钮行（1~3 个按钮横排，全部走 content 槽）。
 pub const ACTION_ROW: f32 = 40.0;
-/// `island` 状态行 + 进度条。
+/// 进度条和上方间距，状态文字共用底行。
 pub const ISLAND_ROW: f32 = 10.0;
 /// 失败诊断卡的重试行。
 const SYSTEM_ROW: f32 = 34.0;
@@ -179,6 +179,9 @@ pub fn toast_copy(item: &CardPayload) -> ToastCopy {
     }
 }
 
+/// Leave room for a short source and a three-digit percentage beside the controls.
+pub(crate) const MIN_INLINE_FOOTER: f32 = CONTROLS_WIDTH + 124.;
+
 /// 顶部横幅窗口在首次布局前的高度估算。
 pub fn toast_card_height(
     copy: &ToastCopy,
@@ -186,7 +189,7 @@ pub fn toast_card_height(
     body_max_lines: usize,
     action_rows: usize,
     commenting: bool,
-    has_island: bool,
+    has_progress: bool,
     system_rows: usize,
 ) -> f32 {
     // 最深一层会比窗口窄 10%。
@@ -196,7 +199,7 @@ pub fn toast_card_height(
     if !copy.body.is_empty() {
         height += BANNER_GAP + BODY_LINE * banner_lines(&copy.body, inner, body_max_lines) as f32;
     }
-    if has_island {
+    if has_progress {
         height += ISLAND_ROW;
     }
     if commenting {
@@ -444,7 +447,9 @@ impl BannerCard<'_> {
                     });
                 })
             });
-        let extra_actions = full_text || self.stack_count > 1;
+        let extra_actions = full_text
+            || self.stack_count > 1
+            || (has_detail && style.inner_width < MIN_INLINE_FOOTER);
         let mut controls = Some(controls);
         let footer = h_flex()
             .w_full()

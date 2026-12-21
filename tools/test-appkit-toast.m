@@ -3,7 +3,7 @@
 #include <assert.h>
 
 static int received;
-static void event(const void *context, int action) {
+static void event(const void *context, int action, const void *bytes, size_t len) {
     assert(context == &received);
     received = action;
 }
@@ -17,7 +17,7 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        void *handle = mdn_panel_create(event, &received);
+        void *handle = mdn_panel_create(event, &received, false);
         NSPanel *panel = (__bridge NSPanel *)handle;
         MDNToastView *view = (MDNToastView *)panel.contentView;
         NSMutableDictionary *data = [@{
@@ -137,6 +137,7 @@ int main(int argc, const char **argv) {
         data[@"margin"] = @16;
         data[@"x"] = @0;
         data[@"bottom"] = @YES;
+        data[@"reduce"] = @NO;
         show(handle, data);
         assert(NSMinX(panel.frame) == round(NSMinX(view.target.visibleFrame) + 16));
         assert(NSMinY(panel.frame) == round(NSMinY(view.target.visibleFrame) + 16));
@@ -157,6 +158,102 @@ int main(int argc, const char **argv) {
         assert(!panel.visible && !view.message.stringValue.length);
         mdn_panel_destroy(handle);
         assert(!view.callback);
-        puts("AppKit panel checks passed");
+        handle = mdn_panel_create(event, &received, true);
+        panel = (__bridge NSPanel *)handle;
+        view = (MDNToastView *)panel.contentView;
+        data[@"bottom"] = data[@"hidden"] = @NO;
+        data[@"x"] = @0.5;
+        data[@"title"] = @"正在打包";
+        data[@"compactAfter"] = @0.55;
+        data[@"width"] = @448;
+        data[@"source"] = @"BuildKit";
+        data[@"percent"] = @"65%";
+        data[@"taskProgress"] = @YES;
+        data[@"enter"] = @YES;
+        show(handle, data);
+        mdn_panel_progress(handle, 0.65, 0);
+        CGFloat edge = NSMaxY(panel.frame);
+        assert(edge == NSMaxY(view.target.frame));
+        assert(fabs(NSMidX(panel.frame) - NSMidX(view.target.frame)) <= 0.5);
+        assert(view.island && [view.layer.mask animationForKey:@"shape"]);
+        assert(NSWidth(panel.frame) == 448 && !view.message.hidden);
+        assert(NSMaxX(view.source.frame) < (NSWidth(panel.frame) - view.notchWidth) / 2);
+        assert(NSMinX(view.percent.frame) > (NSWidth(panel.frame) + view.notchWidth) / 2);
+        assert(NSMaxY(view.titleLabel.frame) <= NSHeight(panel.frame) - view.barHeight);
+        data[@"enter"] = @NO;
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.44]];
+        show(handle, data);
+        mdn_panel_progress(handle, 0.65, 0);
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.48]];
+        if (!NSWorkspace.sharedWorkspace.voiceOverEnabled && !view.hovered) {
+            assert(view.compact && view.message.hidden && NSHeight(panel.frame) == view.barHeight);
+            assert(NSWidth(panel.frame) < 448 && NSMaxY(panel.frame) == edge);
+            assert(fabs(NSWidth(view.meter.fill.bounds) - NSWidth(view.meter.frame) * 0.65) < 0.01);
+            assert(NSMaxX(view.titleLabel.frame) < (NSWidth(panel.frame) - view.notchWidth) / 2);
+            [view mouseEntered:mouse];
+            assert(view.compact);
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.18]];
+            assert(!view.compact && !view.message.hidden && !view.more.hidden);
+            assert(NSWidth(panel.frame) == 448 && NSMaxY(panel.frame) == edge);
+            [view mouseExited:mouse];
+        }
+        [data removeObjectForKey:@"compactAfter"];
+        data[@"page"] = @YES;
+        data[@"buttons"] = @[@[@1000, @"第一条"], @[@1001, @"第二条"]];
+        show(handle, data);
+        assert(NSMaxY(panel.frame) == edge && NSMinY(view.controls[0].frame) > NSMaxY(view.controls[1].frame));
+        [view.controls[1] performClick:nil]; assert(received == 1001);
+        data[@"form"] = data[@"needsChoice"] = @YES;
+        data[@"close"] = data[@"more"] = data[@"taskProgress"] = @NO;
+        data[@"title"] = @"部署到哪个环境？";
+        data[@"body"] = @"构建 #128 已通过测试，可以发布。";
+        data[@"detail"] = @"";
+        data[@"percent"] = @"45 秒";
+        data[@"expand"] = @"取消";
+        data[@"buttons"] = @[@[@40, @"预发"], @[@41, @"生产"], @[@50, @"确认部署"]];
+        data[@"comment"] = @"draft";
+        show(handle, data);
+        assert(!view.controls.lastObject.enabled && !view.commentLabel.hidden);
+        assert(NSMinY(view.controls[0].frame) == NSMinY(view.controls[1].frame));
+        assert(NSMinY(view.controls[1].frame) > NSMaxY(view.comment.frame));
+        assert(NSMinY(view.comment.frame) > NSMaxY(view.controls[2].frame));
+        assert(!NSIntersectsRect(view.expand.frame, view.controls[2].frame));
+        NSRect original = panel.frame;
+        view.comment.stringValue = @"同意";
+        data[@"selected"] = @40;
+        data[@"needsChoice"] = @NO;
+        show(handle, data);
+        assert(view.controls.lastObject.enabled && view.controls[0].layer.borderWidth == 1);
+        data[@"selected"] = @41;
+        show(handle, data);
+        assert([view.comment.stringValue isEqualToString:@"同意"]);
+        assert(NSEqualRects(original, panel.frame) && view.controls[0].layer.borderWidth == 0);
+        assert(view.controls[1].layer.borderWidth == 1);
+        [view.controls[2] performClick:nil]; assert(received == MDNConfirm);
+        data[@"width"] = @320;
+        data[@"buttons"] = @[@[@40, @"这是一个很长的选项标题，应该独占一行"], @[@41, @"生产"], @[@50, @"确认部署"]];
+        show(handle, data);
+        assert(NSMinY(view.controls[0].frame) > NSMaxY(view.controls[1].frame));
+        assert(NSMinY(view.controls[1].frame) > NSMaxY(view.comment.frame));
+        [data removeObjectsForKeys:@[@"page", @"comment", @"buttons", @"form", @"selected", @"needsChoice"]];
+        data[@"hidden"] = @YES;
+        data[@"title"] = @"通知（内容已隐藏）";
+        data[@"body"] = data[@"detail"] = @"";
+        [data removeObjectsForKeys:@[@"compactAfter", @"source", @"percent", @"taskProgress"]];
+        show(handle, data);
+        assert(!view.comment && !view.controls.count && ![view.layer.mask animationForKey:@"shape"] && !view.compact && !view.message.stringValue.length && !view.source.stringValue.length);
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.32]];
+        assert(!view.compact && ![view.layer.mask animationForKey:@"shape"]);
+        data[@"hidden"] = @NO;
+        data[@"reduce"] = @YES;
+        data[@"enter"] = @YES;
+        data[@"compactAfter"] = @0.01;
+        show(handle, data);
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+        assert(![view.layer.mask animationForKey:@"shape"] && ![view.layer animationForKey:@"slide"]);
+        mdn_panel_hide(handle, false);
+        assert(!panel.visible && !view.settled);
+        mdn_panel_destroy(handle);
+        puts("AppKit panel and island checks passed");
     }
 }

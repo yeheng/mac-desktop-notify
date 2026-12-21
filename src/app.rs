@@ -93,8 +93,24 @@ fn settings_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     }
 }
 
+fn open_island_history(filter: crate::history_view::HistoryFilter, cx: &mut App) -> bool {
+    let Some(slot) = cx.try_global::<AppWindows>().cloned() else {
+        return false;
+    };
+    if slot.center.read(cx).config.toast.backend != config::ToastBackend::Island {
+        return false;
+    }
+    slot.center.update(cx, |c, cx| {
+        c.show_island(Some(crate::appkit_toast::island::Page::history(filter)), cx)
+    });
+    true
+}
+
 /// 打开或前置历史面板。Accessory 应用自己不会抢到前台，先 activate。
 fn open_history_window(cx: &mut App) {
+    if open_island_history(crate::history_view::HistoryFilter::All, cx) {
+        return;
+    }
     cx.activate(true);
     let Some(mut slot) = cx.try_global::<AppWindows>().cloned() else {
         return;
@@ -133,6 +149,7 @@ pub(crate) fn show_notification_history(id: Option<uuid::Uuid>, window: &mut Win
     let open = move |cx: &mut App| {
         open_history_window(cx);
         if let Some(slot) = cx.try_global::<AppWindows>().cloned()
+            && slot.center.read(cx).config.toast.backend != config::ToastBackend::Island
             && let (Some(handle), Some(view)) = (slot.history_window, slot.history_view)
         {
             let _ = handle.update(cx, |_, window, cx| {
@@ -383,8 +400,11 @@ pub fn run() {
         }
 
         // 横幅窗口（先建：面板里的按钮可能立刻推卡）。
-        let bounds =
-            toast_window_bounds(config.position, primary_visible_bounds(cx), &config.toast);
+        let bounds = toast_window_bounds(
+            config.toast_position(),
+            primary_visible_bounds(cx),
+            &config.toast,
+        );
         let weak = center.downgrade();
         let (toast_handle, _) =
             gpui_kit::open_window(toast_window_options(bounds), cx, move |window, cx| {
@@ -524,6 +544,9 @@ fn handle_tray_command(command: TrayCommand, cx: &mut App) {
     match command {
         TrayCommand::History => open_history_window(cx),
         TrayCommand::Filter(filter) => {
+            if open_island_history(filter, cx) {
+                return;
+            }
             open_history_window(cx);
             let windows = cx.global::<AppWindows>().clone();
             if let (Some(handle), Some(view)) = (windows.history_window, windows.history_view) {

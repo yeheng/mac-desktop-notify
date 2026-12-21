@@ -294,7 +294,7 @@ impl Render for ToastRoot {
         }
         let theme = cx.theme();
         let style = crate::card::BannerStyle::resolve(&center.config.toast, theme);
-        let position = center.config.position;
+        let position = center.config.toast_position();
         let bottom = position.is_bottom();
         let inset = center
             .config
