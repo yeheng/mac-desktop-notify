@@ -4,23 +4,17 @@ macOS 的桌面通知与任务中心。追踪终端任务、处理审批、按�
 
 [快速接入、任务 API、自动化模板与备份](docs/tasks.md) · [可直接运行的请求](notify.http)
 
-Rust + [GPUI](https://github.com/zed-industries/zed)（[gpui-kit](https://gpui-kit.com)）写的原生应用，不占 Dock，只在菜单栏留一个铃铛。
+Rust 处理通知、审批和持久化。macOS 客户端使用 Objective-C、AppKit 和 Core Animation，常驻菜单栏。见[原生接口与迁移计划](docs/native-api.md)。
 
 ```bash
 cargo build          # 产物 target/debug/gpui-nc
 cargo test           # 运行单元、交互和 mdn 线路测试
-cargo run            # 启动：菜单栏托盘 + 横幅窗口 + 三通道 API
+cargo run --bin gpui-nc  # 启动：菜单栏托盘 + 横幅窗口 + 三通道 API
 ```
 
-菜单栏的铃铛显示未读和静默状态。菜单首项打开通知中心并显示未读数。手动静默、定时静默与分组静音会分别显示。
+菜单栏显示未读数和静默状态。点铃铛可进入通知中心、待处理、进行中、设置和脚本工作台。横幅支持进度、稍后提醒、分组静音和带选项或批注的审批。移入横幅暂停普通倒计时，发送方的等待期限继续计算。
 
-横幅底部的「更多」可以收起并保留未读、静音此组一小时，或选择 5 分钟、15 分钟、1 小时后再提醒。等待答复的请求不能延后。阻塞中的关键通知另有「倒计时收起」。关闭按钮收起并标为已读。底部保留发送方动作和失败重试。点击正文打开原文链接，macOS 风格下长标题和长正文可通过「查看全文」跳到通知中心。悬停时暂停整叠倒计时。底部细灰线表示剩余停留时间，显示任务进度时只保留进度条。无需批注的审批和带选项的审批提交前会要求确认，正在等待答复的通知关闭前会提示请求方的等待将结束。
-
-多条通知堆叠时，点「展开全部」浏览仍在屏的通知，点「收起」或按 Esc 返回。展开后普通倒计时暂停，新到的通知先显示数量，点「新消息」再插入。发送方的等待超时独立运行。「全部历史」打开通知中心并清除原有筛选。
-
-通知中心先列置顶消息，再按日期分组。单击行查看详情，点「打开原文」或按回车打开可用链接。新配置默认宽 920px，窗口宽度达到 760px 时并排显示列表和当前通知的详情。在「选择」模式下可以批量改已读状态或删除。顶部直接切换「全部」「待处理」「进行中」「未读」，其余四档（任务异常、已结束、未送达、未上屏）收在「更多」菜单里，数量随搜索和分组等条件更新；选中「更多」里的某一档时，按钮会亮起并显示它的名字。「分组」菜单可进一步筛选。阅读或选择期间到达的消息可从「新通知」提示查看。
-
-⌘F 搜索当前范围，⌘J 搜索全部，Esc 恢复筛选，⌘/ 查看快捷键。方向键移动当前行，空格展开，Delete 删除，⌘Z 撤销最近一次删除。展开后可复制 Markdown、置顶和查看决策送达状态，失败时可确认重试，沿用原决定、选项和批注。
+在通知中心按状态或分组筛选，按 ⌘F 搜索当前范围，按 ⌘J 搜索全部。列表支持多选、置顶、复制原文、修改已读状态和删除。焦点在列表时按回车打开链接，按 ⌘Z 撤销最近一次删除。展开在屏通知时按 Esc 关闭窗口。
 
 ---
 
@@ -30,7 +24,7 @@ cargo run            # 启动：菜单栏托盘 + 横幅窗口 + 三通道 API
 
 ```bash
 git clone <repo> && cd mac-desktop-notify
-cargo run
+cargo run --bin gpui-nc
 ```
 
 ### 打一个 .app
@@ -46,7 +40,7 @@ VERSION=1.2.3 ./build_app.sh   # 指定版本
 
 ### 命令行 `mdn`
 
-应用包内含命令行。在「设置 → 通用 → 快速接入」点击「安装 mdn」，将 `~/.local/bin` 加入 PATH。源码开发也可以直接运行 `target/debug/mdn`。
+应用包内含命令行。在「设置」点击「安装 mdn」，将 `~/.local/bin` 加入 PATH。源码开发也可以直接运行 `target/debug/mdn`。
 
 ```bash
 mdn push --title "构建完成" --body "42 个用例全过" --group ci --tag ci
@@ -67,50 +61,13 @@ mdn watch                                # 订阅事件流，每帧一行 JSON
 
 ### 设置面板
 
-从菜单栏打开设置。面板照 macOS「系统设置」的样子做：左栏固定 215px，搜索框加带彩色图标块的页面列表；右栏是居中的页标题、圆角卡片列表（行间细线）和底部状态条，窗口 715 宽、标题栏透明、侧栏毛玻璃。四页分两段：**通用、通知与横幅、外观** ‖ **自动化**（接口与脚本工坊）。搜索按行匹配标题、说明和关键词（比如搜「字体」只剩外观页）。「通知与横幅」和「外观」页顶部固定预览，支持普通、长文、进度、审批和选项样例。
+从菜单栏打开「设置」，选择 AppKit 横幅或勾选「使用灵动岛」。可调整通知模式、外观、位置、停留时间、尺寸、正文行数、触发区域、定时静默、录屏脱敏、系统通知镜像和登录项。点击「保存」应用更改。开发时使用 `NC_OPEN_SETTINGS=1` 可直接打开设置。
 
-「通知与横幅」页上半部分是横幅草稿（样式、灵动岛触发、位置与尺寸、内容），改动要点「应用」才生效；下半部分（停留与计时、声音、专注模式、定时静默、来源规则、系统通知）即时生效。「外观」页的配色按基础、强调、状态分成三组。
+「发送测试」提供普通、长文、进度、审批和选项五类示例。测试消息会进入真实历史，审批写入本机回执。灵动岛允许从屏幕顶部唤出最近通知，点击条目进入完整历史。旧配置中的 `gpui` 值仍可读取，使用 AppKit 显示。旧自绘主题的逐控件样式不再适用。
 
-「横幅」可选 macOS、Windows 11、Windows 10 或沿用应用主题。三种系统风格都是 GPUI 自绘，应用仍运行在 macOS。已有设置文件未指定风格时保留原主题。每种风格分别记住尺寸、位置、字号、圆角、内边距、透明度和明暗配色。拖动滑块或输入数值时更新草稿，「桌面试弹」显示 5 秒独立示例，不记历史、不执行回调。「撤销」恢复已应用配置，「恢复默认」只重置当前风格。
-
-#### 比较 GPUI 与 AppKit 横幅
-
-横幅从标题和正文开始，下方显示来源、状态和文字操作。标题最多两行，正文保留发送方输入的 emoji。两种实现都不会自动添加图标或 emoji。
-
-在「设置 → 横幅 → 横幅实现」选择 GPUI、AppKit（实验）或灵动岛（AppKit）。在上方选择同一种示例，点击「桌面试弹」看实际效果。试弹 5 秒，不写历史，不执行真实动作。点「应用」切换正式横幅，无需重启。旧配置默认使用 GPUI。
-
-| 实现 | 折叠态 | 展开与操作 |
-|---|---|---|
-| GPUI | 自绘堆叠，显示标题和摘要 | 移入显示正文、选项和审批按钮 |
-| AppKit | 非激活 NSPanel，标题和正文占满可用宽度。强调色进度条表示任务进度，悬停可查看普通通知的剩余时间 | 移入直接显示详情和操作，点「更多」管理普通通知 |
-| 灵动岛（AppKit） | 黑色面板贴合屏幕顶部中央，来源和进度或时间分列摄像头两侧。无刘海时使用平顶圆底轮廓 | 鼠标移到屏幕顶部中央，展开最近 5 条通知（含当前通知），移出即隐藏。可直接选择审批项、填写批注。输入时保持展开，发送方的答复期限仍有效。点右下角「更多」打开完整历史管理面板 |
-
-在「设置 → 横幅 → 灵动岛触发」里可以调整顶部触发区的宽度（40–600 pt）、高度（4–80 pt）和停留时间（0–1500 毫秒）。默认触发区从屏幕顶部中央向两侧各延伸 120 pt，向下延伸 28 pt。鼠标在区域内停留 250 毫秒才会展开，提前移出就取消。已有通知时，鼠标停在通知上也按这个时间展开。设为 0 可立即展开。移出后 180 毫秒内返回，灵动岛保持展开。点「应用」后生效。
-
-灵动岛会保留原横幅位置，切回其他实现后恢复。默认展开宽度为 448 pt，实际宽度会为摄像头和两侧文字留足空间。开启旁白时保持展开，开启减少动态效果时直接切换状态。
-
-常规 AppKit 横幅在 macOS 26 及以上使用 `NSGlassEffectView`，旧系统或旧 SDK 构建使用 `NSVisualEffectView`。系统通知镜像仍通过 `UNUserNotificationCenter` 投递，切换横幅实现不会开启镜像或申请通知权限。
-
-macOS 风格切换实现时，默认宽度和边距跟随实现，自定义尺寸保持原值。AppKit 默认右上角短通知宽 343 pt，距可用区右侧 17 pt、顶部 10 pt。高度随内容和底部操作变化。设置内嵌预览仍为 GPUI。
-
-- 鼠标移入，右上角显示「关闭」。AppKit 横幅同时显示「历史」，灵动岛直接在岛内列出最近记录。历史列表默认只显示标题，最新一条附摘要，移到其他行可预览。
-- 普通横幅的「更多」和灵动岛的「管理」可以稍后提醒、收起并保留未读、静音本组一小时或解除静音。展开菜单时普通通知暂停计时，新消息排在当前卡后面。点击正文先收起菜单。
-- 有动作需要批注时，移入就能写。改选或暂时移出保留输入，只有接受批注的动作会带上这段文字。等待答复时隐藏关闭和管理按钮，原请求的超时照常运行。
-- Rust 负责决定按钮、校验点击时的卡片和操作、执行提醒和静音、处理确认、批注及回执。AppKit 接收展示内容和控件标识，回传操作事件。两边共用投递、历史、计时和脱敏。普通倒计时由 Rust 提供截止时间，Core Animation 绘制，悬停暂停。
-
-开发时可以 `NC_OPEN_SETTINGS=1` 启动，面板随应用直接打开，实机验证不用点托盘。
-
-「横幅」页点击「应用」生效，其他设置沿用即时生效方式。改动在 300ms 防抖后写回设置文件，底栏显示「保存中 / 已保存 / 保存失败」，失败可重试。**没碰过的字段不进文件**：可选字段保持 `None`，主题覆盖仍由组件库默认值兜底。
-
-| 项 | 生效时机 |
-|---|---|
-| 主题、计时、停留时长、历史条数 | 立即 |
-| 横幅样式、尺寸和位置 | 点击「应用」后生效。改变位置、宽度或边距会重开横幅窗口 |
-| HTTP 开关与端口、Unix socket 开关 | **重启后生效**（监听器在启动时绑定） |
+高级选项如 HTTP、Unix socket、来源策略、快捷键和脚本入口规则保留在 `settings.json` 中。退出应用后编辑，重新启动生效。
 
 设置文件：`~/Library/Application Support/GpuiNc/settings.json`（`NC_SETTINGS_PATH` 可改道）。写入是「临时文件 + rename」原子落盘，权限 `0600`。
-
-「通用」页有一组**测试**按钮：普通通知、带进度条、关键审批（允许 / 驳回）、带选项的部署审批。点一下就发一条，不用敲 curl——调外观配色时顺手就能看效果。卡片走和 API 一样的投递入口，所以横幅、历史、决策记录看到的都是真实行为；审批按钮用的是本机回执（`notch-notify://ack`），不会往任何外部地址发请求。静默时测试卡只会进历史。
 
 ### 动作选项与样式
 
@@ -294,7 +251,7 @@ curl -s -X PATCH localhost:4770/v1/live/ci -d '{"island":{"text":"60%","icon":"r
 
 **动作的 url / script / callback / focus / reply**：本实现按**优先级**取第一个有效值（script > callback > url > focus > reply），而不是要求严格三选一。callback 只认 `http`/`https`。`url` 按钮只认 `http`/`https`/`mailto`、`notch-notify://ack`，以及**用户在设置里放行的 scheme**（见下）。`focus` 是 bundle id（字母数字与 `.-_`，≤ 128 字），点了把那个应用切到前台——不是决策：不记 `resolution`，没有回传通道，所以选项和批注都会被丢掉。`reply` 要显式写 `"reply": true`（或 `1`）才生效：只有 `label` 的动作照旧丢掉。`callback` 与 `reply` 的批注意图来自 `input` 标志；`url` 按钮的批注意图来自 ack URL 里的 `input=1`。
 
-**放行的 URL scheme**：默认只有 `http` / `https` / `mailto` 与回执按钮能点开——`file://` 点下去等于把本地应用启动起来，通知不该有这份权力。要让 `vscode://`、`slack://` 这类 scheme 能用：设置面板「接口 → 链接」里填（逗号分隔），或 `settings.json` 的 `allowedUrlSchemes`，或 `NC_ALLOWED_URL_SCHEMES=vscode,slack`。**`file`、`javascript`、`data`、`vbscript`、`about` 永远放行不了**，写了也会被过滤掉。这份白名单是进程级策略：校验闸与历史解码共用同一份，改了当场生效。
+**放行的 URL scheme**：默认只有 `http` / `https` / `mailto` 与回执按钮能点开——`file://` 点下去等于把本地应用启动起来，通知不该有这份权力。要让 `vscode://`、`slack://` 这类 scheme 能用：`settings.json` 的 `allowedUrlSchemes`，或 `NC_ALLOWED_URL_SCHEMES=vscode,slack`。**`file`、`javascript`、`data`、`vbscript`、`about` 永远放行不了**，写了也会被过滤掉。这份白名单是进程级策略：校验闸与历史解码共用同一份，改了当场生效。
 
 **blocks 的类型匹配会 trim 并转小写**（`"Text"`、`" CODE "` 都认）；未知类型丢弃；全部为空则让位给 `body`。
 
@@ -349,9 +306,9 @@ curl -s -X PATCH localhost:4770/v1/live/ci -d '{"island":{"text":"60%","icon":"r
 
 **引擎是进程内 QuickJS**：超时由中断打断，不起子进程，也不留僵尸线程。
 
-### 设置面板「脚本」页
+### 脚本工作台
 
-打开「脚本」页可新建、编辑和删除脚本。可载入「测试摘要模板」，输入 JSON 后点击「运行」。工坊先保存再后台试跑，展示日志、返回值和最近五次运行摘要。试跑期间通知宿主禁用，脚本仍可联网或写入试跑用的 KV。
+从菜单栏打开「脚本工作台」。可以载入示例、编辑、保存或删除脚本。输入 JSON 后点击「运行已保存脚本」。试跑使用独立 KV 和空通知宿主，仍可联网。只运行可信代码。
 
 ---
 
@@ -449,7 +406,7 @@ critical 的通知挂了太久没人理，就转发到别处（值班、短信�
 
 ## 情景感知与日常
 
-这些设置可在面板或 `settings.json` 中调整。全局热键通过配置文件设置。
+下列选项通过 `settings.json` 配置，部分也可在设置窗口调整。
 
 - **定时静默**（`quietHours`）：每天的固定时间段不上屏，只进历史。跨午夜也算（`22:00`–`08:00`）。与手动静默是「或」的关系。钟点写坏了当没开——宁可出声，别把通知吞了。
 - **录屏脱敏**（`privacy.redactWhenCaptured`，默认开）。共享或录制期间，横幅隐藏来源、标题、正文和动作。通过横幅打开通知中心前会提示历史包含原文。
@@ -468,7 +425,7 @@ critical 的通知挂了太久没人理，就转发到别处（值班、短信�
 
 | 变量 | 取值 | 作用 |
 |---|---|---|
-| `NC_TOAST_BACKEND` | `gpui` / `appkit` / `island` | 启动时覆盖 `toast.backend`，与横幅草稿一起应用或保存 |
+| `NC_TOAST_BACKEND` | `appkit` / `island` | 启动时覆盖 `toast.backend` |
 | `NC_SILENCED` | `1`/`0` | `1` = 永久静默：只入历史，永不上屏（不受菜单/API 的定时静默影响） |
 | `NC_AGE_OUT_CRITICALS` | `1`/`0` | `0` = critical 永不老化降级 |
 | `NC_HTTP` | `1`/`0` | `0` = 不监听 TCP |
@@ -539,67 +496,35 @@ cargo fmt --check
 
 CI（`.github/workflows/ci.yml`）跑的就是这三道闸；`v*` tag 上再打一个 `.app` 包发到 Release。
 
-在 Mac 桌面上可分别重放同一组通知。脚本使用临时设置、历史和独立端口。两套渲染的追踪事件含义不同，事件数不能换算为帧率。
+在 Mac 桌面上可分别重放同一组通知。脚本使用临时设置、历史和独立端口。渲染事件数不能换算为帧率。
 
 ```sh
 ./build_app.sh
-NC_TOAST_BACKEND=gpui MDN_REPLAY=1 python3 tools/smoke-bundle.py
 NC_TOAST_BACKEND=appkit MDN_REPLAY=1 python3 tools/smoke-bundle.py
 NC_TOAST_BACKEND=island MDN_REPLAY=1 python3 tools/smoke-bundle.py
 clang -fobjc-arc -framework AppKit -framework QuartzCore tools/test-appkit-toast.m -o /tmp/mdn-panel-test
 /tmp/mdn-panel-test
+clang -fobjc-arc -framework AppKit -framework QuartzCore -framework ServiceManagement -framework UserNotifications tools/test-native.m -o /tmp/mdn-native-test
+/tmp/mdn-native-test
 ```
 
 ### 结构
 
-```
-src/
-  lib.rs          库面：两个可执行文件共用同一份模块
-  main.rs         通知中心入口（只调 `app::run`）
-  app.rs          启动装配：主题 → actor → 三通道 API → 横幅窗口 → 托盘
-  bin/mdn.rs      伴侣命令行（HTTP / Unix socket / WebSocket 客户端）
-  center.rs       通知中心 actor：投递、寿命时钟、横幅几何、历史、静默、脚本调度
-  api.rs          HTTP + WebSocket + Unix socket 三通道（路由、codec、监听器）
-  validator.rs    唯一的入口归一化闸（HTTP / WS / URL scheme / 脚本回填共用）
-  model.rs        CardPayload / ActionKind / StatusLine
-  dwell.rs        寿命表（纯函数）
-  script.rs       进程内 QuickJS 引擎 + 回填/钩子逻辑
-  history.rs      内存里的历史日志（history + 已读集）
-  history_store.rs 历史持久化（三态加载 + 归档）
-  ack_store.rs    回执存储（token 白名单 + 原子写）
-  atomic_file.rs  原子落盘（tmp + rename + 0600）
-  config.rs       配置：一个结构体、一个文件
-  ingress.rs      入口规则引擎 + on_ingress 钩子（投递线程上的两道闸）
-  kv.rs           脚本键值存储（原子落盘、上限钳制）
-  schedule.rs     定时探针（everyMinutes / at 两种节奏）
-  workshop.rs     脚本工坊的文件操作（列 / 读 / 写 / 删 / 试跑）
-  workshop_view.rs 脚本工坊界面（设置面板「自动化」页）
-  platform.rs     平台出口（切到前台、放提示音、录屏探测、开机自启）
-  hotkey.rs       全局热键（Carbon RegisterEventHotKey）
-  url_ingress.rs  notch-notify:// 解析
-  card.rs         横幅文案、正文分块（plain_text / body_blocks）、状态进度条与卡片上的按钮
-  toast.rs        横幅窗口的根视图与几何
-  history_view.rs 历史面板（搜索、精确筛选、展开、置顶、决策摘要）
-  settings_view.rs 设置面板
-  tray.rs         菜单栏托盘
-  hub.rs          WS 事件扇出
-  timefmt.rs      时间的人话格式
-tests/cli.rs      mdn 的线路测试（真起服务、真跑二进制）
-vendor/gpui-base/ 组件库的一份副本（只改了一个文件，见 vendor/README.md）
-```
-
-### 设计要点
-
-- **单 actor、单通道**：HTTP/WS/socket 的后台线程、横幅上的按钮、历史面板、寿命时钟全部汇入主线程上的一个 actor 串行处理。actor 内部**没有阻塞 IO**：窗口操作、系统通知、打开链接、回执落盘、webhook 全是它的出口，测试时只测状态迁移。
-- **一道归一化闸**：HTTP、WebSocket、URL scheme、脚本回填四条路共用 `validator.rs`。管线写两遍就会漏字段。
-- **纯函数优先**：寿命表、几何计算、归一化、协议解析都是不碰状态的纯函数，测试直接断言它们；需要 GPUI 的部分用 `TestAppContext`。
-- **失败可见**：接口没按配置就位、脚本跑失败、回调发不出去，都会推成一条看得见的诊断通知，不只写日志。
+| 文件 | 职责 |
+|---|---|
+| `src/app.rs` | 启动业务线程、监听器和 AppKit 事件循环 |
+| `src/center.rs` | 通知、审批期限、静默、历史、脚本调度和回执 |
+| `src/native.rs` | NativeUi、展示命令和交互事件 |
+| `native/macos/App.m` | 菜单栏、通知面板、原生窗口和系统集成 |
+| `src/appkit_toast.m` | NSPanel、灵动岛和动画 |
+| `src/api.rs`、`src/bin/mdn.rs` | 三通道 API 和命令行 |
+| `src/center_tests.rs`、`tools/test-native.m` | 无窗口业务测试和 AppKit 交互测试 |
 
 ---
 
 ## 已知边界
 
-- **本机接口默认开放**。按需设置令牌、关闭 HTTP 或在「自动化」页关闭脚本调用。
+- **本机接口默认开放**。按需设置令牌、关闭 HTTP 或将 `ingress.allowScriptRequests` 设为 `false`。
 - **`/v1/ask` 占一条连接线程**：提问期间那条连接不干别的，同时最多 16 条（超出 `429`）。等待者由 actor 的寿命时钟叫醒，时钟步长 250ms——超时报答最多晚一步。
 - **深链要 .app 包**：`cargo run` 出来的二进制收不到 `notch-notify://`。
 - **入口钩子拖慢所有推送**：`on_ingress.js` 跑在投递线程上，跑多久推送就等多久（预算 15 秒）。只放轻逻辑；重的轮询请用定时探针。

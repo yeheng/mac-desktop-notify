@@ -1,4 +1,7 @@
 fn main() {
+    println!("cargo:rerun-if-changed=native/macos");
+    println!("cargo:rustc-link-lib=framework=UserNotifications");
+    println!("cargo:rustc-link-lib=framework=ServiceManagement");
     println!("cargo:rerun-if-changed=src/appkit_toast.m");
     let mut build = cc::Build::new();
     // Match Rust's arm64 baseline so new AppKit classes remain weak imports.
@@ -6,9 +9,9 @@ fn main() {
         build.flag("-mmacosx-version-min=11.0");
     }
     build
-        .file("src/appkit_toast.m")
+        .file("native/macos/App.m")
         .flag("-fobjc-arc")
-        .compile("mdn_toast");
+        .compile("mdn_appkit");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
 }

@@ -17,7 +17,7 @@ def exercise(folder):
         sock.bind(('127.0.0.1', 0))
         port = str(sock.getsockname()[1])
     env = {k: v for k, v in os.environ.items() if not k.startswith('NC_')}
-    backend = os.getenv('NC_TOAST_BACKEND', 'gpui').lower()
+    backend = os.getenv('NC_TOAST_BACKEND', 'appkit').lower()
     assert backend in ('gpui', 'appkit', 'island')
     env.update(HOME=str(folder), NC_TOAST_BACKEND=backend, NC_HTTP_PORT=port, NC_SOCKET='0',
                NC_SYSTEM_NOTIFICATION='off', NC_TRACE='1')
@@ -95,13 +95,10 @@ def exercise(folder):
                            env=dict(env, NC_URL=base), check=True, timeout=90)
         trace = log.read_text()
         assert proc.poll() is None, trace[-1200:]
-        renders = trace.count('\tappkit-render\t' if backend in ('appkit', 'island') else '\trender\t')
+        renders = trace.count('\tappkit-render\t')
         assert renders > 0, trace[-1200:]
-        if backend in ('appkit', 'island'):
-            assert '\tappkit-hide\t' in trace
-            assert '\trender\t' not in trace, "duplicate GPUI banner"
-        else:
-            assert '\tappkit-render\t' not in trace
+        assert '\tappkit-hide\t' in trace
+        assert '\trender\t' not in trace, "duplicate banner"
         print(backend, 'bundle smoke passed, render events', renders)
     finally:
         if proc.poll() is None:

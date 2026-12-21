@@ -10,7 +10,7 @@
 
 use std::sync::Mutex;
 
-use futures::channel::mpsc::UnboundedSender;
+use std::sync::mpsc::Sender;
 
 /// 热键能触发什么。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +131,7 @@ static NEXT_ID: Mutex<u32> = Mutex::new(1);
 static BINDINGS: Mutex<Vec<(u32, HotkeyAction)>> = Mutex::new(Vec::new());
 
 /// 回调不能捕获环境，所以发送端放在全局。
-static SENDER: Mutex<Option<UnboundedSender<HotkeyAction>>> = Mutex::new(None);
+static SENDER: Mutex<Option<Sender<HotkeyAction>>> = Mutex::new(None);
 
 fn action_for(id: u32, bindings: &[(u32, HotkeyAction)]) -> Option<HotkeyAction> {
     bindings
@@ -142,11 +142,7 @@ fn action_for(id: u32, bindings: &[(u32, HotkeyAction)]) -> Option<HotkeyAction>
 
 /// 注册一个热键。返回 false = 没注册上（组合键被别的应用占了、键名不认、
 /// 或运行环境不支持）。
-pub fn register(
-    action: HotkeyAction,
-    hotkey: Hotkey,
-    events: UnboundedSender<HotkeyAction>,
-) -> bool {
+pub fn register(action: HotkeyAction, hotkey: Hotkey, events: Sender<HotkeyAction>) -> bool {
     let id = {
         let mut next = NEXT_ID.lock().unwrap_or_else(|e| e.into_inner());
         let id = *next;
@@ -180,7 +176,7 @@ fn dispatch(id: u32) {
     };
     let sender = SENDER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(sender) = sender.as_ref() {
-        let _ = sender.unbounded_send(action);
+        let _ = sender.send(action);
     }
 }
 

@@ -12,7 +12,7 @@
 //! - 校验/归一化全部走 validator 一条管线（HTTP 与 WS 两扇门共享）。
 //!
 //! 线程模型：每个连接一个 OS 线程（上限 64），全部通过 [`Bridge`] 把命令
-//! 送进 GPUI 主线程的 actor 并同步等应答——这里没有任何通知状态。
+//! 送进业务线程的 actor 并同步等应答——这里没有任何通知状态。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};

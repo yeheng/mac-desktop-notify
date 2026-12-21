@@ -171,8 +171,8 @@ pub struct ToastLayout {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToastBackend {
-    #[default]
     Gpui,
+    #[default]
     AppKit,
     Island,
 }
@@ -217,7 +217,7 @@ pub struct ToastSettings {
 impl Default for ToastSettings {
     fn default() -> Self {
         Self {
-            backend: ToastBackend::Gpui,
+            backend: ToastBackend::AppKit,
             style: ToastStyle::MacOs,
             profiles: Default::default(),
             width: 382.0,
@@ -1217,8 +1217,10 @@ mod tests {
     }
 
     #[test]
-    fn toast_backend_defaults_to_gpui_and_can_be_overridden() {
+    fn toast_backend_defaults_to_appkit_and_reads_legacy_values() {
         let mut config: Config = serde_json::from_str(r#"{"toast":{"width":356}}"#).unwrap();
+        assert_eq!(config.toast.backend, ToastBackend::AppKit);
+        config.apply_env_with(&|k| (k == "NC_TOAST_BACKEND").then(|| "gpui".into()));
         assert_eq!(config.toast.backend, ToastBackend::Gpui);
         config.apply_env_with(&|key| (key == "NC_TOAST_BACKEND").then(|| "AppKit".into()));
         assert_eq!(config.toast.backend, ToastBackend::AppKit);
@@ -1234,13 +1236,13 @@ mod tests {
         let path = dir.path().join("settings.json");
         let fresh = Config::load_with(&path, &|_| None);
         assert_eq!(fresh.toast.style, ToastStyle::MacOs);
-        assert_eq!(fresh.toast.width, 356.);
+        assert_eq!(fresh.toast.width, 343.);
         let mut native = Config::load_with(&path, &|k| {
             (k == "NC_TOAST_BACKEND").then(|| "appkit".into())
         });
         assert_eq!((native.toast.width, native.toast.margin), (343., 17.));
         native.toast.select_backend(ToastBackend::Gpui);
-        assert_eq!(native.toast, fresh.toast);
+        assert_eq!(native.toast.width, 356.);
         native.toast.width = 411.;
         native.toast.select_backend(ToastBackend::AppKit);
         assert_eq!((native.toast.width, native.toast.margin), (411., 16.));
