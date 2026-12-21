@@ -2,10 +2,14 @@
 #import "../src/appkit_toast.m"
 #include <assert.h>
 
-static int received;
+static int received, wakes;
+static void waitFor(double seconds) {
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
+}
 static void event(const void *context, int action, const void *bytes, size_t len) {
     assert(context == &received);
     received = action;
+    if (action == MDNWake) wakes++;
 }
 
 static void show(void *panel, NSDictionary *payload) {
@@ -163,14 +167,35 @@ int main(int argc, const char **argv) {
         view = (MDNToastView *)panel.contentView;
         NSRect screenFrame = NSScreen.screens.firstObject.frame;
         NSPoint trigger = NSMakePoint(NSMidX(screenFrame), NSMaxY(screenFrame) - 4);
-        received = 0;
+        NSPoint outside = NSMakePoint(trigger.x + 51, trigger.y);
+        mdn_panel_watch(handle, false, 100, 10, 80);
+        [view checkTrigger:outside];
+        [view checkTrigger:NSMakePoint(trigger.x, trigger.y - 8)];
+        assert(!view.wakeTimer);
+        for (int i = 0; i < 8; i++) {
+            [view checkTrigger:trigger];
+            assert(view.wakeTimer.valid);
+            [view checkTrigger:outside];
+        }
+        waitFor(0.12);
+        assert(!wakes);
+        [view checkTrigger:trigger];
+        NSTimer *pending = view.wakeTimer;
+        [view checkTrigger:NSMakePoint(trigger.x + 45, trigger.y)];
+        assert(view.wakeTimer == pending);
+        waitFor(0.12);
+        assert(received == MDNWake && wakes == 1);
+        [view checkTrigger:trigger];
+        waitFor(0.12);
+        assert(wakes == 1);
+        [view checkTrigger:outside];
+        [view checkTrigger:trigger];
+        mdn_panel_watch(handle, false, 240, 28, 0);
+        assert(!view.wakeTimer && !view.overTrigger);
+        [view checkTrigger:outside];
+        assert(wakes == 2);
         [view checkTrigger:NSMakePoint(NSMinX(screenFrame), trigger.y)];
-        assert(received == 0);
-        [view checkTrigger:trigger];
-        assert(received == MDNWake);
-        received = 0;
-        [view checkTrigger:trigger];
-        assert(received == 0);
+        mdn_panel_watch(handle, false, 240, 28, 80);
         data[@"bottom"] = data[@"hidden"] = @NO;
         data[@"x"] = @0.5;
         data[@"title"] = @"正在打包";
@@ -200,6 +225,11 @@ int main(int argc, const char **argv) {
             assert(NSWidth(panel.frame) < 448 && NSMaxY(panel.frame) == edge);
             assert(fabs(NSWidth(view.meter.fill.bounds) - NSWidth(view.meter.frame) * 0.65) < 0.01);
             assert(NSMaxX(view.titleLabel.frame) < (NSWidth(panel.frame) - view.notchWidth) / 2);
+            received = 0;
+            [view mouseEntered:mouse];
+            [view mouseExited:mouse];
+            waitFor(0.12);
+            assert(view.compact && received == 0);
             [view mouseEntered:mouse];
             assert(view.compact);
             [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.18]];
@@ -239,8 +269,14 @@ int main(int argc, const char **argv) {
             assert(NSMidY(tool.frame) > NSMaxY(view.message.frame));
             assert([view hitTest:NSMakePoint(NSMidX(tool.frame), NSMidY(tool.frame))] == tool);
         }
+        received = 0;
         [view mouseExited:mouse];
-        assert(view.history.hidden && view.close.hidden);
+        [view mouseEntered:mouse];
+        waitFor(0.23);
+        assert(view.hovered && received == 0);
+        [view mouseExited:mouse];
+        waitFor(0.23);
+        assert(received == MDNLeave && view.history.hidden && view.close.hidden);
         [view mouseEntered:mouse];
         data[@"form"] = data[@"needsChoice"] = @YES;
         data[@"more"] = data[@"taskProgress"] = @NO;
@@ -266,6 +302,7 @@ int main(int argc, const char **argv) {
         [panel makeFirstResponder:view.comment];
         received = 0;
         [view mouseExited:mouse];
+        waitFor(0.23);
         assert(received != MDNLeave);
         [view mouseEntered:mouse];
         NSRect original = panel.frame;
@@ -316,7 +353,24 @@ int main(int argc, const char **argv) {
         assert(![view.layer.mask animationForKey:@"shape"] && ![view.layer animationForKey:@"slide"]);
         mdn_panel_hide(handle, false);
         assert(!panel.visible && !view.settled);
+        mdn_panel_watch(handle, false, 600, 28, 0);
+        [view checkTrigger:NSMakePoint(trigger.x + 290, trigger.y)];
+        assert(wakes == 3);
+        data[@"page"] = @YES;
+        [data removeObjectForKey:@"compactAfter"];
+        show(handle, data);
+        assert(view.hovered);
+        received = 0;
+        [view checkTrigger:NSMakePoint(trigger.x + 310, trigger.y)];
+        waitFor(0.23);
+        assert(received == MDNLeave);
+        mdn_panel_hide(handle, true);
+        mdn_panel_watch(handle, false, 240, 28, 80);
+        [view checkTrigger:trigger];
+        assert(view.wakeTimer.valid);
         mdn_panel_destroy(handle);
+        waitFor(0.12);
+        assert(wakes == 3);
         puts("AppKit panel and island checks passed");
     }
 }

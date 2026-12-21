@@ -209,6 +209,9 @@ pub struct ToastSettings {
     pub shadow_pad: f32,
     /// 横幅正文最多几行。
     pub body_max_lines: usize,
+    pub island_trigger_width: u32,
+    pub island_trigger_height: u32,
+    pub island_trigger_delay_ms: u32,
 }
 
 impl Default for ToastSettings {
@@ -222,6 +225,9 @@ impl Default for ToastSettings {
             corner_inset: 12.0,
             shadow_pad: 16.0,
             body_max_lines: 2,
+            island_trigger_width: 240,
+            island_trigger_height: 28,
+            island_trigger_delay_ms: 250,
         }
     }
 }
@@ -887,6 +893,9 @@ impl Config {
             }
         }
         toast.body_max_lines = toast.body_max_lines.clamp(1, 20);
+        toast.island_trigger_width = toast.island_trigger_width.clamp(40, 600);
+        toast.island_trigger_height = toast.island_trigger_height.clamp(4, 80);
+        toast.island_trigger_delay_ms = toast.island_trigger_delay_ms.min(1500);
 
         let mut timing = self.timing;
         timing.action_hold_seconds =
@@ -1259,6 +1268,28 @@ mod tests {
         assert_eq!(loaded.timing.action_hold_seconds, 300.0);
         assert_eq!(loaded.theme.mode, ThemeAppearance::System);
         assert!(loaded.theme.colors.popover.is_none());
+    }
+
+    #[test]
+    fn island_trigger_settings_are_bounded_and_backward_compatible() {
+        let old: ToastSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.island_trigger_width, 240);
+        assert_eq!(old.island_trigger_height, 28);
+        assert_eq!(old.island_trigger_delay_ms, 250);
+        let config = serde_json::from_str::<Config>(
+            r#"{"toast":{
+            "islandTriggerWidth":10,"islandTriggerHeight":200,"islandTriggerDelayMs":3000}}"#,
+        )
+        .unwrap()
+        .sanitize();
+        assert_eq!(config.toast.island_trigger_width, 40);
+        assert_eq!(config.toast.island_trigger_height, 80);
+        assert_eq!(config.toast.island_trigger_delay_ms, 1500);
+        let saved = serde_json::to_string(&config.toast).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ToastSettings>(&saved).unwrap(),
+            config.toast
+        );
     }
 
     #[test]

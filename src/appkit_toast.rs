@@ -32,7 +32,7 @@ unsafe extern "C" {
     fn mdn_panel_show(panel: *mut c_void, bytes: *const u8, len: usize);
     fn mdn_panel_progress(panel: *mut c_void, value: f64, seconds: f64);
     fn mdn_panel_hide(panel: *mut c_void, immediate: bool);
-    fn mdn_panel_watch(panel: *mut c_void, follow: bool);
+    fn mdn_panel_watch(panel: *mut c_void, follow: bool, width: u32, height: u32, delay_ms: u32);
     fn mdn_panel_destroy(panel: *mut c_void);
 }
 
@@ -339,7 +339,16 @@ impl Panel {
     pub fn refresh(&self, center: &NotificationCenter, cx: &App, layout: bool) {
         let Some(events) = &self.events else { return };
         if layout && center.config.toast.backend == ToastBackend::Island {
-            unsafe { mdn_panel_watch(self.handle.as_ptr(), center.config.follow_pointer) }
+            let toast = &center.config.toast;
+            unsafe {
+                mdn_panel_watch(
+                    self.handle.as_ptr(),
+                    center.config.follow_pointer,
+                    toast.island_trigger_width,
+                    toast.island_trigger_height,
+                    toast.island_trigger_delay_ms,
+                )
+            }
         }
         if let Some(page) = &center.island_page {
             let mut rows = Vec::new();

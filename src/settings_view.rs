@@ -2076,6 +2076,50 @@ fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
         .group(skin)
         .group(
             Group::new()
+                .title("灵动岛触发")
+                .footer("触发区从屏幕顶部中央向两侧和下方延伸。快速划过不会展开，移出后 180 毫秒内返回会保持展开。")
+                .row(
+                    Row::new(
+                        "触发区宽度（pt）",
+                        draft_number(
+                            center,
+                            number_options(40.0, 600.0, 10.0),
+                            |c| c.toast.island_trigger_width as f64,
+                            |c, v| c.toast.island_trigger_width = v.round() as u32,
+                        ),
+                    )
+                    .description("左右对称，默认 240 pt")
+                    .keywords(["灵动岛", "触发范围", "延迟", "悬停", "误触"]),
+                )
+                .row(
+                    Row::new(
+                        "触发区高度（pt）",
+                        draft_number(
+                            center,
+                            number_options(4.0, 80.0, 2.0),
+                            |c| c.toast.island_trigger_height as f64,
+                            |c, v| c.toast.island_trigger_height = v.round() as u32,
+                        ),
+                    )
+                    .description("从屏幕顶边向下，默认 28 pt")
+                    .keywords(["灵动岛", "触发范围", "延迟", "悬停", "误触"]),
+                )
+                .row(
+                    Row::new(
+                        "停留时间（毫秒）",
+                        draft_number(
+                            center,
+                            number_options(0.0, 1500.0, 50.0),
+                            |c| c.toast.island_trigger_delay_ms as f64,
+                            |c, v| c.toast.island_trigger_delay_ms = v.round() as u32,
+                        ),
+                    )
+                    .description("默认 250 毫秒，设为 0 立即展开")
+                    .keywords(["灵动岛", "触发范围", "延迟", "悬停", "误触"]),
+                ),
+        )
+        .group(
+            Group::new()
                 .title("位置与尺寸")
                 .row(
                     Row::new(
@@ -3607,6 +3651,7 @@ mod tests {
             view.update(cx, |view, cx| {
                 view.select_page(2, cx);
                 view.draft.update(cx, |d, cx| {
+                    d.toast.island_trigger_delay_ms = 400;
                     choose_style(d, ToastStyle::Windows11);
                     cx.notify();
                 });
@@ -3626,6 +3671,7 @@ mod tests {
         cx.update(|cx| {
             let config = &center.read(cx).config;
             assert_eq!(config.toast.style, ToastStyle::Windows11, "横幅草稿生效");
+            assert_eq!(config.toast.island_trigger_delay_ms, 400);
             assert_eq!(
                 config.theme.mode,
                 ThemeAppearance::Dark,

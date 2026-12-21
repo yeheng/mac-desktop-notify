@@ -78,6 +78,9 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
 @property(nonatomic, strong) NSButton *manage;
 @property(nonatomic, strong) id globalMouse, localMouse;
 @property(nonatomic) BOOL overTrigger, watchFollow;
+@property(nonatomic) NSSize triggerSize;
+@property(nonatomic) NSTimeInterval triggerDelay;
+@property(nonatomic, strong) NSTimer *wakeTimer;
 @property(nonatomic, strong) NSScreen *target;
 @property(nonatomic) BOOL follow;
 @property(nonatomic) BOOL island, reduce, canCompact, settled, compact, collapsing;
@@ -212,24 +215,50 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     else [self hide];
 }
 
+- (void)wake:(NSTimer *)timer {
+    if (timer != _wakeTimer) return;
+    _wakeTimer = nil;
+    if (_overTrigger && _callback && (!self.window.visible || self.window.ignoresMouseEvents))
+        _callback(_context, MDNWake, NULL, 0);
+}
+
 - (void)checkTrigger:(NSPoint)point {
-    if (!_callback || (self.window.visible && !self.window.ignoresMouseEvents)) return;
+    if (!_callback) return;
+    BOOL visible = self.window.visible && !self.window.ignoresMouseEvents;
+    if (visible && !_overTrigger) return;
     BOOL inside = NO;
     for (NSScreen *screen in NSScreen.screens) {
         NSRect frame = screen.frame;
-        CGFloat height = MAX(24, MIN(38, NSMaxY(frame) - NSMaxY(screen.visibleFrame)));
-        if (@available(macOS 12.0, *)) height = MAX(height, screen.safeAreaInsets.top);
-        inside = NSPointInRect(point, NSMakeRect(NSMidX(frame) - 120, NSMaxY(frame) - height, 240, height));
+        inside = NSPointInRect(point, NSMakeRect(NSMidX(frame) - _triggerSize.width / 2,
+            NSMaxY(frame) - _triggerSize.height, _triggerSize.width, _triggerSize.height));
         if (inside || !_watchFollow) break;
     }
-    if (inside && !_overTrigger) _callback(_context, MDNWake, NULL, 0);
+    if (inside == _overTrigger) return;
     _overTrigger = inside;
+    if (!inside) {
+        [_wakeTimer invalidate];
+        _wakeTimer = nil;
+        // A wide trigger can open the panel before the pointer enters its bounds.
+        if (visible && _page && !NSPointInRect(point, self.window.frame)) [self scheduleLeave];
+    } else if (_triggerDelay > 0) {
+        _wakeTimer = [NSTimer scheduledTimerWithTimeInterval:_triggerDelay target:self
+            selector:@selector(wake:) userInfo:nil repeats:NO];
+    } else [self wake:nil];
+}
+
+- (void)beginHover {
+    if (_hovered || !self.window.visible || self.window.ignoresMouseEvents) return;
+    _hovered = YES;
+    if (_callback) _callback(_context, MDNEnter, NULL, 0);
+    [self layoutCard];
 }
 
 - (void)mouseEntered:(NSEvent *)event {
-    if (!_hovered && _callback && self.window.visible) _callback(_context, MDNEnter, NULL, 0);
-    _hovered = YES;
-    [self updateHover];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(endHover) object:nil];
+    if (_hovered) return;
+    if (_island && !_page && _triggerDelay > 0)
+        [self performSelector:@selector(beginHover) withObject:nil afterDelay:_triggerDelay];
+    else [self beginHover];
 }
 
 - (void)mouseMoved:(NSEvent *)event {
@@ -245,22 +274,27 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
 }
 
 - (void)mouseExited:(NSEvent *)event {
+    [self scheduleLeave];
+}
+
+- (void)scheduleLeave {
     _overTrigger = NO;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(beginHover) object:nil];
+    if (!_hovered) return;
+    if (_island) [self performSelector:@selector(endHover) withObject:nil afterDelay:0.18];
+    else [self endHover];
+}
+
+- (void)endHover {
     BOOL editing = [self.window.firstResponder isKindOfClass:NSTextView.class];
-    if (_hovered && _callback && !(_island && editing)) {
+    if (!_hovered) return;
+    if (_callback && !(_island && editing)) {
         NSData *text = [(_comment.currentEditor.string ?: _comment.stringValue) dataUsingEncoding:NSUTF8StringEncoding];
         _callback(_context, MDNLeave, text.bytes, text.length);
     }
     _previewRow = _latest ? 0 : -1;
     _hovered = NO;
-    [self updateHover];
-}
-
-- (void)updateHover {
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(layoutCard) object:nil];
-    if (_settled && !_reduce && !_collapsing)
-        [self performSelector:@selector(layoutCard) withObject:nil afterDelay:_hovered ? 0.15 : 0.2];
-    else [self layoutCard];
+    [self layoutCard];
 }
 
 - (void)hide {
@@ -446,7 +480,6 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
 - (void)resetIsland {
     if (!_island) return;
     [self stopMorph];
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(layoutCard) object:nil];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(settle) object:nil];
     _settled = _canCompact = _compact = NO;
 }
@@ -713,6 +746,8 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
 
 - (void)show:(NSDictionary *)data {
     NSWindow *panel = self.window;
+    [_wakeTimer invalidate];
+    _wakeTimer = nil;
     if (panel.ignoresMouseEvents) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self];
         [self.layer removeAnimationForKey:@"dismiss"];
@@ -744,6 +779,7 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     _allowClose = [data[@"close"] boolValue];
     _allowMore = [data[@"more"] boolValue];
     _page = [data[@"page"] boolValue];
+    if (_overTrigger && _page) _hovered = YES;
     _front = [data[@"front"] boolValue];
     _latest = [data[@"latest"] boolValue];
     if (![_summaries isEqual:data[@"summaries"]]) _previewRow = _latest ? 0 : -1;
@@ -872,10 +908,20 @@ void *mdn_panel_create(MDNCallback callback, const void *context, bool island) {
     return (__bridge_retained void *)panel;
 }
 
-void mdn_panel_watch(void *handle, bool follow) {
+void mdn_panel_watch(void *handle, bool follow, uint32_t width, uint32_t height, uint32_t delayMs) {
     NSPanel *panel = (__bridge NSPanel *)handle;
     MDNToastView *view = (MDNToastView *)panel.contentView;
-    view.watchFollow = follow;
+    NSSize size = NSMakeSize(width, height);
+    NSTimeInterval delay = delayMs / 1000.;
+    if (!NSEqualSizes(view.triggerSize, size) || view.triggerDelay != delay || view.watchFollow != follow) {
+        [view.wakeTimer invalidate];
+        view.wakeTimer = nil;
+        view.overTrigger = NO;
+        view.watchFollow = follow;
+        view.triggerSize = size;
+        view.triggerDelay = delay;
+        [NSObject cancelPreviousPerformRequestsWithTarget:view selector:@selector(beginHover) object:nil];
+    }
     if (view.localMouse || !view.island || !view.callback) return;
     __weak MDNToastView *weak = view;
     view.globalMouse = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^(__unused NSEvent *event) {
@@ -911,6 +957,7 @@ void mdn_panel_destroy(void *handle) {
     MDNToastView *view = (MDNToastView *)panel.contentView;
     if (view.localMouse) [NSEvent removeMonitor:view.localMouse];
     if (view.globalMouse) [NSEvent removeMonitor:view.globalMouse];
+    [view.wakeTimer invalidate];
     view.callback = NULL;
     [view hide];
     [panel close];
