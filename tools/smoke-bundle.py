@@ -95,6 +95,7 @@ def exercise(folder):
                            env=dict(env, NC_URL=base), check=True, timeout=90)
         trace = log.read_text()
         assert proc.poll() is None, trace[-1200:]
+        assert "[native] invalid event:" not in trace, trace[-1200:]
         renders = trace.count('\tappkit-render\t')
         assert renders > 0, trace[-1200:]
         assert '\tappkit-hide\t' in trace

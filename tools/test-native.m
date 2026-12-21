@@ -7,6 +7,15 @@ static void receive(const void *context, const uint8_t *bytes, size_t len) {
     last = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:len]
                                            options:0
                                              error:NULL];
+    // boolValue also accepts 0/1, but serde expects actual JSON booleans.
+    for (NSString *key in @[ @"active", @"visible", @"stack", @"unread", @"read", @"pinned", @"enabled",
+                            @"island", @"follow", @"login", @"sound", @"redact", @"quiet.enabled" ]) {
+        id flag = [last valueForKeyPath:key];
+        if (flag && CFGetTypeID((__bridge CFTypeRef)flag) != CFBooleanGetTypeID()) {
+            NSLog(@"Invalid boolean in %@.%@", last[@"type"], key);
+            abort();
+        }
+    }
 }
 
 int main(void) {
@@ -64,6 +73,9 @@ int main(void) {
             assert(toast.message.font.pointSize == (app.island ? 13 : 16));
             [app press:MDNEnter];
             assert([last[@"type"] isEqual:@"pause"] && [last[@"active"] boolValue]);
+            [app press:MDNLeave];
+            assert([last[@"type"] isEqual:@"pause"] && ![last[@"active"] boolValue]);
+            [app press:MDNEnter];
             [app press:30];
             [app press:MDNClose];
             assert([last[@"type"] isEqual:@"close"] && [last[@"id"] isEqual:@"one"]);
@@ -74,6 +86,13 @@ int main(void) {
         assert(app.table.numberOfRows == 1 && [app.detail.string containsString:@"检查通过"]);
         [app.actions.arrangedSubviews.firstObject performClick:nil];
         assert([last[@"type"] isEqual:@"action"] && [last[@"revision"] isEqual:@"current"]);
+        NSButton *operation = [NSButton new];
+        for (NSNumber *tag in @[ @0, @1, @2, @3, @9 ]) {
+            operation.tag = tag.integerValue;
+            [app operation:operation];
+            NSString *key = operation.tag < 2 ? @"read" : operation.tag < 4 ? @"pinned" : @"enabled";
+            assert(last[key] && [last[key] boolValue] == (tag.integerValue != 1 && tag.integerValue != 3));
+        }
         app.search.stringValue = @"找不到";
         [app reload];
         assert(app.table.numberOfRows == 0 && !app.detail.string.length);

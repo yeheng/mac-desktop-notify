@@ -16,6 +16,8 @@ bool mdn_captured(void) {
         return false;
     }
 }
+// Objective-C comparisons and logical operators yield int. Boxing them directly emits JSON 0/1.
+static NSNumber *jsonBool(BOOL flag) { return flag ? @YES : @NO; }
 static id value(id x) { return x == NSNull.null ? nil : x; }
 static BOOL confirm(NSString *title, NSString *text, NSString *action, NSView *input) {
     NSAlert *alert = [NSAlert new];
@@ -89,7 +91,7 @@ static void clicked(const void *, int, const void *, size_t);
     self.status.button.imagePosition = NSImageLeft;
     [self updateTray:_tray ?: @{}];
     __block BOOL captured = mdn_captured();
-    [self send:@{@"type" : @"capture", @"active" : @(captured)}];
+    [self send:@{@"type" : @"capture", @"active" : jsonBool(captured)}];
     __weak MDNApp *weak = self;
     self.captureTimer =
         [NSTimer scheduledTimerWithTimeInterval:0.25
@@ -98,7 +100,7 @@ static void clicked(const void *, int, const void *, size_t);
                                               BOOL active = mdn_captured();
                                               if (active != captured) {
                                                   captured = active;
-                                                  [weak send:@{@"type" : @"capture", @"active" : @(active)}];
+                                                  [weak send:@{@"type" : @"capture", @"active" : jsonBool(active)}];
                                               }
                                           }];
     self.keyboard = [NSEvent
@@ -377,7 +379,7 @@ static void clicked(const void *, int, const void *, size_t);
     completion(UNNotificationPresentationOptionList);
 }
 - (void)pause {
-    [self send:@{@"type" : @"pause", @"active" : @(_hover || _modal || _stackOnly || _menu)}];
+    [self send:@{@"type" : @"pause", @"active" : jsonBool(_hover || _modal || _stackOnly || _menu)}];
 }
 - (void)render:(BOOL)enter {
     if (!_panel)
@@ -544,7 +546,7 @@ static void clicked(const void *, int, const void *, size_t);
         if (value(i[@"wait"]) && ![self ask:i title:@"收起并结束等待？" button:@"结束等待" input:nil])
             return;
         [self
-            send:@{@"type" : @"close", @"id" : i[@"id"], @"unread" : @(tag == 7 || [i[@"hidden"] boolValue])}];
+            send:@{@"type" : @"close", @"id" : i[@"id"], @"unread" : jsonBool(tag == 7 || [i[@"hidden"] boolValue])}];
         return;
     }
     if ([i[@"hidden"] boolValue])
@@ -593,7 +595,7 @@ static void clicked(const void *, int, const void *, size_t);
     [self render:NO];
 }
 - (void)mute:(NSDictionary *)i {
-    [self send:@{@"type" : @"mute", @"group" : i[@"group"], @"enabled" : @(![i[@"muted"] boolValue])}];
+    [self send:@{@"type" : @"mute", @"group" : i[@"group"], @"enabled" : jsonBool(![i[@"muted"] boolValue])}];
 }
 - (BOOL)ask:(NSDictionary *)i title:(NSString *)title button:(NSString *)button input:(NSView *)input {
     _modal = YES;
@@ -769,7 +771,7 @@ static void clicked(const void *, int, const void *, size_t);
 }
 - (void)filterChanged:(id)sender {
     _stackOnly = _filter.indexOfSelectedItem == 8;
-    [self send:@{@"type" : @"history", @"visible" : @YES, @"stack" : @(_stackOnly)}];
+    [self send:@{@"type" : @"history", @"visible" : @YES, @"stack" : jsonBool(_stackOnly)}];
     [self pause];
     [self reload];
 }
@@ -937,11 +939,11 @@ static void clicked(const void *, int, const void *, size_t);
     switch (sender.tag) {
     case 0:
     case 1:
-        [self send:@{@"type" : @"read", @"ids" : ids, @"read" : @(sender.tag == 0)}];
+        [self send:@{@"type" : @"read", @"ids" : ids, @"read" : jsonBool(sender.tag == 0)}];
         break;
     case 2:
     case 3:
-        [self send:@{@"type" : @"pin", @"ids" : ids, @"pinned" : @(sender.tag == 2)}];
+        [self send:@{@"type" : @"pin", @"ids" : ids, @"pinned" : jsonBool(sender.tag == 2)}];
         break;
     case 4:
         [self deleteSelection];
@@ -1263,7 +1265,7 @@ static void clicked(const void *, int, const void *, size_t);
         @"margin" : @(margin),
         @"topGap" : @(width == 343 && margin == 17 ? 10 : margin),
         @"lines" : @(_lines.integerValue),
-        @"follow" : @(_follow.state == 1),
+        @"follow" : jsonBool(_follow.state == 1),
         @"bottom" : @(!island && pos >= 3),
         @"x" : @(island ? 0.5 : 1. - (pos % 3) * 0.5),
         @"title" : @"通知预览",
@@ -1322,16 +1324,16 @@ static void clicked(const void *, int, const void *, size_t);
         @"profile" : _draft,
         @"focus" : self.modes[_focus.indexOfSelectedItem],
         @"dwell" : @(_dwell.doubleValue),
-        @"island" : @(_useIsland.state == 1),
-        @"follow" : @(_follow.state == 1),
-        @"login" : @(_login.state == 1),
-        @"sound" : @(_sound.state == 1),
-        @"redact" : @(_redact.state == 1),
+        @"island" : jsonBool(_useIsland.state == 1),
+        @"follow" : jsonBool(_follow.state == 1),
+        @"login" : jsonBool(_login.state == 1),
+        @"sound" : jsonBool(_sound.state == 1),
+        @"redact" : jsonBool(_redact.state == 1),
         @"theme" : self.themes[_theme.indexOfSelectedItem],
         @"position" : self.positions[_position.indexOfSelectedItem],
         @"mirror" : self.mirrors[_mirror.indexOfSelectedItem],
         @"quiet" :
-            @{@"enabled" : @(_quiet.state == 1), @"start" : _start.stringValue, @"end" : _end.stringValue},
+            @{@"enabled" : jsonBool(_quiet.state == 1), @"start" : _start.stringValue, @"end" : _end.stringValue},
         @"width" : @(_width.doubleValue),
         @"margin" : @(_margin.doubleValue),
         @"lines" : @(MAX(1, _lines.integerValue)),
