@@ -205,6 +205,25 @@ const FILTERS: [(&str, &str, HistoryFilter); 8] = [
     ("filter-withheld", "未上屏", HistoryFilter::Withheld),
 ];
 
+/// 主筛选条上的四项；其余收进「更多」菜单，带计数和选中态。
+const PRIMARY_FILTERS: [HistoryFilter; 4] = [
+    HistoryFilter::All,
+    HistoryFilter::Pending,
+    HistoryFilter::Running,
+    HistoryFilter::Unread,
+];
+
+/// 「更多」按钮的标签：收进去的筛选被选中时要显示出来，否则用户看不到当前筛选。
+fn more_label(filter: HistoryFilter) -> Option<&'static str> {
+    if PRIMARY_FILTERS.contains(&filter) {
+        return None;
+    }
+    FILTERS
+        .iter()
+        .find(|(_, _, candidate)| *candidate == filter)
+        .map(|(_, label, _)| *label)
+}
+
 impl HistoryFilter {
     pub(crate) fn matches(self, item: &CardPayload, center: &NotificationCenter) -> bool {
         match self {
@@ -755,12 +774,59 @@ impl HistoryView {
                             .p_0p5()
                             .max_w_full()
                             .flex_wrap()
-                            .children(FILTERS.into_iter().zip(counts).map(
-                                |((id, label, filter), count)| {
-                                    self.filter_button(id, format!("{label} {count}"), filter, cx)
-                                },
-                            )),
+                            .children(
+                                FILTERS
+                                    .into_iter()
+                                    .zip(counts)
+                                    .filter(|((_, _, filter), _)| PRIMARY_FILTERS.contains(filter))
+                                    .map(|((id, label, filter), count)| {
+                                        self.filter_button(
+                                            id,
+                                            format!("{label} {count}"),
+                                            filter,
+                                            cx,
+                                        )
+                                    }),
+                            ),
                     )
+                    .child({
+                        let view = view.clone();
+                        let overflow: Vec<_> = FILTERS
+                            .into_iter()
+                            .zip(counts)
+                            .filter(|((_, _, filter), _)| !PRIMARY_FILTERS.contains(filter))
+                            .collect();
+                        let active = self.filter;
+                        let active_label = more_label(active);
+                        let button = Button::new("filter-more")
+                            .small()
+                            .px_2()
+                            .dropdown_caret(true)
+                            .label(active_label.unwrap_or("更多"))
+                            .selected(active_label.is_some());
+                        let button = if active_label.is_some() {
+                            button.primary()
+                        } else {
+                            button.ghost()
+                        };
+                        button.dropdown_menu(move |menu, _, _| {
+                            overflow
+                                .iter()
+                                .fold(menu, |menu, ((_, label, filter), count)| {
+                                    let view = view.clone();
+                                    let filter = *filter;
+                                    menu.item(
+                                        PopupMenuItem::new(format!("{label} {count}"))
+                                            .checked(active == filter)
+                                            .on_click(move |_, _, cx| {
+                                                view.update(cx, |view, cx| {
+                                                    view.set_filter(filter, cx)
+                                                })
+                                            }),
+                                    )
+                                })
+                        })
+                    })
                     .child(div().flex_1())
                     .child({
                         let groups: std::collections::BTreeSet<_> = self
@@ -2129,7 +2195,10 @@ impl HistoryRow {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{Facet, facets_match, replacement_label, visible_history};
+    use super::{
+        FILTERS, Facet, HistoryFilter, PRIMARY_FILTERS, facets_match, more_label,
+        replacement_label, visible_history,
+    };
     use crate::model::CardPayload;
 
     #[test]
@@ -2138,6 +2207,21 @@ mod tests {
         assert_eq!(replacement_label(1), None);
         assert_eq!(replacement_label(2).as_deref(), Some("已顶替 1 条"));
         assert_eq!(replacement_label(4).as_deref(), Some("已顶替 3 条"));
+    }
+
+    /// 主条四项、其余进「更多」；被收进去的那项选中时，按钮上要显示它的名字。
+    #[test]
+    fn only_four_filters_stay_on_the_toolbar() {
+        assert_eq!(PRIMARY_FILTERS.len(), 4);
+        for (_, _, filter) in FILTERS {
+            assert_eq!(
+                more_label(filter).is_some(),
+                !PRIMARY_FILTERS.contains(&filter),
+                "{filter:?}"
+            );
+        }
+        assert_eq!(more_label(HistoryFilter::All), None);
+        assert_eq!(more_label(HistoryFilter::Issues), Some("任务异常"));
     }
 
     #[test]

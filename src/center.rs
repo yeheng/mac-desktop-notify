@@ -5660,8 +5660,7 @@ mod tests {
             let width = window.viewport_size().width;
             for id in [
                 "filter-pending".into(),
-                "filter-failed".into(),
-                "filter-withheld".into(),
+                "filter-more".into(),
                 "clear-history".into(),
                 "clear-selection".into(),
                 format!("history-group-{long}"),
@@ -5675,7 +5674,8 @@ mod tests {
                 );
             }
             window.click("clear-selection", cx);
-            window.click("filter-withheld", cx);
+            // 待处理这一档此刻是空的：进空状态，再从空状态里重置回来。
+            window.click("filter-pending", cx);
             window.render_frame(cx);
             window.click("history-reset-filters", cx);
             window.render_frame(cx);
@@ -7071,8 +7071,11 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(window.find_all_by_label("待处理 0").len(), 1);
-            assert_eq!(window.find_all_by_label("未送达 1").len(), 1);
-            window.click("filter-failed", cx);
+            // 未送达收在「更多」里：先打开菜单，再点菜单项。
+            window.click("filter-more", cx);
+            window.render_frame(cx);
+            let failed = window.find_by_label("未送达 1");
+            window.click(failed.path().last().unwrap().clone(), cx);
             window.render_frame(cx);
             assert!(
                 window

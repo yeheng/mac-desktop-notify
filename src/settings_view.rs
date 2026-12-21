@@ -53,7 +53,7 @@ const ROW_MIN_H: f32 = 34.;
 /// 卡片圆角。
 const CARD_RADIUS: f32 = 10.;
 /// 侧栏里从这里开始新的一段（前面留一道空隙，不加标题，和系统设置一样）。
-const SECTION_BREAKS: [usize; 1] = [4];
+const SECTION_BREAKS: [usize; 1] = [AUTOMATION_PAGE_IX];
 
 type Reader<T> = Rc<dyn Fn(&App) -> T>;
 type Writer<T> = Rc<dyn Fn(T, &mut App)>;
@@ -150,6 +150,8 @@ impl Row {
 pub(crate) struct Group {
     title: Option<SharedString>,
     footer: Option<SharedString>,
+    /// 横幅草稿组：数字行带滑块，改动要点「应用」才生效。
+    sliders: bool,
     rows: Vec<Row>,
 }
 
@@ -158,8 +160,14 @@ impl Group {
         Self {
             title: None,
             footer: None,
+            sliders: false,
             rows: Vec::new(),
         }
+    }
+
+    pub(crate) fn sliders(mut self) -> Self {
+        self.sliders = true;
+        self
     }
 
     pub(crate) fn title(mut self, title: impl Into<SharedString>) -> Self {
@@ -198,6 +206,15 @@ impl Page {
 
     pub(crate) fn group(mut self, group: Group) -> Self {
         self.groups.push(group);
+        self
+    }
+
+    /// 换个身份并接上另一页的分组：两页并成一页时用。
+    fn absorb(mut self, title: &str, icon: IconName, tint: (u32, u32), other: Page) -> Self {
+        self.title = title.into();
+        self.icon = icon;
+        self.tint = (rgb_u32(tint.0), rgb_u32(tint.1));
+        self.groups.extend(other.groups);
         self
     }
 
@@ -349,7 +366,10 @@ impl Filter {
     }
 }
 
+/// 各页在侧栏里的顺序。懒加载、横幅预览和状态条都按这些下标分派。
 const NOTIFY_PAGE_IX: usize = 1;
+const APPEARANCE_PAGE_IX: usize = 2;
+const AUTOMATION_PAGE_IX: usize = 3;
 
 pub struct SettingsView {
     center: Entity<NotificationCenter>,
@@ -442,11 +462,9 @@ impl SettingsView {
         let workshop_slot = Rc::new(RefCell::new(None));
         let pages = vec![
             general_page(&center),
-            notify_page(&center),
-            banner_page(&draft, &palette_slots),
+            notify_banner_page(&center, &draft, &palette_slots),
             appearance_page(&center, font_names.clone(), &picker_slots),
-            api_page(&center),
-            workshop_page(&workshop_slot),
+            automation_page(&center, &workshop_slot),
         ];
         Self {
             center,
@@ -454,7 +472,7 @@ impl SettingsView {
             selected: 0,
             query,
             filter: None,
-            scrolls: (0..6).map(|_| ScrollHandle::new()).collect(),
+            scrolls: (0..4).map(|_| ScrollHandle::new()).collect(),
             palette_slots,
             picker_slots,
             font_names,
@@ -475,7 +493,7 @@ impl SettingsView {
     /// 字体那一行时再枚举。未打开过的页面只有静态标题和关键词，搜索照样能用。
     fn ensure_page_resources(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         match ix {
-            2 => {
+            NOTIFY_PAGE_IX => {
                 for index in 0..self.palette_slots.len() {
                     if self.palette_slots[index].borrow().is_some() {
                         continue;
@@ -504,7 +522,7 @@ impl SettingsView {
                     *self.palette_slots[index].borrow_mut() = Some(picker);
                 }
             }
-            3 => {
+            APPEARANCE_PAGE_IX => {
                 for (slot_ix, field) in COLOR_FIELDS.iter().enumerate() {
                     if self.picker_slots[slot_ix].borrow().is_some() {
                         continue;
@@ -553,7 +571,7 @@ impl SettingsView {
                     *self.font_names.borrow_mut() = Some(names);
                 }
             }
-            5 if self.workshop_slot.borrow().is_none() => {
+            AUTOMATION_PAGE_IX if self.workshop_slot.borrow().is_none() => {
                 let workshop = cx.new(|cx| crate::workshop_view::WorkshopState::new(window, cx));
                 self._subscriptions
                     .push(cx.observe(&workshop, |_, _, cx| cx.notify()));
@@ -736,8 +754,8 @@ impl SettingsView {
                             .child(header_title),
                     ),
             )
-            .when(ix == 2 || ix == 3, |panel| {
-                panel.child(self.banner_preview(ix == 2, window, cx))
+            .when(ix == NOTIFY_PAGE_IX || ix == APPEARANCE_PAGE_IX, |panel| {
+                panel.child(self.banner_preview(ix == NOTIFY_PAGE_IX, window, cx))
             })
             .child(
                 v_flex()
@@ -752,7 +770,7 @@ impl SettingsView {
                     .gap(px(18.))
                     .children(cards),
             )
-            .child(self.status_bar(ix == 2, p, cx))
+            .child(self.status_bar(ix == NOTIFY_PAGE_IX, p, cx))
             .into_any_element()
     }
 
@@ -772,7 +790,16 @@ impl SettingsView {
             .into_iter()
             .enumerate()
             .map(|(position, (row_ix, row))| {
-                self.row(key, row_ix, row, position + 1 == count, p, window, cx)
+                self.row(
+                    key,
+                    row_ix,
+                    row,
+                    position + 1 == count,
+                    group.sliders,
+                    p,
+                    window,
+                    cx,
+                )
             })
             .collect();
         v_flex()
@@ -814,6 +841,7 @@ impl SettingsView {
         row_ix: usize,
         row: &Row,
         last: bool,
+        sliders: bool,
         p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -823,6 +851,7 @@ impl SettingsView {
             row_ix,
             &row.field,
             row.title.clone().unwrap_or_default(),
+            sliders,
             window,
             cx,
         );
@@ -856,12 +885,14 @@ impl SettingsView {
         .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn field(
         &self,
         key: &str,
         row_ix: usize,
         field: &Field,
         title: SharedString,
+        sliders: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -929,7 +960,9 @@ impl SettingsView {
                 options,
                 read,
                 write,
-            } => self.number_field(key, row_ix, options, read, write, title, window, cx),
+            } => self.number_field(
+                key, row_ix, options, read, write, title, sliders, window, cx,
+            ),
             Field::Text { read, write } => {
                 self.text_field(key, row_ix, read, write, title, window, cx)
             }
@@ -947,6 +980,7 @@ impl SettingsView {
         read: &Reader<f64>,
         write: &Writer<f64>,
         title: SharedString,
+        sliders: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -955,7 +989,7 @@ impl SettingsView {
         let opts = options.clone();
         let sync_opts = options.clone();
         // 搜索会改变行号，字段标题避免复用到另一项的事件订阅。
-        let with_slider = key.starts_with("2-");
+        let with_slider = sliders;
         let key = SharedString::from(format!("number-{key}-{row_ix}-{title}"));
         let state = window.use_keyed_state(key, cx, move |window, cx| {
             let input = cx.new(|cx| {
@@ -1288,9 +1322,10 @@ impl SettingsView {
             ConfigSaveState::Idle | ConfigSaveState::Saved if self.banner_dirty(cx) => {
                 ("横幅草稿未应用".to_owned(), cx.theme().foreground)
             }
-            ConfigSaveState::Idle if editing => {
-                ("点击「应用」保存横幅设置".to_owned(), p.secondary)
-            }
+            ConfigSaveState::Idle if editing => (
+                "横幅样式改完点「应用」，其余设置自动保存".to_owned(),
+                p.secondary,
+            ),
             ConfigSaveState::Idle => ("更改将自动保存".to_owned(), p.secondary),
             ConfigSaveState::Saving => ("保存中…".to_owned(), p.secondary),
             ConfigSaveState::Saved => ("已保存到设置文件".to_owned(), cx.theme().success),
@@ -1680,7 +1715,7 @@ fn notify_page(center: &Entity<NotificationCenter>) -> Page {
     Page::new("通知", IconName::BellRing, (0xFF6B6B, 0xD92D3A))
         .group(
             Group::new()
-                .title("横幅")
+                .title("停留与计时")
                 .row(
                     Row::new(
                         "默认停留时长",
@@ -1951,6 +1986,7 @@ type PickerSlot = Rc<RefCell<Option<Entity<ColorPickerState>>>>;
 fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
     use crate::config::ToastBackend;
     let mut skin = Group::new()
+        .sliders()
         .title("横幅样式")
         .footer("配色按明暗模式分别保存。可在外观页切换明暗模式。")
         .row(
@@ -2076,6 +2112,7 @@ fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
         .group(skin)
         .group(
             Group::new()
+                .sliders()
                 .title("灵动岛触发")
                 .footer("触发区从屏幕顶部中央向两侧和下方延伸。快速划过不会展开，移出后 180 毫秒内返回会保持展开。")
                 .row(
@@ -2120,6 +2157,7 @@ fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
         )
         .group(
             Group::new()
+                .sliders()
                 .title("位置与尺寸")
                 .row(
                     Row::new(
@@ -2191,7 +2229,7 @@ fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
                 ),
         )
         .group(
-            Group::new().title("内容").row(
+            Group::new().sliders().title("内容").row(
                 Row::new(
                     "正文最大行数",
                     draft_number(
@@ -2204,6 +2242,21 @@ fn banner_page(center: &Entity<Config>, palette: &[PickerSlot]) -> Page {
                 .keywords(["正文", "行数", "body"]),
             ),
         )
+}
+
+/// 通知与横幅合成一页：横幅各组写草稿、要点「应用」，整块放在页首，
+/// 预览和「应用」就在它们上面；其余通知设置即时生效，接在后面。
+fn notify_banner_page(
+    center: &Entity<NotificationCenter>,
+    draft: &Entity<Config>,
+    palette: &[PickerSlot],
+) -> Page {
+    banner_page(draft, palette).absorb(
+        "通知与横幅",
+        IconName::BellRing,
+        (0xFF6B6B, 0xD92D3A),
+        notify_page(center),
+    )
 }
 
 fn appearance_page(
@@ -2270,13 +2323,20 @@ fn appearance_page(
             ),
     );
 
-    let mut colors = Group::new()
-        .title("配色")
-        .footer("不选则沿用组件库默认。每一项的「默认」只清掉这一项。");
-    for (field, slot) in COLOR_FIELDS.iter().zip(color_pickers.iter()) {
-        colors = colors.row(color_item(center, field, slot.clone()));
+    for (index, (title, fields)) in COLOR_GROUPS.into_iter().enumerate() {
+        let mut group = Group::new().title(title);
+        if index == 0 {
+            group = group.footer("不选则沿用组件库默认。每一项的「默认」只清掉这一项。");
+        }
+        for &field in fields {
+            group = group.row(color_item(
+                center,
+                &COLOR_FIELDS[field],
+                color_pickers[field].clone(),
+            ));
+        }
+        page = page.group(group);
     }
-    page = page.group(colors);
 
     page
 }
@@ -2299,6 +2359,19 @@ fn workshop_page(slot: &Rc<RefCell<Option<Entity<crate::workshop_view::WorkshopS
                 })
                 .keywords(["脚本", "script", "工坊"]),
             ),
+    )
+}
+
+/// 接口与脚本合成一页。
+fn automation_page(
+    center: &Entity<NotificationCenter>,
+    slot: &Rc<RefCell<Option<Entity<crate::workshop_view::WorkshopState>>>>,
+) -> Page {
+    api_page(center).absorb(
+        "自动化",
+        IconName::Plug,
+        (0x3FD9CC, 0x0E9F95),
+        workshop_page(slot),
     )
 }
 
@@ -2861,6 +2934,13 @@ struct ColorField {
     set: fn(&mut ThemeColors, Option<String>),
 }
 
+/// 配色按用途分组，下标指向 [`COLOR_FIELDS`]（色盘状态按同一索引对齐）。
+const COLOR_GROUPS: [(&str, &[usize]); 3] = [
+    ("基础", &[0, 1, 6, 7, 8]),
+    ("强调", &[2, 3, 4, 5]),
+    ("状态", &[9, 10, 11, 12, 13, 14, 15, 16]),
+];
+
 const COLOR_FIELDS: &[ColorField] = &[
     ColorField {
         title: "背景色",
@@ -3076,9 +3156,6 @@ mod tests {
     #[allow(unused_imports)]
     use ::core::prelude::v1::test;
 
-    /// 各页在 `SettingsView::render` 里的顺序。
-    const APPEARANCE_PAGE_IX: usize = 3;
-
     /// 开一个带测试窗口的面板。
     fn open_panel(
         cx: &mut TestAppContext,
@@ -3116,7 +3193,8 @@ mod tests {
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds {
                             origin: point(px(0.), px(0.)),
-                            size: size(px(900.), px(700.)),
+                            // 合并后的通知与横幅页很长：窗口给高一些，测试要点的行不用滚动就可见。
+                            size: size(px(900.), px(1600.)),
                         })),
                         ..Default::default()
                     },
@@ -3148,6 +3226,42 @@ mod tests {
         assert!((0.0..=1.0).contains(&rgba.g));
         assert!((0.0..=1.0).contains(&rgba.b));
         assert_eq!(rgba.a, 1.0, "强调色是不透明的");
+    }
+
+    /// 滑块只跟横幅草稿行：草稿组的数字行是「数字框 + 滑块」，即时生效的行只有数字框。
+    #[gpui_kit::test]
+    fn sliders_belong_to_banner_draft_rows(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, handle, view) = open_panel(
+            cx,
+            dir.path().join("settings.json"),
+            Config::default(),
+            dir.path(),
+        );
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| v.select_page(NOTIFY_PAGE_IX, cx));
+            window.render_frame(cx);
+            assert_eq!(window.find_all_by_label("宽度").len(), 2, "草稿行带滑块");
+            assert_eq!(
+                window.find_all_by_label("默认停留时长").len(),
+                1,
+                "计时行不带滑块"
+            );
+        })
+        .expect("settings window closed");
+    }
+
+    /// 配色分组不重不漏：每个色项恰好出现在一组里。
+    #[test]
+    fn color_groups_cover_every_color_field_once() {
+        let mut seen = vec![0; COLOR_FIELDS.len()];
+        for (_, fields) in COLOR_GROUPS {
+            for &index in fields {
+                seen[index] += 1;
+            }
+        }
+        assert!(seen.iter().all(|count| *count == 1), "{seen:?}");
     }
 
     #[test]
@@ -3205,12 +3319,13 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| view.select_page(NOTIFY_PAGE_IX, cx));
             window.render_frame(cx);
+            // 「停留与计时」是通知与横幅页的第 5 组：前四组是横幅草稿。
             assert_eq!(
-                window.within("group-0").find("check").checked(),
+                window.within("group-4").find("check").checked(),
                 Some(false),
                 "面板要按设置文件显示，而不是按默认值"
             );
-            window.within("group-0").click("check", cx);
+            window.within("group-4").click("check", cx);
         })
         .expect("settings window closed");
 
@@ -3432,9 +3547,9 @@ mod tests {
         let (_, handle, view) =
             open_panel(cx, dir.path().join("settings.json"), config, dir.path());
         cx.update_window(handle, |_, w, cx| {
-            view.update(cx, |v, cx| v.select_page(2, cx));
+            view.update(cx, |v, cx| v.select_page(NOTIFY_PAGE_IX, cx));
             w.render_frame(cx);
-            w.click("dropdown-2-0-0", cx);
+            w.click("dropdown-1-0-0", cx);
             w.render_frame(cx);
             assert_eq!(w.find_all_by_label("GPUI").len(), 1);
             assert_eq!(w.find_all_by_label("灵动岛（AppKit）").len(), 1);
@@ -3444,7 +3559,7 @@ mod tests {
         cx.simulate_keystrokes(handle, "escape");
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
-            w.click("dropdown-2-0-1", cx);
+            w.click("dropdown-1-0-1", cx);
             w.render_frame(cx);
             assert_eq!(w.find_all_by_label("Windows 11").len(), 1);
             assert!(w.find_all_by_label("GPUI").is_empty());
@@ -3469,7 +3584,7 @@ mod tests {
         );
         cx.update_window(handle, |_, w, cx| {
             view.update(cx, |v, cx| {
-                v.select_page(2, cx);
+                v.select_page(NOTIFY_PAGE_IX, cx);
                 v.draft.update(cx, |d, cx| {
                     choose_style(d, ToastStyle::Windows10);
                     d.toast.profiles[2].radius = Some(5.);
@@ -3522,7 +3637,7 @@ mod tests {
                 assert!(view.workshop_slot.borrow().is_none());
             });
 
-            view.update(cx, |view, cx| view.select_page(2, cx));
+            view.update(cx, |view, cx| view.select_page(NOTIFY_PAGE_IX, cx));
             window.render_frame(cx);
             view.read_with(cx, |view, _| {
                 assert!(
@@ -3546,7 +3661,7 @@ mod tests {
                 assert!(view.workshop_slot.borrow().is_none());
             });
 
-            view.update(cx, |view, cx| view.select_page(5, cx));
+            view.update(cx, |view, cx| view.select_page(AUTOMATION_PAGE_IX, cx));
             window.render_frame(cx);
             view.read_with(cx, |view, _| {
                 assert!(view.workshop_slot.borrow().is_some());
@@ -3568,7 +3683,7 @@ mod tests {
             dir.path(),
         );
         cx.update_window(handle, |_, window, cx| {
-            view.update(cx, |view, cx| view.select_page(2, cx));
+            view.update(cx, |view, cx| view.select_page(NOTIFY_PAGE_IX, cx));
             window.render_frame(cx);
             view.update(cx, |view, cx| {
                 view.query
@@ -3581,7 +3696,7 @@ mod tests {
                     view.filter.as_ref().unwrap().visible(),
                     vec![APPEARANCE_PAGE_IX]
                 );
-                assert_eq!(view.selected, 2, "过滤只影响显示，不改写选择");
+                assert_eq!(view.selected, NOTIFY_PAGE_IX, "过滤只影响显示，不改写选择");
             });
             let nav = |window: &mut Window| window.find_all_by_role(Role::TreeItem).len();
             assert_eq!(nav(window), 1);
@@ -3591,10 +3706,13 @@ mod tests {
             window.render_frame(cx);
             view.read_with(cx, |view, _| {
                 assert_eq!(view.filter.as_ref().unwrap().query, "");
-                assert_eq!(view.filter.as_ref().unwrap().visible().len(), 6);
-                assert_eq!(view.selected, 2, "清空搜索回到原来的横幅页");
+                assert_eq!(view.filter.as_ref().unwrap().visible().len(), 4);
+                assert_eq!(
+                    view.selected, NOTIFY_PAGE_IX,
+                    "清空搜索回到原来的通知与横幅页"
+                );
             });
-            assert_eq!(nav(window), 6);
+            assert_eq!(nav(window), 4);
         })
         .unwrap();
         cx.run_until_parked();
@@ -3632,7 +3750,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(view.read(cx).query.read(cx).value(), "", "Esc 清空搜索");
-            assert_eq!(window.find_all_by_role(Role::TreeItem).len(), 6);
+            assert_eq!(window.find_all_by_role(Role::TreeItem).len(), 4);
         })
         .unwrap();
     }
@@ -3649,7 +3767,7 @@ mod tests {
         );
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| {
-                view.select_page(2, cx);
+                view.select_page(NOTIFY_PAGE_IX, cx);
                 view.draft.update(cx, |d, cx| {
                     d.toast.island_trigger_delay_ms = 400;
                     choose_style(d, ToastStyle::Windows11);
@@ -3728,7 +3846,7 @@ mod tests {
         let nav = |window: &mut Window| window.find_all_by_role(Role::TreeItem).len();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(nav(window), 6, "没搜索时六页都在");
+            assert_eq!(nav(window), 4, "没搜索时四页都在");
 
             view.update(cx, |view, cx| {
                 view.query
@@ -3746,7 +3864,7 @@ mod tests {
                 view.query.update(cx, |query, cx| query.clean(window, cx));
             });
             window.render_frame(cx);
-            assert_eq!(nav(window), 6, "清空搜索六页都回来");
+            assert_eq!(nav(window), 4, "清空搜索四页都回来");
         })
         .expect("settings window closed");
         std::fs::remove_dir_all(dir).ok();
