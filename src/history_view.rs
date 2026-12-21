@@ -244,6 +244,7 @@ pub struct HistoryView {
     split_open: bool,
     /// 展开全文的行。
     expanded: Option<Uuid>,
+    hovered: Option<Uuid>,
     /// 第一次点「清除」只进入确认，再点才清空。
     clear_armed: bool,
     /// 可见列表里的下标，0 是列表的第一行。勾选是另一套，不跟光标走。
@@ -336,6 +337,7 @@ impl HistoryView {
             rendered_ids: Vec::new(),
             split_open: true,
             expanded: None,
+            hovered: None,
             clear_armed: false,
             cursor: 0,
             list_focus,
@@ -1179,6 +1181,7 @@ impl Render for HistoryView {
             }
         }
         if ids != self.rendered_ids {
+            self.hovered = self.hovered.filter(|id| ids.contains(id));
             let anchor = self.list_scroll.logical_scroll_top();
             self.list_scroll
                 .reset_with_uniform_height(ids.len(), px(86.));
@@ -1226,6 +1229,7 @@ impl Render for HistoryView {
                 .map(|(index, item)| (item.id, index))
                 .collect();
             let positions: Vec<_> = visible.iter().map(|item| indices[&item.id]).collect();
+            let latest = positions.iter().max().copied();
             let view = view.clone();
             let read = read.clone();
             let live_ids = live_ids.clone();
@@ -1277,6 +1281,7 @@ impl Render for HistoryView {
                                 selected: state.selected.contains(&item.id),
                                 selecting: state.selecting,
                                 index,
+                                latest: Some(positions[index]) == latest,
                                 expanded: !wide && state.expanded == Some(item.id),
                                 detail_pane: false,
                                 detail_open: detail_id == Some(item.id),
@@ -1366,6 +1371,7 @@ impl Render for HistoryView {
                                     selected: false,
                                     selecting: self.selecting,
                                     index,
+                                    latest: false,
                                     expanded: true,
                                     detail_pane: true,
                                     detail_open: false,
@@ -1441,6 +1447,7 @@ struct HistoryRow {
     selected: bool,
     selecting: bool,
     index: usize,
+    latest: bool,
     expanded: bool,
     detail_pane: bool,
     detail_open: bool,
@@ -1492,7 +1499,9 @@ impl RenderOnce for HistoryRow {
         let selecting = self.selecting;
         let selected = self.selected;
         let current = self.current;
-        h_flex()
+        let hovered = self.view.read(cx).hovered;
+        let hover_view = self.view.clone();
+        let row = h_flex()
             .id(if self.detail_pane {
                 ElementId::Name(format!("history-content-{id}").into())
             } else {
@@ -1537,17 +1546,52 @@ impl RenderOnce for HistoryRow {
                         }
                         cx.notify();
                     } else {
-                        if window.viewport_size().width >= px(SPLIT_WIDTH) {
-                            view.cursor = index;
-                            view.expanded = Some(id);
-                            view.split_open = true;
-                            cx.notify();
-                        } else {
-                            view.toggle_expanded(id, index, window, cx);
-                        }
+                        view.toggle_expanded(id, index, window, cx);
                     }
                 });
             })
+            .when(!self.detail_pane && !selecting, |row| {
+                row.on_hover(move |inside, _, cx| {
+                    hover_view.update(cx, |v, cx| {
+                        if *inside {
+                            v.hovered = Some(id)
+                        } else if v.hovered == Some(id) {
+                            v.hovered = None
+                        } else {
+                            return;
+                        }
+                        cx.notify();
+                    });
+                })
+            });
+        if !self.expanded && !self.selecting && hovered != Some(id) && comment.is_none() {
+            let summary = hovered.is_none() && self.latest;
+            return row.child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("history-expand-{id}")))
+                            .test_support()
+                            .truncate()
+                            .text_sm()
+                            .font_medium()
+                            .child(self.item.title.clone()),
+                    )
+                    .when(summary && !self.item.body_markdown.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_sm()
+                                .line_clamp(1)
+                                .text_color(theme.muted_foreground)
+                                .child(plain_text(&self.item.body_markdown)),
+                        )
+                    }),
+            );
+        }
+        row.when(hovered == Some(id), |r| r.bg(theme.info.opacity(0.10)))
             .when(show_tile, |this| {
                 let (_, icon, color) = status.unwrap_or_else(|| match self.item.urgency {
                     Urgency::Critical => ("", IconName::TriangleAlert, theme.danger),

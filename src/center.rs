@@ -564,6 +564,7 @@ pub struct NotificationCenter {
     timing: DwellTiming,
     /// 横幅窗口（Root 包着 `ToastRoot`，所以这里只拿 Any 句柄）。
     toast_window: Option<AnyWindowHandle>,
+    pub(crate) island_hidden: bool,
     pub(crate) island_page: Option<Box<crate::appkit_toast::island::Page>>,
     native_toast: Option<crate::appkit_toast::Panel>,
     toast_height: Option<f32>,
@@ -669,6 +670,7 @@ impl NotificationCenter {
             group_silence: BTreeMap::new(),
             timing,
             toast_window: None,
+            island_hidden: false,
             island_page: None,
             native_toast: None,
             toast_height: None,
@@ -862,6 +864,7 @@ impl NotificationCenter {
         }
         if previous.toast.backend != self.config.toast.backend {
             self.native_toast = None;
+            self.island_hidden = false;
             self.island_page = None;
             self.set_expanded(false, cx);
             self.measured_toast = None;
@@ -1772,6 +1775,7 @@ impl NotificationCenter {
     /// 上屏：武装寿命规则、推到横幅窗口。不按张数挤掉旧卡——到的都留着，
     /// 直到超时、关闭或清除。窗口高度另有屏幕上限。
     fn present(&mut self, item: CardPayload, cx: &mut Context<Self>) {
+        self.island_hidden = false;
         if self.live.is_empty() && self.toast_window.is_some() && self.config.follow_pointer {
             let target = self.target_display(cx);
             if target != self.toast_display {
@@ -1901,7 +1905,7 @@ impl NotificationCenter {
                 option: draft.option.clone(),
                 center: center.clone(),
             });
-        } else if !item.actions.is_empty() {
+        } else if self.expanded_stack && !item.actions.is_empty() {
             // 底部锚点的横幅贴屏幕下沿，菜单往上开；顶部锚点的往下开，
             // 窗口会因此长高（见 option_menu_extra_height）。
             let anchor = if self.config.toast_position().is_bottom() {
@@ -1956,6 +1960,10 @@ impl NotificationCenter {
             return;
         };
         self.live.remove(index);
+        if self.island_page.as_ref().and_then(|p| p.front()) == Some(id) {
+            self.island_page = None;
+            self.stack_hovered = false;
+        }
         crate::trace::event(
             "retire",
             format_args!(
@@ -2282,13 +2290,21 @@ impl NotificationCenter {
         cx.notify();
     }
 
+    pub(crate) fn hide_island(&mut self, cx: &mut Context<Self>) {
+        self.island_hidden = true;
+        self.show_island(None, cx);
+    }
+
     pub(crate) fn show_island(
         &mut self,
         page: Option<crate::appkit_toast::island::Page>,
         cx: &mut Context<Self>,
     ) {
         self.toast_menu = None;
-        self.stack_hovered = false;
+        if page.is_some() {
+            self.island_hidden = false;
+        }
+        self.stack_hovered = page.as_ref().and_then(|p| p.front()).is_some();
         self.island_page = page.map(Box::new);
         if self.island_page.is_some() {
             let now = cx.background_executor().now();
@@ -2340,6 +2356,7 @@ impl NotificationCenter {
 
     pub(crate) fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
         self.measured_toast = None;
+        self.island_page = None;
         self.expanded_stack = expanded && !self.live.is_empty();
         self.pending_toasts.clear();
         self.toast_menu = None;
@@ -2378,12 +2395,33 @@ impl NotificationCenter {
         if self.stack_hovered == hovered {
             return;
         }
+        if !hovered
+            && (self.island_page.as_ref().is_some_and(|p| p.editing())
+                || self
+                    .live
+                    .last()
+                    .is_some_and(|card| card.view.read(cx).has_draft(cx)))
+        {
+            return;
+        }
         self.stack_hovered = hovered;
+        if !self.expanded_stack && self.toast_menu.is_none() {
+            if hovered && !self.redact_for_capture() {
+                self.island_page = self.live.last().map(|card| {
+                    Box::new(crate::appkit_toast::island::Page::detail(card.item.clone()))
+                });
+            } else if self.island_page.as_ref().and_then(|p| p.front()).is_some() {
+                self.island_page = None;
+            }
+        }
         if hovered {
             let now = cx.background_executor().now();
             for card in &mut self.live {
                 card.pause_countdown(now);
             }
+        }
+        if let Some(card) = self.live.last() {
+            card.view.update(cx, |_, cx| cx.notify());
         }
         self.refresh_toast_window(cx);
     }
@@ -3330,7 +3368,9 @@ impl NotificationCenter {
                 }
                 self.toast_height = Some(TOAST_HIDDEN_H);
             }
-            if self.native_toast.is_none() && (!self.live.is_empty() || self.island_page.is_some())
+            if self.native_toast.is_none()
+                && (!self.live.is_empty()
+                    || self.config.toast.backend == crate::config::ToastBackend::Island)
             {
                 self.native_toast = Some(crate::appkit_toast::Panel::live(
                     self.config.toast.backend,
@@ -3481,7 +3521,14 @@ impl NotificationCenter {
 
     /// 一次历史迁移：WS 未读帧（只在变化时）、防抖落盘、通知观察者。
     fn after_history_change(&mut self, cx: &mut Context<Self>) {
-        if self.island_page.is_some() {
+        if let Some(page) = &self.island_page {
+            if let Some(id) = page.front()
+                && page.current(self).is_none()
+            {
+                self.island_page = self
+                    .find_item(id)
+                    .map(|item| Box::new(crate::appkit_toast::island::Page::detail(item)));
+            }
             self.fit_toast_window(cx)
         }
         self.update_next_reminder();
@@ -3969,6 +4016,66 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn island_hover_limits_history_and_preserves_drafts(cx: &mut TestAppContext) {
+        use crate::appkit_toast::{ENTER, LEAVE, WAKE, handle_event, island};
+        let actor = center(cx);
+        let id = actor.update(cx, |c, cx| {
+            c.config.toast.backend = crate::config::ToastBackend::Island;
+            let mut ids = vec![];
+            for i in 0..7 {
+                let note = item(&format!("通知 {i}"));
+                ids.push(note.id);
+                c.deliver(note, cx);
+            }
+            let id = ids[6];
+            handle_event(c, id, ENTER, cx);
+            let page = c.island_page.as_ref().unwrap();
+            let mut rows = vec![];
+            let data = page.render(c, cx, &mut rows);
+            assert_eq!(data["manage"], true);
+            assert_eq!(rows, [ids[5], ids[4], ids[3], ids[2]]);
+            island::handle(c, page.token, LEAVE, None, String::new(), cx);
+            assert!(c.island_hidden && c.island_page.is_none() && c.is_live(id));
+            c.close_banner(id, false, cx);
+            handle_event(c, Uuid::nil(), WAKE, cx);
+            let page = c.island_page.as_ref().unwrap();
+            assert!(page.front().is_none(), "较旧的横幅不能顶替最新的历史记录");
+            island::handle(c, page.token, LEAVE, None, String::new(), cx);
+            for id in &ids[..6] {
+                c.close_banner(*id, false, cx);
+            }
+            handle_event(c, Uuid::nil(), WAKE, cx);
+            let page = c.island_page.as_ref().unwrap();
+            rows.clear();
+            let data = page.render(c, cx, &mut rows);
+            assert_eq!(data["buttons"].as_array().unwrap().len(), 5);
+            assert_eq!(rows, [ids[6], ids[5], ids[4], ids[3], ids[2]]);
+            assert_eq!(c.history().len(), 7);
+            island::handle(c, page.token, LEAVE, None, String::new(), cx);
+            assert!(c.island_hidden);
+            let mut note = item("审批");
+            note.timeout = Some(1.0);
+            let mut action = callback_action("批准", vec![]);
+            action.wants_comment = true;
+            note.actions = vec![action];
+            let id = note.id;
+            c.deliver(note, cx);
+            assert!(!c.island_hidden);
+            handle_event(c, id, ENTER, cx);
+            let page = c.island_page.as_ref().unwrap();
+            island::handle(c, page.token, LEAVE, None, "草稿".into(), cx);
+            c.live.last_mut().unwrap().hold_until = None;
+            id
+        });
+        cx.background_executor.advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        actor.update(cx, |c, cx| {
+            c.tick(cx);
+            assert!(c.is_live(id) && c.island_page.is_some() && !c.island_hidden);
+        });
+    }
+
+    #[gpui_kit::test]
     fn island_reply_and_history_navigate_independently(cx: &mut TestAppContext) {
         use crate::appkit_toast::{EXPAND, handle_event, island};
         use crate::history_view::HistoryFilter;
@@ -3993,7 +4100,8 @@ mod tests {
                 c,
                 token,
                 button[0].as_i64().unwrap() as i32,
-                rows.first().copied(),
+                rows.get((button[0].as_i64().unwrap() - island::ROW as i64) as usize)
+                    .copied(),
                 "同意".into(),
                 cx,
             );
@@ -4010,11 +4118,32 @@ mod tests {
             action.wants_comment = true;
             ask.actions = vec![action];
             c.ask(ask, Duration::from_secs(30), WaitSink::Broadcast, cx);
-            handle_event(c, id, EXPAND, cx);
+            handle_event(c, id, crate::appkit_toast::ENTER, cx);
             let form = |c: &NotificationCenter, cx: &App| {
                 c.island_page.as_ref().unwrap().render(c, cx, &mut vec![])
             };
             let before = form(c, cx);
+            let page = c.island_page.as_ref().unwrap();
+            island::handle(
+                c,
+                page.token,
+                crate::appkit_toast::LEAVE,
+                None,
+                "在写".into(),
+                cx,
+            );
+            assert!(c.island_page.is_some());
+            let page = c.island_page.as_ref().unwrap();
+            island::handle(
+                c,
+                page.token,
+                crate::appkit_toast::LEAVE,
+                None,
+                String::new(),
+                cx,
+            );
+            assert!(c.island_page.is_none());
+            handle_event(c, id, crate::appkit_toast::ENTER, cx);
             assert_eq!(before["needsChoice"], true);
             assert!(before["comment"].is_string());
             click(c, "确认批准", cx);
@@ -4022,6 +4151,16 @@ mod tests {
             click(c, "预发", cx);
             let old = click(c, "生产", cx);
             let after = form(c, cx);
+            let page = c.island_page.as_ref().unwrap();
+            island::handle(
+                c,
+                page.token,
+                crate::appkit_toast::LEAVE,
+                None,
+                String::new(),
+                cx,
+            );
+            assert!(c.island_page.is_some());
             assert_eq!(after["needsChoice"], false);
             assert_eq!(before["comment"], after["comment"]);
             assert_eq!(after["selected"], after["buttons"][1][0]);
@@ -4050,8 +4189,9 @@ mod tests {
             reject.style = ActionStyle::Danger;
             ask.actions = vec![reply_action("允许", vec![]), reject];
             c.ask(ask, Duration::from_secs(30), WaitSink::Broadcast, cx);
-            handle_event(c, id, EXPAND, cx);
-            assert!(form(c, cx)["comment"].is_null());
+            handle_event(c, id, crate::appkit_toast::ENTER, cx);
+            assert!(form(c, cx)["comment"].is_string());
+            assert_eq!(form(c, cx)["buttons"].as_array().unwrap().len(), 2);
             click(c, "驳回", cx);
             assert_eq!(form(c, cx)["danger"], true);
             island::handle(
@@ -4062,9 +4202,49 @@ mod tests {
                 String::new(),
                 cx,
             );
-            assert!(form(c, cx)["comment"].is_null());
+            assert!(c.island_page.is_none());
             assert!(c.has_waiters(id));
+            handle_event(c, id, crate::appkit_toast::ENTER, cx);
+            click(c, "允许", cx);
+            click(c, "确认允许", cx);
+            assert!(
+                c.history()
+                    .last()
+                    .unwrap()
+                    .resolution
+                    .as_ref()
+                    .unwrap()
+                    .comment
+                    .is_none()
+            );
         });
+    }
+
+    #[gpui_kit::test]
+    fn native_hover_shows_plain_choices_without_an_input(cx: &mut TestAppContext) {
+        use crate::appkit_toast::{ENTER, LEAVE, handle_event, island};
+        use crate::config::ToastBackend;
+        for backend in [ToastBackend::Island, ToastBackend::AppKit] {
+            center(cx).update(cx, |c, cx| {
+                c.config.toast.backend = backend;
+                let mut note = item("发布");
+                note.actions = vec![callback_action(
+                    "部署",
+                    vec![option("预发", "stage"), option("生产", "prod")],
+                )];
+                let id = note.id;
+                c.deliver(note, cx);
+                assert!(c.island_page.is_none());
+                handle_event(c, id, ENTER, cx);
+                let page = c.island_page.as_ref().unwrap();
+                let data = page.render(c, cx, &mut vec![]);
+                assert!(data["comment"].is_null());
+                assert_eq!(data["buttons"][0][1], "预发");
+                assert_eq!(data["buttons"][1][1], "生产");
+                island::handle(c, page.token, LEAVE, None, String::new(), cx);
+                assert!(c.island_page.is_none() && c.is_live(id));
+            });
+        }
     }
 
     #[gpui_kit::test]
@@ -5197,7 +5377,7 @@ mod tests {
 
     /// 横幅卡片里的下拉：菜单要真能打开，而且不能被横幅窗口裁掉。
     #[gpui_kit::test]
-    fn toast_option_menu_opens_inside_the_window(cx: &mut TestAppContext) {
+    fn toast_options_appear_on_hover_inside_the_window(cx: &mut TestAppContext) {
         use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 
         let (center, _) = center_with_path(cx);
@@ -5253,7 +5433,8 @@ mod tests {
             // 平台窗口改了尺寸要通知一次，窗口才知道自己的可视区变了。
             window.bounds_changed(cx);
             window.render_frame(cx);
-            window.click(ElementId::NamedInteger("option".into(), 0), cx);
+            assert!(window.find_all_by_label("生产").is_empty());
+            hover_toast(window, cx);
         })
         .expect("window closed");
 
@@ -5312,6 +5493,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.bounds_changed(cx);
             window.render_frame(cx);
+            hover_toast(window, cx);
             window.click(SharedString::from(format!("toast-manage-{grouped}")), cx);
             window.render_frame(cx);
             assert!(
@@ -5350,6 +5532,7 @@ mod tests {
             window.bounds_changed(cx);
             window.render_frame(cx);
             assert!(window.find_all_by_label("解除此组").is_empty());
+            hover_toast(window, cx);
             window.click(SharedString::from(format!("toast-manage-{grouped}")), cx);
             window.render_frame(cx);
             assert_eq!(
@@ -5907,6 +6090,11 @@ mod tests {
             "悬停不能把后面的卡片往下拉开：{hovered:?}，原来的尾部 {tail_before}"
         );
 
+        let piled_height = cx
+            .update_window(handle, |_, window, _| {
+                f32::from(window.viewport_size().height)
+            })
+            .unwrap();
         let front = ids[2];
         cx.update_window(handle, |_, window, cx| {
             window.click(SharedString::from(format!("toast-close-{front}")), cx);
@@ -6339,6 +6527,20 @@ mod tests {
         assert!(cx.opened_url().is_none(), "置顶不打开链接");
     }
 
+    fn hover_toast(window: &mut Window, cx: &mut App) {
+        use gpui_kit::test::TestWindowExt as _;
+        let position = point(px(100.), px(30.));
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+    }
+
     fn open_toast(cx: &mut TestAppContext, center: &Entity<NotificationCenter>) -> AnyWindowHandle {
         let weak = center.downgrade();
         let (handle, _) = cx.update(|cx| {
@@ -6392,6 +6594,7 @@ mod tests {
                 }
                 w.simulate_next_frame(cx);
                 if frame == 15 {
+                    hover_toast(w, cx);
                     w.click(SharedString::from(format!("toast-close-{id}")), cx);
                 }
             })
@@ -6414,6 +6617,13 @@ mod tests {
             }
         });
         let handle = open_toast(cx, &center);
+        cx.update_window(handle, |_, w, cx| {
+            w.bounds_changed(cx);
+            w.render_frame(cx);
+            hover_toast(w, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
         cx.update_window(handle, |_, w, cx| {
             w.bounds_changed(cx);
             w.render_frame(cx);
@@ -6552,6 +6762,7 @@ mod tests {
                     .try_find(SharedString::from(format!("toast-close-{older}")))
                     .is_none()
             );
+            hover_toast(window, cx);
             window.click(SharedString::from(format!("toast-manage-{front}")), cx);
             window.render_frame(cx);
             window.click(SharedString::from(format!("toast-unread-{front}")), cx);
@@ -6573,6 +6784,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("notification-exit").is_none());
+            hover_toast(window, cx);
             window.click(SharedString::from(format!("toast-close-{older}")), cx);
         })
         .expect("window closed");
@@ -6632,6 +6844,7 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(bar_width(window) < paused);
+            hover_toast(window, cx);
             window.click(SharedString::from(format!("toast-close-{id}")), cx);
             window.render_frame(cx);
             assert!(window.try_find("notification-exit").is_none());
@@ -6658,7 +6871,18 @@ mod tests {
                 .find(SharedString::from(format!("toast-summary-{id}")))
                 .bounds();
             assert!(summary.size.height < px(100.), "长正文应限制在两行");
-            assert!(window.try_find("toast-full").is_some());
+            assert!(window.try_find("toast-full").is_none());
+            assert!(window.try_find("toast-open-history").is_none());
+            hover_toast(window, cx);
+            assert!(window.try_find("toast-open-history").is_some());
+            assert!(
+                window
+                    .find(SharedString::from(format!("toast-summary-{id}")))
+                    .bounds()
+                    .size
+                    .height
+                    > summary.size.height
+            );
             assert_eq!(
                 center.read(cx).history()[0].body_markdown.lines().count(),
                 30
@@ -6690,9 +6914,11 @@ mod tests {
             window.render_frame(cx);
             assert!(window.find_all_by_label("静音此组").is_empty());
             assert!(window.find_all_by_label("倒计时收起").is_empty());
+            hover_toast(window, cx);
             window.click(SharedString::from(format!("toast-manage-{id}")), cx);
             window.render_frame(cx);
-            for label in ["允许", "驳回", "延期…", "倒计时收起", "静音此组"] {
+            for label in ["允许", "驳回", "延期 · 明天", "倒计时收起", "静音此组"]
+            {
                 assert!(
                     !window.find_all_by_label(label).is_empty(),
                     "横幅上要有「{label}」"
@@ -6709,7 +6935,7 @@ mod tests {
         });
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            for label in ["允许", "驳回", "延期…"] {
+            for label in ["允许", "驳回", "延期 · 明天"] {
                 assert!(
                     !window.find_all_by_label(label).is_empty(),
                     "退场动画期间「{label}」还在"
@@ -6747,6 +6973,13 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.bounds_changed(cx);
             window.render_frame(cx);
+            hover_toast(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.bounds_changed(cx);
+            window.render_frame(cx);
             assert!(
                 !window.find_all_by_label("重试").is_empty(),
                 "诊断卡上要有重试"
@@ -6779,6 +7012,20 @@ mod tests {
             center.handle_command(Command::RemoveHistory(vec![id]), cx);
             assert!(center.retryable(id).is_none());
         });
+    }
+
+    fn hover_history(window: &mut Window, cx: &mut App, id: Uuid) {
+        use gpui_kit::test::TestWindowExt as _;
+        let position = window.find(ElementId::Uuid(id)).bounds().center();
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
     }
 
     fn open_history(
@@ -6926,6 +7173,7 @@ mod tests {
             window.render_frame(cx);
             assert!(window.find_all_by_label("复制原文").is_empty());
 
+            hover_history(window, cx, ci);
             // 点分组 = 只看这个组：筛选条出现，另一组的行不见。
             window.click(SharedString::from(format!("history-group-{ci}")), cx);
             window.render_frame(cx);
@@ -7051,22 +7299,26 @@ mod tests {
 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
+            hover_history(window, cx, hotfix);
             assert!(
                 !window.find_all_by_label("关键").is_empty(),
                 "紧急度标记是个有名字的真按钮"
             );
             // 点「#prod」：只留带这个标签的两条。
+            hover_history(window, cx, release);
             window.click(
                 SharedString::from(format!("history-tag-{release}-prod")),
                 cx,
             );
             assert_eq!(shown(window, cx), (true, true, false));
             // 再点「关键」：跨类是「与」，只剩既是 prod 又关键的。
+            hover_history(window, cx, hotfix);
             window.click(SharedString::from(format!("history-urgency-{hotfix}")), cx);
             assert_eq!(shown(window, cx), (false, true, false));
             assert!(window.try_find("facet-0").is_some());
             assert!(window.try_find("facet-1").is_some(), "筛选条里两个条件");
             // 再点一次「关键」是取消这个条件。
+            hover_history(window, cx, hotfix);
             window.click(SharedString::from(format!("history-urgency-{hotfix}")), cx);
             assert_eq!(shown(window, cx), (true, true, false));
             assert!(window.try_find("facet-1").is_none(), "筛选条里只剩一个条件");
@@ -7074,6 +7326,7 @@ mod tests {
             // （同类条件相加是「或」，但那要两个标签都在还看得见的行上；
             // 这里 prod 把 inbox 那行滤掉了，点不到它，所以逻辑在
             // `facets_match` 的单元测试里验。）
+            hover_history(window, cx, release);
             window.click(
                 SharedString::from(format!("history-tag-{release}-prod")),
                 cx,
@@ -7859,7 +8112,7 @@ mod tests {
             assert!(center.update_live(
                 "ci",
                 LivePatch {
-                    actions: Some(vec![reply_action("批准", Vec::new())]),
+                    actions: Some(vec![callback_action("批准", Vec::new())]),
                     ..LivePatch::default()
                 },
                 cx,
@@ -7867,6 +8120,7 @@ mod tests {
         });
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
+            hover_toast(window, cx);
             assert!(
                 !window.find_all_by_label("批准").is_empty(),
                 "补丁里的动作要出现在横幅上"

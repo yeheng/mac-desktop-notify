@@ -410,9 +410,6 @@ impl BannerCard<'_> {
             .truncate()
             .child(copy.context);
         let title_size = style.size + if mac { 1. } else { 2. };
-        let title_width = style.inner_width * WIDE_CHAR / title_size;
-        let full_text = self.full_text
-            || (mac && self.allow_tap && body_overflows(&copy.title, title_width, 2));
         let title = div()
             .text_size(px(title_size))
             .line_height(px(title_size * 1.38))
@@ -431,8 +428,11 @@ impl BannerCard<'_> {
                 .line_height(px(line))
                 .text_color(style.secondary)
                 .max_h(px(line * self.body_lines as f32))
-                .line_clamp(self.body_lines)
-                .text_ellipsis()
+                .when(!self.full_text, |body| {
+                    body.line_clamp(self.body_lines).text_ellipsis()
+                })
+                .id(SharedString::from(format!("toast-body-{id}")))
+                .when(self.full_text, |body| body.overflow_y_scroll())
                 .child(excerpt)
         });
         let summary = v_flex()
@@ -447,9 +447,8 @@ impl BannerCard<'_> {
                     });
                 })
             });
-        let extra_actions = full_text
-            || self.stack_count > 1
-            || (has_detail && style.inner_width < MIN_INLINE_FOOTER);
+        let reveal = self.full_text || self.center.is_none();
+        let history = self.center.is_some() && reveal;
         let mut controls = Some(controls);
         let footer = h_flex()
             .w_full()
@@ -464,8 +463,7 @@ impl BannerCard<'_> {
                         .text_color(style.accent)
                         .child(format!("{:.0}%", value * 100.)),
                 )
-            })
-            .when(!extra_actions, |row| row.children(controls.take()));
+            });
 
         v_flex()
             .id(if self.center.is_some() {
@@ -501,8 +499,29 @@ impl BannerCard<'_> {
                     }
                 })
             })
-            .child(summary.child(title).children(body))
-            .when(has_detail || !extra_actions, |card| card.child(footer))
+            .child(
+                summary
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .child(div().flex_1().min_w_0().child(title))
+                            .when(history, |row| {
+                                row.child(
+                                    Button::new("toast-open-history")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("历史")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            crate::app::show_notification_history(None, window, cx);
+                                        }),
+                                )
+                            })
+                            .when(reveal, |row| row.children(controls.take())),
+                    )
+                    .children(body),
+            )
+            .when(has_detail, |card| card.child(footer))
             .when_some(progress, |card, value| {
                 card.child(
                     div()
@@ -522,10 +541,10 @@ impl BannerCard<'_> {
             })
             .children(menu)
             .children(self.content)
-            .when(extra_actions, |this| {
+            .when(reveal && self.stack_count > 1, |this| {
                 let count = self.stack_count;
                 let weak = self.center.cloned();
-                let live = weak.is_some();
+
                 this.child(
                     h_flex()
                         .flex_wrap()
@@ -546,40 +565,7 @@ impl BannerCard<'_> {
                                         }
                                     }),
                             )
-                        })
-                        .when(full_text, |row| {
-                            row.child(
-                                Button::new("toast-full")
-                                    .xsmall()
-                                    .ghost()
-                                    .text_color(style.accent)
-                                    .label("查看全文")
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        if live {
-                                            crate::app::show_notification_history(
-                                                Some(id),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }),
-                            )
-                        })
-                        .when(count > 1, |row| {
-                            row.child(
-                                Button::new("toast-open-history")
-                                    .text_color(style.secondary)
-                                    .xsmall()
-                                    .ghost()
-                                    .label("全部历史")
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        crate::app::show_notification_history(None, window, cx);
-                                    }),
-                            )
-                        })
-                        .children(controls.take().map(|buttons| buttons.ml_auto())),
+                        }),
                 )
             })
             .when_some(self.countdown, |card, fraction| {

@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn mdn_panel_show(panel: *mut c_void, bytes: *const u8, len: usize);
     fn mdn_panel_progress(panel: *mut c_void, value: f64, seconds: f64);
     fn mdn_panel_hide(panel: *mut c_void, immediate: bool);
+    fn mdn_panel_watch(panel: *mut c_void, follow: bool);
     fn mdn_panel_destroy(panel: *mut c_void);
 }
 
@@ -45,7 +46,11 @@ struct Events {
 extern "C" fn on_event(context: *const c_void, event: i32, bytes: *const u8, len: usize) {
     // SAFETY: live() pins the box until destroy() disconnects this callback on the main thread.
     let events = unsafe { &*context.cast::<Events>() };
-    if let Some(id) = events.id.get() {
+    if event == WAKE {
+        let _ = events
+            .sender
+            .unbounded_send((Uuid::nil(), event, None, String::new()));
+    } else if let Some(id) = events.id.get() {
         let row = events
             .rows
             .borrow()
@@ -65,8 +70,10 @@ const OPEN: i32 = 1;
 pub(crate) const CLOSE: i32 = 2;
 pub(crate) const EXPAND: i32 = 3;
 const HISTORY: i32 = 10;
-const ENTER: i32 = 4;
-const LEAVE: i32 = 5;
+pub(crate) const WAKE: i32 = 11;
+const MANAGE: i32 = 12;
+pub(crate) const ENTER: i32 = 4;
+pub(crate) const LEAVE: i32 = 5;
 pub(crate) const MORE: i32 = 6;
 pub(crate) const UNREAD: i32 = 7;
 pub(crate) const MUTE: i32 = 8;
@@ -142,6 +149,27 @@ pub(crate) fn handle_event(
     if center.island_page.is_some() {
         return;
     }
+    if event == WAKE && center.config.toast.backend == ToastBackend::Island {
+        if center.redact_for_capture() {
+            return;
+        }
+        if let Some(card) = center.live().last()
+            && center
+                .history()
+                .last()
+                .is_some_and(|item| item.id == card.item.id)
+        {
+            center.show_island(Some(island::Page::detail(card.item.clone())), cx);
+        } else {
+            center.show_island(
+                Some(island::Page::history(
+                    crate::history_view::HistoryFilter::All,
+                )),
+                cx,
+            );
+        }
+        return;
+    }
     let Some(front) = center.live().last() else {
         return;
     };
@@ -152,11 +180,15 @@ pub(crate) fn handle_event(
     let waiting = center.has_waiters(id);
     match event {
         ENTER => center.set_stack_hovered(true, cx),
+        LEAVE if center.config.toast.backend == ToastBackend::Island => center.hide_island(cx),
         LEAVE => center.set_stack_hovered(false, cx),
         CLOSE if !waiting => center.close_banner(id, false, cx),
         OPEN if center.toast_menu == Some(id) => center.dismiss_management(id, cx),
         OPEN if item.click_url.is_some() && !waiting && !center.redact_for_capture() => {
             center.click_banner(id, cx)
+        }
+        HISTORY if center.config.toast.backend == ToastBackend::AppKit => {
+            cx.defer(|cx| crate::app::open_history_window(cx))
         }
         HISTORY
             if center.config.toast.backend == ToastBackend::Island
@@ -171,7 +203,7 @@ pub(crate) fn handle_event(
         }
         OPEN | CLOSE | EXPAND if center.config.toast.backend == ToastBackend::Island => {
             if !center.redact_for_capture() {
-                center.show_island(Some(island::Page::detail(item.clone(), center)), cx)
+                center.show_island(Some(island::Page::detail(item.clone())), cx)
             }
         }
         OPEN | CLOSE | EXPAND => center.set_expanded(true, cx),
@@ -306,6 +338,9 @@ impl Panel {
 
     pub fn refresh(&self, center: &NotificationCenter, cx: &App, layout: bool) {
         let Some(events) = &self.events else { return };
+        if layout && center.config.toast.backend == ToastBackend::Island {
+            unsafe { mdn_panel_watch(self.handle.as_ptr(), center.config.follow_pointer) }
+        }
         if let Some(page) = &center.island_page {
             let mut rows = Vec::new();
             let data = page.render(center, cx, &mut rows);
@@ -313,9 +348,19 @@ impl Panel {
             events.id.set(Some(page.token));
             self.show(&data);
             self.meter.set(None);
+            if page.front().is_some() && !center.redact_for_capture() {
+                self.progress(
+                    center
+                        .live()
+                        .last()
+                        .and_then(|v| v.item.island.as_ref()?.progress),
+                    None,
+                    cx,
+                );
+            }
             return;
         }
-        let Some(card) = center.live().last() else {
+        let Some(card) = center.live().last().filter(|_| !center.island_hidden) else {
             let immediate = cx.reduce_motion() || center.redact_for_capture();
             if events.id.take().is_some() || immediate {
                 unsafe { mdn_panel_hide(self.handle.as_ptr(), immediate) }
@@ -415,7 +460,6 @@ fn payload(
         data["taskProgress"] = true.into();
     }
     if toast.backend == ToastBackend::Island {
-        data["history"] = true.into();
         let source = item
             .source
             .as_deref()
@@ -448,16 +492,8 @@ fn payload(
                 .into();
         }
     }
-    let verb = if controls.seconds.is_some() {
-        "答复"
-    } else if controls.actionable {
-        "处理"
-    } else if count > 1 || item.click_url.is_some() {
-        "展开"
-    } else {
-        ""
-    };
-    data["prominent"] = (count > 1 || controls.seconds.is_some() || controls.actionable).into();
+    data["prominent"] = false.into();
+    data["history"] = (toast.backend != ToastBackend::Island).into();
     // Never hide a decision, an urgent message or a stack behind a compact title.
     if toast.backend == ToastBackend::Island
         && count == 1
@@ -468,18 +504,6 @@ fn payload(
     {
         data["compactAfter"] = 2.4.into();
     }
-    data["expand"] = if toast.backend == ToastBackend::Island {
-        if controls.actionable || controls.seconds.is_some() {
-            verb.to_owned()
-        } else {
-            "详情".to_owned()
-        }
-    } else if count > 1 {
-        format!("{verb} {count}")
-    } else {
-        verb.to_owned()
-    }
-    .into();
     data["openLabel"] = if item.click_url.is_some() && controls.seconds.is_none() {
         "打开原文"
     } else {
@@ -573,8 +597,8 @@ mod tests {
         assert_eq!(visible["title"], "secret-title 🎉");
         assert!(!visible.to_string().contains("rocket"));
         assert_eq!(visible["body"], "secret-body");
-        assert_eq!(visible["prominent"], true);
-        assert_eq!(visible["expand"], "展开 3");
+        assert_eq!(visible["prominent"], false);
+        assert_eq!(visible["expand"], "");
         assert_eq!(visible["detail"], "secret-source · secret-status");
         assert_eq!(visible["percent"], "80%");
         let waiting = payload(
@@ -588,8 +612,8 @@ mod tests {
             },
         );
         assert_eq!(waiting["detail"], "等待答复 · 17 秒");
-        assert_eq!(waiting["prominent"], true);
-        assert_eq!(waiting["expand"], "答复");
+        assert_eq!(waiting["prominent"], false);
+        assert_eq!(waiting["expand"], "");
         assert_eq!(waiting["close"], false);
         assert_eq!(waiting["more"], false);
         assert!(

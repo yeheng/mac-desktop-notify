@@ -107,10 +107,14 @@ fn open_island_history(filter: crate::history_view::HistoryFilter, cx: &mut App)
 }
 
 /// 打开或前置历史面板。Accessory 应用自己不会抢到前台，先 activate。
-fn open_history_window(cx: &mut App) {
+pub(crate) fn open_history_window(cx: &mut App) {
     if open_island_history(crate::history_view::HistoryFilter::All, cx) {
         return;
     }
+    open_history_manager(cx);
+}
+
+pub(crate) fn open_history_manager(cx: &mut App) {
     cx.activate(true);
     let Some(mut slot) = cx.try_global::<AppWindows>().cloned() else {
         return;

@@ -1,5 +1,7 @@
 //! 横幅窗口的根视图。
 
+use gpui_kit::component::Disableable as _;
+use gpui_kit::prelude::FluentBuilder;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -8,7 +10,9 @@ use gpui_kit::base::{ElementExt as _, Root, ToastMotion, ToastStack, ToastStackS
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
 };
 use gpui_kit::*;
 
@@ -33,7 +37,8 @@ pub(crate) struct BannerView {
     center: WeakEntity<NotificationCenter>,
     item: Rc<CardPayload>,
     pub(crate) copy: ToastCopy,
-    overflow: Option<(f32, usize, bool)>,
+    draft: Option<Entity<InputState>>,
+    showed_choices: bool,
     first_frame: Cell<Option<Instant>>,
     /// 最后一次在屏上看到时冻结的倒计时进度。退场后卡片已不在 live 里，
     /// 这个视图还能按冻结内容重绘一次并被缓存复用。
@@ -45,7 +50,8 @@ impl BannerView {
             center,
             item: Rc::new(item.clone()),
             copy: toast_copy(item),
-            overflow: None,
+            draft: None,
+            showed_choices: false,
             first_frame: Cell::new(None),
             countdown: Cell::new(None),
         }
@@ -62,14 +68,42 @@ impl BannerView {
     pub(crate) fn set_item(&mut self, item: &CardPayload) {
         self.item = Rc::new(item.clone());
         self.copy = toast_copy(item);
-        self.overflow = None;
+    }
+
+    pub(crate) fn has_draft(&self, cx: &App) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|d| !d.read(cx).value().is_empty())
     }
 }
 impl Render for BannerView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(actor) = self.center.upgrade() else {
             return div().into_any_element();
         };
+        let form = {
+            let c = actor.read(cx);
+            c.island_page
+                .as_ref()
+                .filter(|p| p.front() == Some(self.item.id) && !c.redact_for_capture())
+                .map(|p| (p.token, p.choices(c, &self.item)))
+        };
+        let form = if actor.read(cx).is_live(self.item.id) {
+            self.showed_choices = form.is_some();
+            form
+        } else if self.showed_choices && !actor.read(cx).redact_for_capture() {
+            let page = crate::appkit_toast::island::Page::detail((*self.item).clone());
+            Some((page.token, page.choices(actor.read(cx), &self.item)))
+        } else {
+            None
+        };
+        if form.as_ref().is_some_and(|(_, f)| f.comment) {
+            self.draft.get_or_insert_with(|| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("选填"))
+            });
+        } else {
+            self.draft = None;
+        }
         let center = actor.read(cx);
         // 卡片已经离开 live（退场中）：按冻结内容画一张不可交互的副本，
         // 外层负责位移和透明度，这一份可以被 GPUI 缓存住，不必每帧重建正文。
@@ -89,18 +123,13 @@ impl Render for BannerView {
             &*self.item
         };
         let style = BannerStyle::resolve(&center.config.toast, cx.theme());
-        let body_lines = center.config.toast.body_max_lines;
-        let width = style.text_width();
-        let full_text = !captured
-            && !frozen
-            && match self.overflow {
-                Some((w, lines, result)) if w == width && lines == body_lines => result,
-                _ => {
-                    let result = crate::card::body_overflows(&self.copy.body, width, body_lines);
-                    self.overflow = Some((width, body_lines, result));
-                    result
-                }
-            };
+        let detailed =
+            form.is_some() || center.toast_menu == Some(item.id) || center.expanded_stack;
+        let body_lines = if detailed {
+            center.config.toast.body_max_lines.max(12)
+        } else {
+            center.config.toast.body_max_lines
+        };
         let stack_count = if frozen || center.expanded_stack {
             0
         } else {
@@ -129,13 +158,79 @@ impl Render for BannerView {
             body_lines,
             center: (!frozen && !captured).then_some(&self.center),
             allow_tap: !captured && !frozen,
-            full_text,
+            full_text: detailed,
             stack_count,
             countdown,
-            content: if captured {
+            content: if captured || !detailed {
                 None
             } else {
-                center.toast_content(item, &content_center, style, cx)
+                let status = center.toast_content(item, &content_center, style, cx);
+                if let Some((token, form)) = form.filter(|(_, f)| !f.buttons.is_empty()) {
+                    use crate::appkit_toast::island;
+                    let mut row = h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .max_h(px(240.))
+                        .id("toast-choices")
+                        .overflow_y_scroll();
+                    let button = |tag: i32, label: String| {
+                        let draft = self.draft.clone();
+                        let weak = content_center.clone();
+                        Button::new(ElementId::NamedInteger("choice".into(), tag as u64))
+                            .small()
+                            .label(label)
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let text = draft
+                                    .as_ref()
+                                    .map(|d| d.read(cx).value().to_string())
+                                    .unwrap_or_default();
+                                let _ = weak.update(cx, |c, cx| {
+                                    island::handle(c, token, tag, None, text, cx)
+                                });
+                            })
+                    };
+                    for (tag, label) in form.buttons {
+                        let selected = form.selected == Some(tag);
+                        row = row.child(
+                            button(
+                                tag,
+                                if selected {
+                                    format!("✓ {label}")
+                                } else {
+                                    label
+                                },
+                            )
+                            .when(selected, |b| b.primary()),
+                        );
+                    }
+                    let mut column = v_flex().gap_2().children(status).child(row);
+                    if let Some(input) = &self.draft {
+                        column = column.child(
+                            h_flex()
+                                .gap_2()
+                                .child("批注")
+                                .child(div().flex_1().child(Input::new(input).small())),
+                        );
+                    }
+                    if let Some(label) = form.confirm {
+                        column = column.child(
+                            h_flex()
+                                .gap_2()
+                                .child(button(crate::appkit_toast::EXPAND, "取消".into()).ghost())
+                                .child(
+                                    button(island::CONFIRM, label)
+                                        .flex_1()
+                                        .when(form.danger, |b| b.danger())
+                                        .when(!form.danger, |b| b.primary())
+                                        .disabled(form.selected.is_none()),
+                                ),
+                        );
+                    }
+                    Some(column.into_any_element())
+                } else {
+                    status
+                }
             },
             opacity: 1.,
         }
@@ -992,6 +1087,8 @@ mod tests {
         cx.background_executor.advance_clock(MAC_ENTER * 3 / 4);
         cx.update_window(handle, |_, window, cx| {
             window.bounds_changed(cx);
+            window.render_frame(cx);
+            center.update(cx, |c, cx| c.set_stack_hovered(true, cx));
             window.render_frame(cx);
             window.click(SharedString::from(format!("toast-close-{first}")), cx);
             window.render_frame(cx);

@@ -3,7 +3,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 typedef void (*MDNCallback)(const void *, int, const void *, size_t);
-enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory = 10, MDNConfirm = 50 };
+enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory = 10, MDNWake, MDNManage, MDNConfirm = 50 };
 
 // Task progress and the lifetime hint have separate visual and accessibility semantics.
 @interface MDNBar : NSView
@@ -64,13 +64,20 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
 @property(nonatomic) NSRect anchor;
 @property(nonatomic) CGFloat travel;
 @property(nonatomic, strong) NSView *surface;
+@property(nonatomic, strong) NSScrollView *longBody, *choiceScroll;
 @property(nonatomic, strong) NSTextField *titleLabel, *detail, *message, *percent;
 @property(nonatomic, strong) NSButton *open, *close, *expand, *more, *history;
-@property(nonatomic) BOOL page, allowHistory, form;
+@property(nonatomic) BOOL page, allowHistory, form, front, latest;
+@property(nonatomic, copy) NSArray<NSString *> *summaries;
+@property(nonatomic) NSInteger previewRow;
+@property(nonatomic, strong) NSTextField *preview;
 @property(nonatomic, strong) NSTextField *comment, *commentLabel;
 @property(nonatomic, copy) NSString *draft;
 @property(nonatomic, strong) MDNBar *meter;
-@property(nonatomic, strong) NSMutableArray<NSButton *> *controls;
+@property(nonatomic, strong) NSMutableArray<NSButton *> *controls, *recent;
+@property(nonatomic, strong) NSButton *manage;
+@property(nonatomic, strong) id globalMouse, localMouse;
+@property(nonatomic) BOOL overTrigger, watchFollow;
 @property(nonatomic, strong) NSScreen *target;
 @property(nonatomic) BOOL follow;
 @property(nonatomic) BOOL island, reduce, canCompact, settled, compact, collapsing;
@@ -153,14 +160,20 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     _message.cell.wraps = YES;
     _message.cell.truncatesLastVisibleLine = YES;
     _meter = [[MDNBar alloc] init];
+    _meter.accent = NSColor.controlAccentColor;
     if (island) {
         _meter.accent = [NSColor colorWithSRGBRed:0.33 green:0.90 blue:0.78 alpha:1];
         _source = [self label:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium] color:NSColor.secondaryLabelColor];
         _percent.alphaValue = 1;
-        _history = [self button:MDNHistory];
-        _history.title = @"历史";
-        _history.hidden = YES;
+        _preview = [self label:[NSFont systemFontOfSize:12] color:NSColor.secondaryLabelColor];
+        _preview.hidden = YES;
+        _recent = [NSMutableArray array];
+        _manage = [self button:MDNManage];
+        _manage.title = @"更多";
+        _manage.hidden = YES;
+        [_manage setAccessibilityLabel:@"打开历史记录管理面板"];
     }
+
     _meter.hidden = YES;
     [_meter setAccessibilityRole:NSAccessibilityProgressIndicatorRole];
     [_meter setAccessibilityLabel:@"任务进度"];
@@ -168,6 +181,9 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     [_meter setAccessibilityMaxValue:@1];
     [_surface addSubview:_meter];
     _open = [self button:MDNOpen];
+    _history = [self button:MDNHistory];
+    _history.title = @"历史";
+    _history.hidden = YES;
     _expand = [self button:MDNExpand];
     _expand.wantsLayer = YES;
     _expand.layer.cornerRadius = 12;
@@ -183,17 +199,31 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     [_close setAccessibilityLabel:@"关闭通知"];
     [self addTrackingArea:[[NSTrackingArea alloc]
         initWithRect:NSZeroRect
-        options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
         owner:self userInfo:nil]];
     return self;
 }
 
 - (void)pressed:(NSButton *)sender {
     if (_callback) {
-        NSData *text = [_comment.stringValue dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *text = [(_comment.currentEditor.string ?: _comment.stringValue) dataUsingEncoding:NSUTF8StringEncoding];
         _callback(_context, (int)sender.tag, text.bytes, text.length);
     }
     else [self hide];
+}
+
+- (void)checkTrigger:(NSPoint)point {
+    if (!_callback || (self.window.visible && !self.window.ignoresMouseEvents)) return;
+    BOOL inside = NO;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect frame = screen.frame;
+        CGFloat height = MAX(24, MIN(38, NSMaxY(frame) - NSMaxY(screen.visibleFrame)));
+        if (@available(macOS 12.0, *)) height = MAX(height, screen.safeAreaInsets.top);
+        inside = NSPointInRect(point, NSMakeRect(NSMidX(frame) - 120, NSMaxY(frame) - height, 240, height));
+        if (inside || !_watchFollow) break;
+    }
+    if (inside && !_overTrigger) _callback(_context, MDNWake, NULL, 0);
+    _overTrigger = inside;
 }
 
 - (void)mouseEntered:(NSEvent *)event {
@@ -202,8 +232,26 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     [self updateHover];
 }
 
+- (void)mouseMoved:(NSEvent *)event {
+    if (!_summaries.count) return;
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    for (NSButton *row in (_front ? _recent : _controls)) {
+        if (row.tag >= 1000 && NSPointInRect(point, row.frame) && _previewRow != row.tag - 1000) {
+            _previewRow = row.tag - 1000;
+            [self layoutCard];
+            break;
+        }
+    }
+}
+
 - (void)mouseExited:(NSEvent *)event {
-    if (_hovered && _callback) _callback(_context, MDNLeave, NULL, 0);
+    _overTrigger = NO;
+    BOOL editing = [self.window.firstResponder isKindOfClass:NSTextView.class];
+    if (_hovered && _callback && !(_island && editing)) {
+        NSData *text = [(_comment.currentEditor.string ?: _comment.stringValue) dataUsingEncoding:NSUTF8StringEncoding];
+        _callback(_context, MDNLeave, text.bytes, text.length);
+    }
+    _previewRow = _latest ? 0 : -1;
     _hovered = NO;
     [self updateHover];
 }
@@ -222,11 +270,19 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     [self.window orderOut:nil];
     _hovered = NO;
     _target = nil;
+    [_longBody removeFromSuperview];
+    _longBody = nil;
     _source.stringValue = @"";
     _titleLabel.stringValue = _message.stringValue = _detail.stringValue = _percent.stringValue = @"";
     [_meter setFraction:-1 remaining:0];
-    [self setButtons:@[]];
+    [self setButtons:@[] inList:_controls];
+    [self setButtons:@[] inList:_recent];
+    _manage.hidden = YES;
+    [_choiceScroll removeFromSuperview];
+    _choiceScroll = nil;
     self.draft = nil;
+    _summaries = nil;
+    _preview.stringValue = @"";
     [_open setAccessibilityLabel:@""];
 }
 
@@ -242,6 +298,8 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     self.window.ignoresMouseEvents = YES;
     _hovered = NO;
     _target = nil;
+    [_longBody removeFromSuperview];
+    _longBody = nil;
     CALayer *current = self.layer.presentationLayer ?: self.layer;
     CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:self.slidePath];
     slide.fromValue = [current valueForKeyPath:self.slidePath];
@@ -285,32 +343,33 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     }
 }
 
-- (void)setButtons:(NSArray<NSArray *> *)buttons {
-    while (_controls.count > buttons.count) {
-        [_controls.lastObject removeFromSuperview];
-        [_controls removeLastObject];
+- (void)setButtons:(NSArray<NSArray *> *)buttons inList:(NSMutableArray<NSButton *> *)list {
+    BOOL form = _form && list == _controls;
+    while (list.count > buttons.count) {
+        [list.lastObject removeFromSuperview];
+        [list removeLastObject];
     }
     for (NSUInteger i = 0; i < buttons.count; i++) {
-        if (_controls.count == i) {
+        if (list.count == i) {
             NSButton *button = [self button:0];
             button.wantsLayer = YES;
 
             button.layer.cornerRadius = 8;
-            [_controls addObject:button];
+            [list addObject:button];
         }
-        NSButton *button = _controls[i];
+        NSButton *button = list[i];
         button.tag = [buttons[i][0] integerValue];
         button.layer.backgroundColor = [NSColor colorWithWhite:0.55 alpha:0.15].CGColor;
         button.layer.borderWidth = 0;
         button.enabled = YES;
         button.keyEquivalent = @"";
-        button.font = [NSFont systemFontOfSize:_form ? 13 : 12 weight:NSFontWeightMedium];
+        button.font = [NSFont systemFontOfSize:form ? 13 : 12 weight:NSFontWeightMedium];
         [button setAccessibilitySelected:NO];
         button.title = buttons[i][1];
         button.toolTip = button.title;
         button.lineBreakMode = NSLineBreakByTruncatingTail;
-        button.alignment = _page && !_form ? NSTextAlignmentLeft : NSTextAlignmentCenter;
-        if (_page && !_form) {
+        button.alignment = _page && !form ? NSTextAlignmentLeft : NSTextAlignmentCenter;
+        if (_page && !form) {
             button.title = [@"   " stringByAppendingString:button.title];
             [button setAccessibilityLabel:button.toolTip];
         } else {
@@ -464,21 +523,29 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     CGFloat inset = _island ? (_notchWidth ? 38 : 20) : (w < 220 ? 12 : 16);
     CGFloat textWidth = w - 2 * inset;
     BOOL reveal = _page || _hovered || _controls.count || NSWorkspace.sharedWorkspace.voiceOverEnabled;
-    _history.hidden = !_allowHistory || !reveal;
-    _close.hidden = !_allowClose || !reveal;
+    BOOL showTools = _hovered || NSWorkspace.sharedWorkspace.voiceOverEnabled;
+    _history.hidden = !_allowHistory || !showTools;
+    BOOL headerTools = _island || _allowHistory;
+    _close.hidden = !_allowClose || !(headerTools ? showTools : reveal);
+    CGFloat toolsWidth = headerTools ? ((_history.hidden ? 0 : 42) + (_close.hidden ? 0 : 42)) : 0;
     _more.hidden = !_allowMore || !reveal;
     _expand.hidden = !_callback || (!_prominent && (!reveal || !_expand.title.length));
     _meter.alphaValue = _meter.task || reveal ? 1 : 0;
     _detail.hidden = !_detail.stringValue.length;
 
-    CGFloat bodyHeight = _message.stringValue.length ?
-        MIN(ceil([_message.cell cellSizeForBounds:NSMakeRect(0, 0, textWidth, 10000)].height),
-            _message.maximumNumberOfLines * 18.) : 0;
+    NSInteger lines = _message.maximumNumberOfLines;
+    if (_page) _message.maximumNumberOfLines = 0;
+    CGFloat natural = _message.stringValue.length ?
+        ceil([_message.cell cellSizeForBounds:NSMakeRect(0, 0, textWidth, CGFLOAT_MAX)].height) : 0;
+    _message.maximumNumberOfLines = lines;
+    CGFloat bodyHeight = MIN(natural, lines * 18.);
+    CGFloat titleWidth = MAX(1, textWidth - toolsWidth);
     CGFloat titleHeight = MAX(20, MIN(40, ceil([_titleLabel.cell
-        cellSizeForBounds:NSMakeRect(0, 0, textWidth, 10000)].height)));
+        cellSizeForBounds:NSMakeRect(0, 0, titleWidth, 10000)].height)));
     CGFloat primaryHeight = titleHeight + (bodyHeight ? 4 + bodyHeight : 0);
     CGFloat secondaryWidth = w < 220 ? 32 : 38;
-    CGFloat secondarySpace = (_history && !_history.hidden ? secondaryWidth + 4 : 0) + (_more.hidden ? 0 : secondaryWidth + 4) + (_close.hidden ? 0 : secondaryWidth + 4);
+    CGFloat secondarySpace = (_more.hidden ? 0 : secondaryWidth + 4) +
+        (headerTools || _close.hidden ? 0 : secondaryWidth + 4);
     CGFloat expandWidth = MIN(MAX(52, ceil(_expand.intrinsicContentSize.width) + 20), textWidth - secondarySpace);
     CGFloat actions = _form ? 0 : (_expand.hidden ? 0 : expandWidth + 4) + secondarySpace;
     CGFloat percentWidth = _island || _percent.hidden ? 0 : 44;
@@ -499,7 +566,19 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
         columns = MIN(choices, MIN(3, MAX(1, floor((textWidth + 8) / (widest + 8)))));
     }
     NSUInteger rows = (choices + columns - 1) / columns;
-    CGFloat menuHeight = _form ? rows * 40 + (_comment ? 40 : 0) + 52 : (rows ? rows * 34 + 8 : 0);
+    CGFloat bottomSpace = submit || !_expand.hidden ? 52 : 12;
+    CGFloat fixedHeight = (_comment ? 40 : 0) + bottomSpace;
+    CGFloat footer = _manage && !_manage.hidden ? 40 : 0;
+    CGFloat tail = footer + _recent.count * 34;
+    CGFloat available = NSHeight(_target.visibleFrame) - cardHeight - fixedHeight - tail - 54;
+    CGFloat gridHeight = MIN(rows * 40, MAX(40, MIN(320, floor(available / 40) * 40)));
+    CGFloat menuHeight = _form ? gridHeight + fixedHeight : (rows ? rows * 34 + 8 : 0);
+    _preview.stringValue = (NSUInteger)_previewRow < _summaries.count ? _summaries[_previewRow] : @"";
+    _preview.hidden = !_preview.stringValue.length;
+    CGFloat previewHeight = _preview.stringValue.length ? 22 : 0;
+    if (_front) tail += previewHeight;
+    else menuHeight += previewHeight;
+    menuHeight += tail;
     CGFloat h = cardHeight + menuHeight;
     NSRect frame = NSMakeRect(NSMinX(_anchor), NSMinY(_anchor) - (_bottom ? 0 : h), w, h);
     if (!NSEqualRects(frame, self.window.frame)) [self.window setFrame:frame display:NO];
@@ -507,12 +586,42 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     CGFloat base = _bottom ? 0 : menuHeight;
     CGFloat top = base + cardHeight - _barHeight;
     _open.frame = NSMakeRect(0, base, w, cardHeight);
-    _titleLabel.frame = NSMakeRect(inset, top - 13 - titleHeight, textWidth, titleHeight);
+    _titleLabel.frame = NSMakeRect(inset, top - 13 - titleHeight, titleWidth, titleHeight);
     _message.frame = NSMakeRect(inset, top - 13 - primaryHeight, textWidth, bodyHeight);
+    if (_page && natural > bodyHeight) {
+        if (!_longBody) {
+            _longBody = [[NSScrollView alloc] init];
+            _longBody.drawsBackground = NO;
+            _longBody.hasVerticalScroller = YES;
+            _longBody.scrollerStyle = NSScrollerStyleOverlay;
+            NSTextField *text = [NSTextField wrappingLabelWithString:@""];
+            text.font = _message.font;
+            text.textColor = _message.textColor;
+            _longBody.documentView = text;
+            [_surface addSubview:_longBody];
+        }
+        _longBody.frame = _message.frame;
+        NSTextField *text = (NSTextField *)_longBody.documentView;
+        BOOL changed = ![text.stringValue isEqualToString:_message.stringValue];
+        text.stringValue = _message.stringValue;
+        text.frame = NSMakeRect(0, 0, textWidth, natural);
+        if (changed) [text scrollRectToVisible:NSMakeRect(0, 0, 1, 1)];
+        _message.hidden = YES;
+    } else {
+        [_longBody removeFromSuperview];
+        _longBody = nil;
+        _message.hidden = NO;
+    }
     CGFloat footerY = base + 11 + (_meter.task ? 10 : 0);
     CGFloat right = w - inset;
-    for (NSButton *button in (_history ? @[_expand, _close, _more, _history] : @[_expand, _close, _more])) {
+    CGFloat toolsRight = right;
+    for (NSButton *button in @[_expand, _close, _more, _history]) {
         if (button.hidden) continue;
+        if (headerTools && (button == _history || button == _close)) {
+            toolsRight -= 42;
+            button.frame = NSMakeRect(toolsRight, top - 35, 42, 24);
+            continue;
+        }
         CGFloat width = button == _expand ? expandWidth : secondaryWidth;
         right -= width;
         button.frame = NSMakeRect(right, footerY, width, 24);
@@ -533,26 +642,72 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
             [self morphFrom:previous to:self.bounds.size duration:expand && !_reduce ? 0.42 : 0];
     }
 
+    _manage.frame = NSMakeRect(w - inset - 56, 8, 56, 28);
+    CGFloat recentTop = tail;
+    for (NSButton *row in _recent) {
+        row.frame = NSMakeRect(inset, recentTop - 28, textWidth, 28);
+        if (previewHeight && row.tag == 1000 + _previewRow) {
+            _preview.frame = NSMakeRect(inset + 10, recentTop - 46, textWidth - 20, 18);
+            recentTop -= previewHeight;
+        }
+        recentTop -= 34;
+    }
+
     // Grow the menu away from the anchor so its toggle stays under the pointer.
     CGFloat menuTop = _bottom ? h - 12 : menuHeight - 2;
+    BOOL scroll = _form && gridHeight < rows * 40;
+    if (!scroll && _choiceScroll) {
+        for (NSButton *button in _controls) {
+            if (button.superview != _surface) [_surface addSubview:button];
+        }
+        [_choiceScroll removeFromSuperview];
+        _choiceScroll = nil;
+    }
     if (_form) {
+        CGFloat origin = _bottom ? cardHeight : tail;
+        if (scroll) {
+            BOOL first = !_choiceScroll;
+            if (first) {
+                _choiceScroll = [[NSScrollView alloc] init];
+                _choiceScroll.drawsBackground = NO;
+                _choiceScroll.hasVerticalScroller = YES;
+                _choiceScroll.scrollerStyle = NSScrollerStyleOverlay;
+                _choiceScroll.documentView = [[NSView alloc] init];
+                [_surface addSubview:_choiceScroll];
+            }
+            _choiceScroll.frame = NSMakeRect(inset, origin + fixedHeight, textWidth, gridHeight);
+            NSView *grid = _choiceScroll.documentView;
+            grid.frame = NSMakeRect(0, 0, textWidth, rows * 40);
+            if (first) [grid scrollPoint:NSMakePoint(0, rows * 40 - gridHeight)];
+            if (submit && submit.superview != _surface) [_surface addSubview:submit];
+        }
         CGFloat cell = (textWidth + 8) / columns;
         for (NSUInteger i = 0; i < choices; i++) {
-            _controls[i].frame = NSMakeRect(inset + (i % columns) * cell,
-                menuHeight - 32 - (i / columns) * 40, cell - 8, 32);
+            if (scroll && _controls[i].superview != _choiceScroll.documentView)
+                [_choiceScroll.documentView addSubview:_controls[i]];
+            CGFloat gridTop = scroll ? rows * 40 : origin + menuHeight - tail;
+            _controls[i].frame = NSMakeRect((scroll ? 0 : inset) + (i % columns) * cell,
+                gridTop - 32 - (i / columns) * 40, cell - 8, 32);
         }
-        _commentLabel.frame = NSMakeRect(inset, 59, 36, 18);
-        _comment.frame = NSMakeRect(inset + 38, 54, textWidth - 38, 28);
-        CGFloat cancelWidth = MIN(84, floor(textWidth / 3));
-        _expand.frame = NSMakeRect(inset, 14, cancelWidth, 32);
-        submit.frame = NSMakeRect(inset + cancelWidth + 8, 14, textWidth - cancelWidth - 8, 32);
+        _commentLabel.frame = NSMakeRect(inset, origin + bottomSpace + 7, 36, 18);
+        _comment.frame = NSMakeRect(inset + 38, origin + bottomSpace + 2, textWidth - 38, 28);
+        CGFloat cancelWidth = _expand.hidden ? 0 : MIN(84, floor(textWidth / 3));
+        _expand.frame = NSMakeRect(inset, origin + 14, cancelWidth, 32);
+        CGFloat offset = cancelWidth ? cancelWidth + 8 : 0;
+        submit.frame = NSMakeRect(inset + offset, origin + 14, textWidth - offset, 32);
         return;
     }
     for (NSUInteger i = 0; i < _controls.count; i++) {
         NSUInteger row = i / columns;
         NSUInteger cells = MIN(columns, _controls.count - row * columns);
         CGFloat step = (w - 2 * inset + 6) / cells;
-        _controls[i].frame = NSMakeRect(inset + (i % columns) * step, menuTop - 28 - row * 34, step - 6, 28);
+        CGFloat y = menuTop - 28 - row * 34;
+        BOOL preview = previewHeight && _controls[i].tag == 1000 + _previewRow;
+        if (preview) {
+            menuTop -= previewHeight;
+            _preview.frame = NSMakeRect(inset + 10, y - 18, textWidth - 20, 18);
+        }
+        _controls[i].frame = NSMakeRect(inset + (i % columns) * step, y, step - 6, 28);
     }
 }
 
@@ -589,15 +744,23 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     _allowClose = [data[@"close"] boolValue];
     _allowMore = [data[@"more"] boolValue];
     _page = [data[@"page"] boolValue];
+    _front = [data[@"front"] boolValue];
+    _latest = [data[@"latest"] boolValue];
+    if (![_summaries isEqual:data[@"summaries"]]) _previewRow = _latest ? 0 : -1;
+    _summaries = data[@"summaries"];
     _form = [data[@"form"] boolValue];
     _expand.keyEquivalent = _form ? @"\033" : @"";
     _expand.keyEquivalentModifierMask = 0;
-    _open.hidden = _form;
-    [_close setAccessibilityLabel:_page ? @"退出灵动岛详情" : @"关闭通知"];
+    _open.hidden = _form && !_front;
+    [_close setAccessibilityLabel:_latest ? @"收起历史" : _page && !_front ? @"退出灵动岛详情" : @"关闭通知"];
     _allowHistory = [data[@"history"] boolValue];
-    BOOL focusComment = data[@"comment"] && ![_draft isEqualToString:data[@"comment"]];
-    self.draft = data[@"comment"];
-    [self setButtons:data[@"buttons"]];
+    BOOL focusComment = !_front && data[@"comment"] && ![_draft isEqualToString:data[@"comment"]];
+    BOOL retain = [_draft isEqualToString:data[@"retainDraft"]];
+    if (retain) _form = YES;
+    else self.draft = data[@"comment"];
+    [self setButtons:data[@"buttons"] inList:_controls];
+    [self setButtons:data[@"recent"] inList:_recent];
+    _manage.hidden = ![data[@"manage"] boolValue];
     if (_form) {
         for (NSButton *button in _controls) {
             BOOL submit = button.tag == MDNConfirm;
@@ -619,8 +782,8 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
             }
         }
     }
-    _more.title = _controls.count ? @"返回" : @"更多";
-    [_more setAccessibilityLabel:_controls.count ? @"收起操作" : @"更多操作"];
+    _more.title = _controls.count && !_front ? @"返回" : _island ? @"管理" : @"更多";
+    [_more setAccessibilityLabel:_controls.count && !_front ? @"收起操作" : @"更多操作"];
     [_open setAccessibilityLabel:data[@"openLabel"] ?: @"展开通知"];
     _meter.task = [data[@"taskProgress"] boolValue];
     [_meter setAccessibilityElement:_meter.task];
@@ -689,10 +852,10 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
 @end
 
 void *mdn_panel_create(MDNCallback callback, const void *context, bool island) {
-    NSPanel *panel = [(island ? [MDNIslandPanel alloc] : [NSPanel alloc]) initWithContentRect:NSMakeRect(0, 0, 343, 59)
+    NSPanel *panel = [[MDNIslandPanel alloc] initWithContentRect:NSMakeRect(0, 0, 343, 59)
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
-    if (island) panel.becomesKeyOnlyIfNeeded = YES;
+    panel.becomesKeyOnlyIfNeeded = YES;
     panel.releasedWhenClosed = NO;
     panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
@@ -707,6 +870,21 @@ void *mdn_panel_create(MDNCallback callback, const void *context, bool island) {
     view.context = context;
     panel.contentView = view;
     return (__bridge_retained void *)panel;
+}
+
+void mdn_panel_watch(void *handle, bool follow) {
+    NSPanel *panel = (__bridge NSPanel *)handle;
+    MDNToastView *view = (MDNToastView *)panel.contentView;
+    view.watchFollow = follow;
+    if (view.localMouse || !view.island || !view.callback) return;
+    __weak MDNToastView *weak = view;
+    view.globalMouse = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^(__unused NSEvent *event) {
+        [weak checkTrigger:NSEvent.mouseLocation];
+    }];
+    view.localMouse = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *event) {
+        [weak checkTrigger:NSEvent.mouseLocation];
+        return event;
+    }];
 }
 
 void mdn_panel_show(void *handle, const void *bytes, size_t len) {
@@ -731,6 +909,8 @@ void mdn_panel_hide(void *handle, bool immediate) {
 void mdn_panel_destroy(void *handle) {
     NSPanel *panel = (__bridge_transfer NSPanel *)handle;
     MDNToastView *view = (MDNToastView *)panel.contentView;
+    if (view.localMouse) [NSEvent removeMonitor:view.localMouse];
+    if (view.globalMouse) [NSEvent removeMonitor:view.globalMouse];
     view.callback = NULL;
     [view hide];
     [panel close];
