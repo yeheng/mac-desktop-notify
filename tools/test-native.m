@@ -35,7 +35,20 @@ int main(void) {
             [app dispatch:@{
                 @"type" : @"settings",
                 @"data" : @{
-                    @"toast" : @{@"backend" : backend, @"width" : @400, @"margin" : @12, @"bodyMaxLines" : @2},
+                    @"toast" : @{
+                        @"backend" : backend,
+                        @"width" : @400,
+                        @"margin" : @12,
+                        @"bodyMaxLines" : @2,
+                        @"profiles" : @[ @{
+                            @"radius" : NSNull.null,
+                            @"fontSize" : @16,
+                            @"light" : @[ NSNull.null, @"#132435", NSNull.null, NSNull.null ]
+                        } ],
+                        @"islandTriggerWidth" : @240,
+                        @"islandTriggerHeight" : @28,
+                        @"islandTriggerDelayMs" : @250
+                    },
                     @"x" : @1,
                     @"bottom" : @NO,
                     @"follow" : @NO,
@@ -45,7 +58,10 @@ int main(void) {
                 }
             }];
             [app dispatch:@{@"type" : @"notifications", @"items" : @[ card ]}];
-            assert([(__bridge NSPanel *)app.panel isVisible]);
+            NSPanel *active = (__bridge NSPanel *)app.panel;
+            assert(active.visible);
+            MDNToastView *toast = (MDNToastView *)active.contentView;
+            assert(toast.message.font.pointSize == (app.island ? 13 : 16));
             [app press:MDNEnter];
             assert([last[@"type"] isEqual:@"pause"] && [last[@"active"] boolValue]);
             [app press:30];
@@ -64,7 +80,45 @@ int main(void) {
         [app.historyWindow close];
         assert([last[@"type"] isEqual:@"history"] && ![last[@"visible"] boolValue]);
         [app showSettings];
+        assert(app.metrics[0].integerValue == 16 && !app.metrics[1].stringValue.length);
+        app.settingsSearch.stringValue = @"圆角";
+        [app controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification
+                                                                object:app.settingsSearch]];
+        assert(!app.metrics[1].superview.hidden && app.width.superview.hidden);
+        app.settingsSearch.stringValue = @"no match";
+        [app filterSettings];
+        assert(!app.empty.hidden);
+        app.settingsSearch.stringValue = @"";
+        [app filterSettings];
+        app.metrics[1].integerValue = 25;
+        app.metrics[2].integerValue = 21;
+        app.metrics[3].integerValue = 80;
+        app.wells[7].color = [NSColor colorWithSRGBRed:1 green:0 blue:0 alpha:1];
+        [app changeProfileColor:app.wells[7]];
+        app.useIsland.state = 0;
+        [app.theme selectItemAtIndex:2];
+        NSDictionary *before = last;
+        [app previewSettings];
+        NSPanel *preview = (__bridge NSPanel *)app.previewPanel;
+        MDNToastView *view = (MDNToastView *)preview.contentView;
+        assert(last == before && preview.visible && app.previewPanel != app.panel);
+        assert(view.message.font.pointSize == 16 && view.surface.layer.cornerRadius == 25);
+        assert(view.message.frame.origin.x == 21 && fabs(preview.alphaValue - 0.8) < 0.01);
+        assert([view.meter.accent isEqual:mdn_color(@"#FF0000")]);
+        app.useIsland.state = 1;
         [app save];
+        assert(!app.previewPanel && [last[@"profile"][@"dark"][3] isEqual:@"#FF0000"]);
+        assert([last[@"profile"][@"light"][1] isEqual:@"#132435"]);
+        [app resetProfile];
+        assert(!app.metrics[0].stringValue.length && !app.draft.count);
+        [app loadSettings];
+        assert(app.metrics[0].integerValue == 16);
+        app.width.stringValue = @"abc";
+        NSDictionary *saved = last;
+        [app save];
+        assert(last == saved && app.settingsWindow.attachedSheet);
+        [app.settingsWindow endSheet:app.settingsWindow.attachedSheet];
+        [app.settingsWindow close];
         assert([last[@"type"] isEqual:@"configure"] && [last[@"island"] boolValue]);
         [app showWorkshop];
         assert([last[@"type"] isEqual:@"scripts"]);

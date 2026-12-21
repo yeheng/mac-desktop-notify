@@ -33,11 +33,25 @@ static void trace(const char *event) {
         fprintf(stderr, "NCTRACE\t%.0f\t%s\tprovider=appkit\n", NSDate.date.timeIntervalSince1970 * 1e9, event);
 }
 
+@interface MDNSettingsForm : NSView
+@end
+@implementation MDNSettingsForm
+- (BOOL)isFlipped {
+    return YES;
+}
+@end
 @interface MDNApp : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
                               NSWindowDelegate, NSSearchFieldDelegate, UNUserNotificationCenterDelegate>
 @property const void *context;
 @property MDNPost post;
-@property void *panel;
+@property void *panel, *previewPanel;
+@property(strong) NSSearchField *settingsSearch;
+@property(strong) NSView *form;
+@property(strong) NSTextField *empty;
+@property(strong) NSArray<NSTextField *> *metrics;
+@property(strong) NSMutableArray<NSColorWell *> *wells;
+@property(strong) NSMutableDictionary *draft;
+@property(strong) NSDictionary *profile;
 @property BOOL island, hover, menu, hidden, modal;
 @property(strong) NSTimer *captureTimer;
 @property(strong) NSStatusItem *status;
@@ -91,6 +105,12 @@ static void clicked(const void *, int, const void *, size_t);
         addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
                                      handler:^NSEvent *(NSEvent *event) {
                                          MDNApp *app = weak;
+                                         if (app.settingsWindow.isKeyWindow &&
+                                             (event.modifierFlags & NSEventModifierFlagCommand) &&
+                                             [event.charactersIgnoringModifiers.lowercaseString isEqual:@"f"]) {
+                                             [app.settingsWindow makeFirstResponder:app.settingsSearch];
+                                             return nil;
+                                         }
                                          if (!app.historyWindow.isKeyWindow)
                                              return event;
                                          NSString *key = event.charactersIgnoringModifiers.lowercaseString;
@@ -227,6 +247,12 @@ static void clicked(const void *, int, const void *, size_t);
     } else if ([type isEqual:@"settings"]) {
         self.settings = d[@"data"];
         NSDictionary *t = _settings[@"toast"];
+        NSMutableDictionary *profile =
+            [[t[@"profiles"] firstObject] mutableCopy] ?: [NSMutableDictionary dictionary];
+        for (NSString *key in self.metricKeys)
+            if (!value(profile[key]))
+                [profile removeObjectForKey:key];
+        self.profile = profile;
         BOOL island = [t[@"backend"] isEqual:@"island"];
         if (_panel && island != _island) {
             _hidden = NO;
@@ -260,6 +286,8 @@ static void clicked(const void *, int, const void *, size_t);
         _liveCount = [d[@"count"] integerValue];
         NSDictionary *next = _live.firstObject;
         BOOL changed = ![_front[@"id"] isEqual:next[@"id"]];
+        if (changed && next)
+            [self endPreview];
         if (changed && (_front || next)) {
             _latest = NO;
             self.recent = nil;
@@ -413,6 +441,7 @@ static void clicked(const void *, int, const void *, size_t);
     NSString *expand =
         _liveCount > 1 ? [NSString stringWithFormat:@"展开 %ld 条", (long)_liveCount] : @"查看全文";
     NSMutableDictionary *data = [@{
+        @"profile" : _profile,
         @"width" : t[@"width"],
         @"margin" : t[@"margin"],
         @"lines" : t[@"bodyMaxLines"],
@@ -627,6 +656,11 @@ static void clicked(const void *, int, const void *, size_t);
     [window makeKeyAndOrderFront:nil];
 }
 - (void)windowWillClose:(NSNotification *)n {
+    if (n.object == _settingsWindow) {
+        [self endPreview];
+        for (NSColorWell *well in _wells)
+            [well deactivate];
+    }
     if (n.object == _historyWindow) {
         _stackOnly = NO;
         [self pause];
@@ -740,7 +774,10 @@ static void clicked(const void *, int, const void *, size_t);
     [self reload];
 }
 - (void)controlTextDidChange:(NSNotification *)n {
-    [self reload];
+    if (n.object == _settingsSearch)
+        [self filterSettings];
+    else
+        [self reload];
 }
 - (void)reload {
     if (!_table)
@@ -944,93 +981,308 @@ static void clicked(const void *, int, const void *, size_t);
 - (NSArray *)mirrors {
     return @[ @"off", @"whenHidden", @"always" ];
 }
-- (NSTextField *)field:(NSString *)label x:(CGFloat)x y:(CGFloat)y width:(CGFloat)width {
+- (NSTextField *)field:(NSString *)label {
     NSTextField *field = [NSTextField textFieldWithString:@""];
     [field setAccessibilityLabel:label];
-    [self place:field in:_settingsWindow frame:NSMakeRect(x, y, width, 24) mask:0];
+    field.placeholderString = @"默认";
     return field;
 }
-- (NSPopUpButton *)popup:(NSArray *)options x:(CGFloat)x y:(CGFloat)y {
+- (NSPopUpButton *)popup:(NSArray *)options {
     NSPopUpButton *menu = [NSPopUpButton new];
     [menu addItemsWithTitles:options];
-    [self place:menu in:_settingsWindow frame:NSMakeRect(x, y, 164, 30) mask:0];
     return menu;
 }
-- (void)label:(NSString *)text x:(CGFloat)x y:(CGFloat)y {
-    NSTextField *label = [NSTextField labelWithString:text];
-    [label sizeToFit];
-    [label setFrameOrigin:NSMakePoint(x, y)];
-    [_settingsWindow.contentView addSubview:label];
+- (NSButton *)check:(NSString *)title {
+    return [NSButton checkboxWithTitle:title target:nil action:nil];
 }
-- (NSButton *)check:(NSString *)title x:(CGFloat)x y:(CGFloat)y {
-    NSButton *b = [NSButton checkboxWithTitle:title target:nil action:nil];
-    [b sizeToFit];
-    [b setFrameOrigin:NSMakePoint(x, y)];
-    [_settingsWindow.contentView addSubview:b];
-    return b;
+- (void)row:(NSString *)title controls:(NSArray<NSControl *> *)controls {
+    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 536, 36)];
+    NSTextField *label = [NSTextField labelWithString:title];
+    if (!controls.count) {
+        label.font = [NSFont boldSystemFontOfSize:13];
+        label.textColor = NSColor.secondaryLabelColor;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.0, *))
+            [label setAccessibilityRole:NSAccessibilityHeadingRole];
+#endif
+    }
+    label.frame = NSMakeRect(22, 8, 172, 20);
+    [row addSubview:label];
+    CGFloat x = 194;
+    NSString *keywords = title;
+    for (NSControl *c in controls) {
+        [c sizeToFit];
+        CGFloat width = c.frame.size.width;
+        if ([c isKindOfClass:NSPopUpButton.class]) {
+            width = 160;
+            [c setAccessibilityLabel:title];
+        } else if ([c isKindOfClass:NSColorWell.class])
+            width = 58;
+        else if ([c isKindOfClass:NSTextField.class])
+            width = 92;
+        else if ([c isKindOfClass:NSButton.class])
+            keywords = [keywords stringByAppendingString:((NSButton *)c).title];
+        c.frame = NSMakeRect(x, 4, width, 28);
+        [row addSubview:c];
+        x += width + 10;
+    }
+    row.identifier = keywords;
+    [_form addSubview:row];
+}
+- (void)filterSettings {
+    NSString *query =
+        [_settingsSearch.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    NSView *heading = nil;
+    CGFloat y = 0;
+    for (NSView *row in _form.subviews) {
+        row.hidden = YES;
+        if (row.subviews.count == 1) {
+            heading = row;
+            continue;
+        }
+        if (query.length && ![heading.identifier localizedCaseInsensitiveContainsString:query] &&
+            ![row.identifier localizedCaseInsensitiveContainsString:query])
+            continue;
+        if (heading.hidden) {
+            heading.hidden = NO;
+            [heading setFrameOrigin:NSMakePoint(0, y)];
+            y += 36;
+        }
+        row.hidden = NO;
+        [row setFrameOrigin:NSMakePoint(0, y)];
+        y += 36;
+    }
+    _empty.hidden = y > 0;
+    [_form setFrameSize:NSMakeSize(536, y + 12)];
+    [_form scrollPoint:NSZeroPoint];
 }
 - (void)showSettings {
     if (!_settingsWindow) {
-        NSWindow *w = self.settingsWindow = [self window:@"通知设置" width:630 height:460];
+        NSWindow *w = self.settingsWindow = [self window:@"通知设置" width:560 height:550];
         w.styleMask &= ~NSWindowStyleMaskResizable;
-        [self label:@"通知模式" x:26 y:412];
-        self.focus = [self popup:@[ @"日常", @"编程", @"专注", @"演示", @"安静" ] x:124 y:406];
-        [self label:@"外观" x:322 y:412];
-        self.theme = [self popup:@[ @"跟随系统", @"浅色", @"深色" ] x:434 y:406];
-        [self label:@"横幅位置" x:26 y:374];
-        self.position = [self popup:@[ @"右上", @"顶部居中", @"左上", @"右下", @"底部居中", @"左下" ]
-                                  x:124
-                                  y:368];
-        [self label:@"系统通知镜像" x:322 y:374];
-        self.mirror = [self popup:@[ @"关闭", @"仅未展示时", @"始终" ] x:434 y:368];
-        self.useIsland = [self check:@"使用灵动岛" x:26 y:326];
-        self.follow = [self check:@"跟随指针所在屏幕" x:174 y:326];
-        self.redact = [self check:@"录屏时隐藏内容" x:356 y:326];
-        self.sound = [self check:@"提示音" x:520 y:326];
-        [self label:@"停留秒数" x:26 y:282];
-        self.dwell = [self field:@"停留秒数" x:105 y:278 width:60];
-        [self label:@"宽度" x:186 y:282];
-        self.width = [self field:@"宽度" x:231 y:278 width:65];
-        [self label:@"边距" x:322 y:282];
-        self.margin = [self field:@"边距" x:369 y:278 width:65];
-        [self label:@"正文行数" x:455 y:282];
-        self.lines = [self field:@"正文行数" x:536 y:278 width:60];
-        [self label:@"灵动岛触发区域" x:26 y:236];
-        self.triggerWidth = [self field:@"触发区宽度" x:152 y:232 width:64];
-        [self label:@"×" x:222 y:236];
-        self.triggerHeight = [self field:@"触发区高度" x:242 y:232 width:60];
-        [self label:@"悬停延迟（毫秒）" x:322 y:236];
-        self.delay = [self field:@"悬停延迟" x:465 y:232 width:90];
-        self.quiet = [self check:@"定时静默" x:26 y:188];
-        self.start = [self field:@"开始时间" x:132 y:185 width:80];
-        [self label:@"至" x:222 y:188];
-        self.end = [self field:@"结束时间" x:248 y:185 width:80];
-        self.login = [self check:@"登录时启动" x:400 y:188];
-        [self label:@"测试通知" x:26 y:134];
-        self.sample = [self popup:@[ @"普通", @"长文", @"进度", @"审批", @"选项" ] x:125 y:128];
-        [self place:[self button:@"发送测试" action:@selector(test)]
+        self.settingsSearch = [NSSearchField new];
+        _settingsSearch.placeholderString = @"搜索设置";
+        _settingsSearch.delegate = self;
+        [self place:_settingsSearch in:w frame:NSMakeRect(20, 506, 520, 26) mask:0];
+        NSScrollView *scroll = [NSScrollView new];
+        scroll.hasVerticalScroller = YES;
+        scroll.drawsBackground = NO;
+        [self place:scroll in:w frame:NSMakeRect(0, 58, 560, 438) mask:0];
+        scroll.documentView = self.form = [MDNSettingsForm new];
+        self.empty = [NSTextField labelWithString:@"没有匹配的设置"];
+        _empty.alignment = NSTextAlignmentCenter;
+        [self place:_empty in:w frame:NSMakeRect(20, 306, 520, 24) mask:0];
+        [self row:@"通用" controls:@[]];
+        [self row:@"通知模式"
+            controls:@[ self.focus = [self popup:@[ @"日常", @"编程", @"专注", @"演示", @"安静" ]] ]];
+        [self row:@"外观" controls:@[ self.theme = [self popup:@[ @"跟随系统", @"浅色", @"深色" ]] ]];
+        [self row:@"系统通知镜像"
+            controls:@[ self.mirror = [self popup:@[ @"关闭", @"仅未展示时", @"始终" ]] ]];
+        [self row:@"启动与声音"
+            controls:@[ self.login = [self check:@"登录时启动"], self.sound = [self check:@"提示音"] ]];
+        [self row:@"隐私" controls:@[ self.redact = [self check:@"录屏时隐藏内容"] ]];
+        [self row:@"定时静默（开始 / 结束）"
+            controls:@[
+                self.quiet = [self check:@"启用"], self.start = [self field:@"开始时间"],
+                self.end = [self field:@"结束时间"]
+            ]];
+        [self row:@"停留秒数（0.1–60）" controls:@[ self.dwell = [self field:@"停留秒数"] ]];
+        [self row:@"横幅与灵动岛" controls:@[]];
+        [self row:@"显示方式"
+            controls:@[
+                self.useIsland = [self check:@"使用灵动岛"], self.follow = [self check:@"跟随指针所在屏幕"]
+            ]];
+        [self row:@"横幅位置"
+            controls:@[ self.position =
+                            [self popup:@[ @"右上", @"顶部居中", @"左上", @"右下", @"底部居中", @"左下" ]] ]];
+        [self row:@"宽度 / 边距"
+            controls:@[ self.width = [self field:@"宽度"], self.margin = [self field:@"边距"] ]];
+        [self row:@"正文行数（1–20）" controls:@[ self.lines = [self field:@"正文行数"] ]];
+        [self row:@"触发区域宽度 / 高度"
+            controls:@[
+                self.triggerWidth = [self field:@"触发区宽度"],
+                self.triggerHeight = [self field:@"触发区高度"]
+            ]];
+        [self row:@"悬停延迟（毫秒）" controls:@[ self.delay = [self field:@"悬停延迟"] ]];
+        [self row:@"横幅主题" controls:@[]];
+        self.metrics = @[
+            [self field:@"字号"], [self field:@"圆角"], [self field:@"左右内边距"], [self field:@"不透明度"]
+        ];
+        [self row:@"字号 / 圆角" controls:@[ _metrics[0], _metrics[1] ]];
+        [self row:@"左右内边距 / 不透明度 %" controls:@[ _metrics[2], _metrics[3] ]];
+        self.wells = [NSMutableArray array];
+        for (NSString *mode in @[ @"浅色", @"深色" ]) {
+            NSMutableArray *group = [NSMutableArray array];
+            for (NSString *key in @[ @"背景", @"标题", @"正文", @"进度" ]) {
+                NSColorWell *well = [NSColorWell new];
+                well.target = self;
+                well.action = @selector(changeProfileColor:);
+                well.toolTip = [mode stringByAppendingString:key];
+                [well setAccessibilityLabel:well.toolTip];
+                [group addObject:well];
+            }
+            [_wells addObjectsFromArray:group];
+            [self row:[mode stringByAppendingString:@"背景 / 标题 / 正文 / 进度"] controls:group];
+        }
+        [self row:@"系统材质与配色"
+            controls:@[ [self button:@"恢复横幅默认主题" action:@selector(resetProfile)] ]];
+        [self row:@"工具" controls:@[]];
+        [self row:@"测试通知"
+            controls:@[
+                self.sample = [self popup:@[ @"普通", @"长文", @"进度", @"审批", @"选项" ]],
+                [self button:@"发送测试" action:@selector(test)]
+            ]];
+        [self row:@"命令行与脚本"
+            controls:@[
+                [self button:@"安装 mdn" action:@selector(installCli)], [self button:@"脚本工作台…"
+                                                                              action:@selector(showWorkshop)]
+            ]];
+        [self place:[self button:@"预览通知" action:@selector(previewSettings)]
                  in:w
-              frame:NSMakeRect(304, 128, 110, 30)
+              frame:NSMakeRect(16, 14, 110, 32)
                mask:0];
-        [self place:[self button:@"安装 mdn" action:@selector(installCli)]
+        [self place:[self button:@"撤销修改" action:@selector(loadSettings)]
                  in:w
-              frame:NSMakeRect(22, 32, 120, 32)
+              frame:NSMakeRect(318, 14, 110, 32)
                mask:0];
-        [self place:[self button:@"脚本工作台…" action:@selector(showWorkshop)]
-                 in:w
-              frame:NSMakeRect(150, 32, 135, 32)
-               mask:0];
-        [self place:[self button:@"保存" action:@selector(save)]
-                 in:w
-              frame:NSMakeRect(489, 32, 112, 32)
-               mask:0];
+        NSButton *save = [self button:@"保存" action:@selector(save)];
+        save.keyEquivalent = @"\r";
+        [self place:save in:w frame:NSMakeRect(434, 14, 110, 32) mask:0];
     }
-    [self loadSettings];
+    if (!_settingsWindow.visible) {
+        _settingsSearch.stringValue = @"";
+        [self filterSettings];
+        [self loadSettings];
+    }
     [self show:_settingsWindow];
+}
+- (NSArray *)metricKeys {
+    return @[ @"fontSize", @"radius", @"padding", @"opacity" ];
+}
+- (void)loadProfile:(NSDictionary *)profile {
+    self.draft = [profile mutableCopy];
+    for (NSUInteger i = 0; i < _metrics.count; i++)
+        _metrics[i].stringValue = [profile[self.metricKeys[i]] stringValue] ?: @"";
+    for (NSUInteger i = 0; i < _wells.count; i++) {
+        NSColorWell *well = _wells[i];
+        [well deactivate];
+        well.appearance =
+            [NSAppearance appearanceNamed:i < 4 ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+        NSColor *color = mdn_color(profile[i < 4 ? @"light" : @"dark"][i % 4]);
+        well.color = color ?: @[
+            NSColor.windowBackgroundColor, NSColor.labelColor, NSColor.secondaryLabelColor,
+            NSColor.controlAccentColor
+        ][i % 4];
+    }
+}
+- (void)resetProfile {
+    [self loadProfile:@{}];
+}
+- (void)changeProfileColor:(NSColorWell *)well {
+    NSUInteger index = [_wells indexOfObject:well];
+    NSString *key = index < 4 ? @"light" : @"dark";
+    NSMutableArray *colors =
+        [_draft[key] mutableCopy]
+            ?: [NSMutableArray arrayWithArray:@[ NSNull.null, NSNull.null, NSNull.null, NSNull.null ]];
+    NSColor *c = [well.color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!c)
+        return;
+    colors[index % 4] =
+        [NSString stringWithFormat:@"#%02lX%02lX%02lX", lround(c.redComponent * 255),
+                                   lround(c.greenComponent * 255), lround(c.blueComponent * 255)];
+    _draft[key] = colors;
+}
+- (BOOL)invalid:(NSTextField *)field hint:(NSString *)hint {
+    _settingsSearch.stringValue = @"";
+    [self filterSettings];
+    [field scrollRectToVisible:field.bounds];
+    [_settingsWindow makeFirstResponder:field];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = [NSString stringWithFormat:@"请检查%@", field.accessibilityLabel];
+    alert.informativeText = hint;
+    [alert beginSheetModalForWindow:_settingsWindow completionHandler:nil];
+    return NO;
+}
+- (BOOL)validateSettings {
+    NSArray *fields = @[ _dwell, _width, _margin, _lines, _triggerWidth, _triggerHeight, _delay ];
+    NSArray *min = @[ @0.1, @160, @0, @1, @40, @4, @0, @10, @0, @6, @60 ];
+    NSArray *max = @[ @60, @1200, @80, @20, @600, @80, @1500, @32, @48, @32, @100 ];
+    NSUInteger i = 0;
+    for (NSTextField *field in [fields arrayByAddingObjectsFromArray:_metrics]) {
+        NSString *key = i < fields.count ? nil : self.metricKeys[i - fields.count];
+        if (key && !field.stringValue.length)
+            [_draft removeObjectForKey:key];
+        else {
+            double n = field.doubleValue;
+            BOOL integer = i >= 3 && !key;
+            if (![field.stringValue rangeOfString:@"^[0-9]+([.][0-9]+)?$" options:NSRegularExpressionSearch]
+                     .length ||
+                !isfinite(n) || n < [min[i] doubleValue] || n > [max[i] doubleValue] ||
+                (integer && n != floor(n)))
+                return [self invalid:field
+                                hint:[NSString stringWithFormat:@"请输入 %@ 到 %@ 之间的%@。", min[i], max[i],
+                                                                integer ? @"整数" : @"数值"]];
+            if (key)
+                _draft[key] = @(n);
+        }
+        i++;
+    }
+    for (NSTextField *field in @[ _start, _end ])
+        if (![field.stringValue rangeOfString:@"^([01]?[0-9]|2[0-3]):[0-5][0-9]$"
+                                      options:NSRegularExpressionSearch]
+                 .length)
+            return [self invalid:field hint:@"请使用 24 小时制，例如 22:30。"];
+    return YES;
+}
+- (void)endPreview {
+    if (_previewPanel)
+        mdn_panel_destroy(_previewPanel);
+    _previewPanel = NULL;
+}
+- (void)previewSettings {
+    if (![self validateSettings])
+        return;
+    [self endPreview];
+    BOOL island = _useIsland.state == 1;
+    _previewPanel = mdn_panel_create(NULL, NULL, island);
+    NSPanel *panel = (__bridge NSPanel *)_previewPanel;
+    BOOL dark =
+        _theme.indexOfSelectedItem == 0
+            ? [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqual:@"Dark"]
+            : _theme.indexOfSelectedItem == 2;
+    panel.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    NSInteger pos = _position.indexOfSelectedItem;
+    double width = _width.doubleValue, margin = _margin.doubleValue;
+    if (island != _island && width == (_island ? 448 : 343) && margin == (_island ? 8 : 17)) {
+        width = island ? 448 : 343;
+        margin = island ? 8 : 17;
+    }
+    [(MDNToastView *)panel.contentView show:@{
+        @"profile" : [_draft copy],
+        @"width" : @(width),
+        @"margin" : @(margin),
+        @"topGap" : @(width == 343 && margin == 17 ? 10 : margin),
+        @"lines" : @(_lines.integerValue),
+        @"follow" : @(_follow.state == 1),
+        @"bottom" : @(!island && pos >= 3),
+        @"x" : @(island ? 0.5 : 1. - (pos % 3) * 0.5),
+        @"title" : @"通知预览",
+        @"body" : @"正在整理文件。预览将在 5 秒后关闭，不会写入历史。",
+        @"detail" : @"文件同步",
+        @"source" : @"通知中心",
+        @"expand" : @"",
+        @"buttons" : @[],
+        @"enter" : @YES,
+        @"taskProgress" : @YES,
+        @"percent" : @"65%"
+    }];
+    mdn_panel_progress(_previewPanel, 0.65, 0);
 }
 - (void)loadSettings {
     if (!_settingsWindow || !_settings)
         return;
+    [self endPreview];
+    [self loadProfile:_profile];
     _useIsland.state = _island;
     _follow.state = [_settings[@"follow"] boolValue];
     _login.state = [_settings[@"login"] boolValue];
@@ -1062,8 +1314,12 @@ static void clicked(const void *, int, const void *, size_t);
     }];
 }
 - (void)save {
+    if (![self validateSettings])
+        return;
+    [self endPreview];
     [self send:@{
         @"type" : @"configure",
+        @"profile" : _draft,
         @"focus" : self.modes[_focus.indexOfSelectedItem],
         @"dwell" : @(_dwell.doubleValue),
         @"island" : @(_useIsland.state == 1),

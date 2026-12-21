@@ -771,6 +771,31 @@ fn mark_read_leaves_the_card_up_and_does_not_open_its_url() {
 }
 
 #[test]
+fn native_theme_edits_keep_other_profiles_and_accept_older_clients() {
+    let mut cx = Fixture::new();
+    cx.update(|center, cx| {
+        center.config.toast.profiles[1].radius = Some(9.);
+        let mut event = serde_json::json!({
+            "type":"configure","island":false,"dwell":5,"login":false,"follow":false,
+            "focus":"daily","position":"topRight","theme":"dark","sound":true,
+            "redact":true,"mirror":"off","quiet":{"enabled":false,"start":"22:00","end":"08:00"},
+            "width":400,"margin":12,"lines":3,"trigger":[240,28,250],
+            "profile":{"fontSize":99,"dark":[null,null,null,"#FF0000"]}
+        });
+        cx.event(center, serde_json::from_value(event.clone()).unwrap());
+        event.as_object_mut().unwrap().remove("profile");
+        cx.event(center, serde_json::from_value(event.clone()).unwrap());
+        let profiles = &center.config.toast.profiles;
+        assert_eq!(profiles[0].font_size, Some(32.));
+        assert_eq!(profiles[0].dark[3].as_deref(), Some("#FF0000"));
+        event["profile"] = serde_json::json!({});
+        cx.event(center, serde_json::from_value(event).unwrap());
+        assert_eq!(center.config.toast.profiles[0], Default::default());
+        assert_eq!(center.config.toast.profiles[1].radius, Some(9.));
+    });
+}
+
+#[test]
 fn set_config_applies_at_once_and_persists_after_debounce() {
     let mut cx = Fixture::new();
     let settings_path = cx.center.settings_path.clone();

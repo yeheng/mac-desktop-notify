@@ -57,12 +57,27 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
 - (BOOL)canBecomeKeyWindow { return YES; }
 @end
 
+static NSColor *mdn_color(id value) {
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSString *hex = [value hasPrefix:@"#"] ? [value substringFromIndex:1] : value;
+    if (hex.length != 6 && hex.length != 8) return nil;
+    unsigned rgb;
+    NSScanner *scanner = [NSScanner scannerWithString:hex];
+    scanner.charactersToBeSkipped = nil;
+    if (![scanner scanHexInt:&rgb] || !scanner.isAtEnd) return nil;
+    CGFloat alpha = hex.length == 8 ? (rgb & 255) / 255. : 1;
+    if (hex.length == 8) rgb >>= 8;
+    return [NSColor colorWithSRGBRed:(rgb >> 16) / 255. green:((rgb >> 8) & 255) / 255.
+                               blue:(rgb & 255) / 255. alpha:alpha];
+}
+
 @interface MDNToastView : NSView
 @property(nonatomic) MDNCallback callback;
 @property(nonatomic) const void *context;
 @property(nonatomic) BOOL hovered, allowClose, allowMore, prominent, vertical, bottom;
 @property(nonatomic) NSRect anchor;
-@property(nonatomic) CGFloat travel;
+@property(nonatomic) CGFloat travel, padding;
+@property(nonatomic, strong) NSDictionary *profile;
 @property(nonatomic, strong) NSView *surface;
 @property(nonatomic, strong) NSScrollView *longBody, *choiceScroll;
 @property(nonatomic, strong) NSTextField *titleLabel, *detail, *message, *percent;
@@ -553,7 +568,7 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
         _message.hidden = NO;
     }
     CGFloat w = NSWidth(_anchor);
-    CGFloat inset = _island ? (_notchWidth ? 38 : 20) : (w < 220 ? 12 : 16);
+    CGFloat inset = _island ? (_notchWidth ? 38 : 20) : MIN(_padding ?: (w < 220 ? 12 : 16), MAX(12, (w - 136) / 2));
     CGFloat textWidth = w - 2 * inset;
     BOOL reveal = _page || _hovered || _controls.count || NSWorkspace.sharedWorkspace.voiceOverEnabled;
     BOOL showTools = _hovered || NSWorkspace.sharedWorkspace.voiceOverEnabled;
@@ -571,15 +586,21 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     CGFloat natural = _message.stringValue.length ?
         ceil([_message.cell cellSizeForBounds:NSMakeRect(0, 0, textWidth, CGFLOAT_MAX)].height) : 0;
     _message.maximumNumberOfLines = lines;
-    CGFloat bodyHeight = MIN(natural, lines * 18.);
+    CGFloat bodyHeight = MIN(natural, lines * MAX(18., ceil(_message.font.pointSize * 1.5)));
     CGFloat titleWidth = MAX(1, textWidth - toolsWidth);
-    CGFloat titleHeight = MAX(20, MIN(40, ceil([_titleLabel.cell
+    CGFloat titleHeight = MAX(20, MIN(MAX(40., _titleLabel.font.pointSize * 3), ceil([_titleLabel.cell
         cellSizeForBounds:NSMakeRect(0, 0, titleWidth, 10000)].height)));
+    if (!_island) {
+        // Reserve room for the action menu and footer even with 20 large text lines.
+        CGFloat available = (_bottom ? NSMaxY(_target.visibleFrame) - NSMinY(_anchor) :
+            NSMinY(_anchor) - NSMinY(_target.visibleFrame));
+        bodyHeight = MIN(bodyHeight, MAX(0, available - titleHeight - 184));
+    }
     CGFloat primaryHeight = titleHeight + (bodyHeight ? 4 + bodyHeight : 0);
     CGFloat secondaryWidth = w < 220 ? 32 : 38;
     CGFloat secondarySpace = (_more.hidden ? 0 : secondaryWidth + 4) +
         (headerTools || _close.hidden ? 0 : secondaryWidth + 4);
-    CGFloat expandWidth = MIN(MAX(52, ceil(_expand.intrinsicContentSize.width) + 20), textWidth - secondarySpace);
+    CGFloat expandWidth = MAX(0, MIN(MAX(52, ceil(_expand.intrinsicContentSize.width) + 20), textWidth - secondarySpace));
     CGFloat actions = _form ? 0 : (_expand.hidden ? 0 : expandWidth + 4) + secondarySpace;
     CGFloat percentWidth = _island || _percent.hidden ? 0 : 44;
     BOOL hasInfo = !_detail.hidden || percentWidth > 0;
@@ -628,13 +649,13 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
             _longBody.hasVerticalScroller = YES;
             _longBody.scrollerStyle = NSScrollerStyleOverlay;
             NSTextField *text = [NSTextField wrappingLabelWithString:@""];
-            text.font = _message.font;
-            text.textColor = _message.textColor;
             _longBody.documentView = text;
             [_surface addSubview:_longBody];
         }
         _longBody.frame = _message.frame;
         NSTextField *text = (NSTextField *)_longBody.documentView;
+        text.font = _message.font;
+        text.textColor = _message.textColor;
         BOOL changed = ![text.stringValue isEqualToString:_message.stringValue];
         text.stringValue = _message.stringValue;
         text.frame = NSMakeRect(0, 0, textWidth, natural);
@@ -744,6 +765,23 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     }
 }
 
+- (void)applyPalette {
+    if (_island || !_surface) return;
+    BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:
+        @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+    NSArray *colors = _profile[dark ? @"dark" : @"light"];
+    if (colors.count != 4) colors = nil;
+    _surface.wantsLayer = YES;
+    _surface.layer.backgroundColor = mdn_color(colors[0]).CGColor;
+    _titleLabel.textColor = mdn_color(colors[1]) ?: NSColor.labelColor;
+    _detail.textColor = _message.textColor = _percent.textColor = mdn_color(colors[2]) ?: NSColor.labelColor;
+    _meter.accent = mdn_color(colors[3]) ?: NSColor.controlAccentColor;
+    if (_meter.task) _meter.fill.backgroundColor = _meter.accent.CGColor;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self applyPalette];
+}
 - (void)show:(NSDictionary *)data {
     NSWindow *panel = self.window;
     [_wakeTimer invalidate];
@@ -769,6 +807,23 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
     NSRect screen = _target.visibleFrame;
     CGFloat margin = [data[@"margin"] doubleValue];
     CGFloat w = MIN([data[@"width"] doubleValue], NSWidth(screen) - 2 * margin);
+    if (!_island) {
+        _profile = data[@"profile"];
+        [self applyPalette];
+        CGFloat size = [_profile[@"fontSize"] doubleValue] ?: 13;
+        _message.font = [NSFont systemFontOfSize:size];
+        _titleLabel.font = [NSFont systemFontOfSize:size + 1 weight:NSFontWeightSemibold];
+        _padding = [_profile[@"padding"] doubleValue];
+        CGFloat radius = _profile[@"radius"] ? [_profile[@"radius"] doubleValue] : 18;
+        panel.alphaValue = ([_profile[@"opacity"] doubleValue] ?: 100) / 100.;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.0, *)) {
+            ((NSGlassEffectView *)self.subviews.firstObject).cornerRadius = radius;
+            _surface.layer.masksToBounds = YES;
+        }
+#endif
+        _surface.layer.cornerRadius = radius;
+    }
     CGFloat x = NSMinX(screen) + margin + [data[@"x"] doubleValue] * (NSWidth(screen) - w - 2 * margin);
     BOOL bottom = [data[@"bottom"] boolValue];
     _titleLabel.stringValue = data[@"title"];

@@ -163,6 +163,7 @@ pub enum UiEvent {
         margin: f32,
         lines: usize,
         trigger: [u32; 3],
+        profile: Option<Box<crate::config::ToastOverrides>>,
     },
     RetrySave,
     Scripts,
@@ -456,6 +457,7 @@ impl Runtime {
                 margin,
                 lines,
                 trigger,
+                profile,
             } => {
                 let mut cfg = c.config.clone();
                 cfg.position = position;
@@ -464,6 +466,11 @@ impl Runtime {
                 cfg.privacy.redact_when_captured = redact;
                 cfg.system_notification_mode = mirror;
                 cfg.quiet_hours = quiet;
+                if let Some(mut profile) = profile {
+                    let mac = &mut cfg.toast.profiles[crate::config::ToastStyle::MacOs.index()];
+                    profile.layout = mac.layout.take();
+                    *mac = *profile;
+                }
                 cfg.toast.width = width;
                 cfg.toast.margin = margin;
                 cfg.toast.body_max_lines = lines;
