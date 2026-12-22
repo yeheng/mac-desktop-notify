@@ -3,13 +3,20 @@
 #include <assert.h>
 
 static NSDictionary *last;
+static int recentRequests, actionCount;
 static void receive(const void *context, const uint8_t *bytes, size_t len) {
     last = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:len]
                                            options:0
                                              error:NULL];
+    if ([last[@"type"] isEqual:@"recent"])
+        recentRequests++;
+    if ([last[@"type"] isEqual:@"action"])
+        actionCount++;
     // boolValue also accepts 0/1, but serde expects actual JSON booleans.
-    for (NSString *key in @[ @"active", @"visible", @"stack", @"unread", @"read", @"pinned", @"enabled",
-                            @"island", @"follow", @"login", @"sound", @"redact", @"quiet.enabled" ]) {
+    for (NSString *key in @[
+             @"active", @"visible", @"stack", @"unread", @"read", @"pinned", @"enabled", @"island", @"follow",
+             @"login", @"sound", @"redact", @"quiet.enabled"
+         ]) {
         id flag = [last valueForKeyPath:key];
         if (flag && CFGetTypeID((__bridge CFTypeRef)flag) != CFBooleanGetTypeID()) {
             NSLog(@"Invalid boolean in %@.%@", last[@"type"], key);
@@ -71,16 +78,44 @@ int main(void) {
             assert(active.visible);
             MDNToastView *toast = (MDNToastView *)active.contentView;
             assert(toast.message.font.pointSize == (app.island ? 13 : 16));
+            assert(!toast.hovered && toast.controls.count == 1 && !toast.controls[0].hidden);
+            NSRect button = toast.controls[0].frame;
+            assert([toast hitTest:NSMakePoint(NSMidX(button), NSMidY(button))] == toast.controls[0]);
+            int beforeClick = actionCount;
+            [toast.controls[0] performClick:nil];
+            assert(actionCount == beforeClick + 1);
             [app press:MDNEnter];
             assert([last[@"type"] isEqual:@"pause"] && [last[@"active"] boolValue]);
+            assert(!recentRequests && NSEqualRects(button, toast.controls[0].frame));
             [app press:MDNLeave];
             assert([last[@"type"] isEqual:@"pause"] && ![last[@"active"] boolValue]);
-            [app press:MDNEnter];
+            [app press:app.island ? MDNWake : MDNEnter];
+            [app dispatch:@{@"type" : @"recent", @"items" : @[ card ]}];
+            assert(!recentRequests && !toast.recent.count && toast.controls.count == 1);
+            [app press:MDNMore];
+            assert(toast.controls[0].tag == 7);
+            [app press:MDNMore];
+            assert(toast.controls[0].tag == 30);
             [app press:30];
+            NSMutableDictionary *hidden = [card mutableCopy];
+            hidden[@"hidden"] = @YES;
+            [app dispatch:@{@"type" : @"notifications", @"items" : @[ hidden ]}];
+            assert(!toast.controls.count && toast.history.hidden && toast.more.hidden && toast.expand.hidden);
             [app press:MDNClose];
             assert([last[@"type"] isEqual:@"close"] && [last[@"id"] isEqual:@"one"]);
             [app dispatch:@{@"type" : @"notifications", @"items" : @[]}];
         }
+        [app press:MDNWake];
+        assert(recentRequests == 1);
+        [app dispatch:@{@"type" : @"recent", @"items" : @[]}];
+        assert(!app.latest && !app.hover);
+        [app press:MDNWake];
+        [app dispatch:@{@"type" : @"recent", @"items" : @[ card ]}];
+        MDNToastView *idle = (MDNToastView *)((__bridge NSPanel *)app.panel).contentView;
+        assert(idle.latest && idle.recent.count == 1 && !idle.controls.count);
+        [app dispatch:@{@"type" : @"notifications", @"items" : @[ card ]}];
+        assert(!idle.latest && !idle.recent.count && idle.controls.count == 1);
+        [app dispatch:@{@"type" : @"notifications", @"items" : @[]}];
         [app showHistory:2];
         [app dispatch:@{@"type" : @"history", @"items" : @[ card ], @"undo" : @YES}];
         assert(app.table.numberOfRows == 1 && [app.detail.string containsString:@"检查通过"]);
@@ -100,6 +135,11 @@ int main(void) {
         assert([last[@"type"] isEqual:@"history"] && ![last[@"visible"] boolValue]);
         [app showSettings];
         assert(app.metrics[0].integerValue == 16 && !app.metrics[1].stringValue.length);
+        assert(app.sidebar.numberOfRows == 5 && app.sidebar.selectedRow == 0);
+        assert(!app.login.hiddenOrHasHiddenAncestor && app.width.hiddenOrHasHiddenAncestor);
+        app.login.state = NSControlStateValueOn;
+        [app.sidebar selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
+        assert(!app.sound.hiddenOrHasHiddenAncestor && app.login.hiddenOrHasHiddenAncestor);
         app.settingsSearch.stringValue = @"圆角";
         [app controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification
                                                                 object:app.settingsSearch]];
@@ -109,13 +149,16 @@ int main(void) {
         assert(!app.empty.hidden);
         app.settingsSearch.stringValue = @"";
         [app filterSettings];
+        assert(app.sidebar.selectedRow == 1 && app.login.state == NSControlStateValueOn);
+        [app.sidebar selectRowIndexes:[NSIndexSet indexSetWithIndex:3] byExtendingSelection:NO];
+        assert(!app.theme.hiddenOrHasHiddenAncestor && app.theme.selectedSegment == 0);
         app.metrics[1].integerValue = 25;
         app.metrics[2].integerValue = 21;
         app.metrics[3].integerValue = 80;
         app.wells[7].color = [NSColor colorWithSRGBRed:1 green:0 blue:0 alpha:1];
         [app changeProfileColor:app.wells[7]];
         app.useIsland.state = 0;
-        [app.theme selectItemAtIndex:2];
+        app.theme.selectedSegment = 2;
         NSDictionary *before = last;
         [app previewSettings];
         NSPanel *preview = (__bridge NSPanel *)app.previewPanel;
@@ -126,6 +169,7 @@ int main(void) {
         assert([view.meter.accent isEqual:mdn_color(@"#FF0000")]);
         app.useIsland.state = 1;
         [app save];
+        assert([last[@"login"] boolValue] && [last[@"theme"] isEqual:@"dark"]);
         assert(!app.previewPanel && [last[@"profile"][@"dark"][3] isEqual:@"#FF0000"]);
         assert([last[@"profile"][@"light"][1] isEqual:@"#132435"]);
         [app resetProfile];
@@ -136,6 +180,7 @@ int main(void) {
         NSDictionary *saved = last;
         [app save];
         assert(last == saved && app.settingsWindow.attachedSheet);
+        assert(app.sidebar.selectedRow == 2 && !app.width.hiddenOrHasHiddenAncestor);
         [app.settingsWindow endSheet:app.settingsWindow.attachedSheet];
         [app.settingsWindow close];
         assert([last[@"type"] isEqual:@"configure"] && [last[@"island"] boolValue]);

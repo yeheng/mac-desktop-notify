@@ -17,6 +17,52 @@ static void show(void *panel, NSDictionary *payload) {
     mdn_panel_show(panel, data.bytes, data.length);
 }
 
+static void checkActions(void *handle, NSDictionary *base, NSEvent *mouse) {
+    NSPanel *panel = (__bridge NSPanel *)handle;
+    MDNToastView *view = (MDNToastView *)panel.contentView;
+    NSMutableDictionary *data = [base mutableCopy];
+    [data removeObjectForKey:@"compactAfter"];
+    data[@"enter"] = @NO;
+    data[@"buttons"] = @[@[@30, @"允许…", @"primary"], @[@31, @"驳回…", @"danger"]];
+    NSAppearance *original = panel.appearance;
+    for (NSString *mode in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        panel.appearance = [NSAppearance appearanceNamed:mode];
+        show(handle, data);
+        MDNActionButton *allow = (MDNActionButton *)view.controls[0];
+        MDNActionButton *reject = (MDNActionButton *)view.controls[1];
+        assert(allow.primary && reject.danger && !reject.primary);
+        assert(NSMinX(reject.frame) - NSMaxX(allow.frame) >= 8);
+        for (MDNActionButton *button in @[allow, reject]) {
+            NSRect frame = button.frame;
+            assert(button.layer.cornerRadius == NSHeight(frame) / 2 && button.layer.borderWidth == 0);
+            NSColor *idle = [NSColor colorWithCGColor:button.layer.backgroundColor];
+            for (int hover = 0; hover <= 1; hover++) {
+                if (hover) [button mouseEntered:mouse];
+                NSColor *bg = [NSColor colorWithCGColor:button.layer.backgroundColor];
+                NSColor *fg = [button.attributedTitle attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
+                CGFloat a = mdn_luminance(bg), b = mdn_luminance(fg);
+                assert(fg && (MAX(a,b)+0.05)/(MIN(a,b)+0.05) >= 4.5);
+                assert(NSEqualRects(frame, button.frame));
+                if (hover) assert(![idle isEqual:bg]);
+            }
+            [button mouseExited:mouse];
+            assert([idle isEqual:[NSColor colorWithCGColor:button.layer.backgroundColor]]);
+            [button performClick:nil];
+            assert(received == button.tag);
+        }
+    }
+    data[@"buttons"] = @[@[@30, @"详情", @"default"]];
+    show(handle, data);
+    MDNActionButton *plain = (MDNActionButton *)view.controls.firstObject;
+    assert(!plain.primary && !plain.danger && NSWidth(plain.frame) < NSWidth(view.message.frame));
+    data[@"buttons"] = @[@[@30, @"一个需要单独占一行的长操作名称", @"primary"], @[@31, @"跳过", @"primary"]];
+    show(handle, data);
+    assert(![(MDNActionButton *)view.controls[1] primary]);
+    assert(NSMinY(view.controls[0].frame) > NSMaxY(view.controls[1].frame));
+    panel.appearance = original;
+    show(handle, base);
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -65,6 +111,7 @@ int main(int argc, const char **argv) {
             assert([[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
                 writeToFile:[NSString stringWithUTF8String:argv[1]] atomically:YES]);
         }
+        checkActions(handle, data, mouse);
         data[@"body"] = @"第一行\n第二行\n第三行";
         CGFloat anchor = NSMaxY(panel.frame);
         data[@"buttons"] = @[@[@105,@"5 分钟后提醒"], @[@115,@"15 分钟后提醒"], @[@160,@"1 小时后提醒"],
@@ -238,22 +285,30 @@ int main(int argc, const char **argv) {
             [view mouseExited:mouse];
         }
         [data removeObjectForKey:@"compactAfter"];
+        checkActions(handle, data, mouse);
         data[@"page"] = @YES;
         data[@"latest"] = data[@"manage"] = @YES;
-        data[@"summaries"] = @[@"最近的摘要", @"上一条摘要"];
-        data[@"buttons"] = @[@[@1000, @"第一条"], @[@1001, @"第二条"]];
+        data[@"buttons"] = @[];
+        data[@"recent"] = @[@{@"title":@"第一条", @"body":@"最近的摘要"},
+                            @{@"title":@"第二条", @"body":@"上一条摘要"}];
+        mdn_panel_hide(handle, false);
         show(handle, data);
-        assert(NSMaxY(panel.frame) == edge && NSMinY(view.controls[0].frame) > NSMaxY(view.controls[1].frame));
-        assert([view.preview.stringValue isEqualToString:@"最近的摘要"]);
-        assert(!view.manage.hidden && NSMaxY(view.manage.frame) <= NSMinY(view.controls.lastObject.frame));
+        assert(NSMaxY(panel.frame) == edge && NSMinY(view.recent[0].frame) >= NSMaxY(view.recent[1].frame));
+        assert(![view.surface.layer animationForKey:@"ink"]);
+        MDNHistoryRow *first = (MDNHistoryRow *)view.recent[0];
+        MDNHistoryRow *second = (MDNHistoryRow *)view.recent[1];
+        assert(first.summary.hidden && second.summary.hidden);
+        NSRect stable = second.frame;
+        [first mouseEntered:mouse];
+        assert(!first.summary.hidden && NSEqualRects(second.frame, stable));
+        [first mouseExited:mouse];
+        assert(first.summary.hidden);
+        assert([first.summary.stringValue isEqualToString:@"最近的摘要"]);
+        assert([second.summary.stringValue isEqualToString:@"上一条摘要"]);
+        assert(!view.manage.hidden && NSMaxY(view.manage.frame) <= NSMinY(second.frame));
         [view.manage performClick:nil]; assert(received == MDNManage);
-        NSRect second = view.controls[1].frame;
-        [view mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved
-            location:NSMakePoint(NSMidX(second), NSMidY(second)) modifierFlags:0 timestamp:0
-            windowNumber:panel.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0]];
-        assert([view.preview.stringValue isEqualToString:@"上一条摘要"]);
-        [view.controls[1] performClick:nil]; assert(received == 1001);
-        [data removeObjectForKey:@"summaries"];
+        [second performClick:nil]; assert(received == 1001);
+        [data removeObjectsForKeys:@[@"recent", @"latest"]];
         data[@"front"] = data[@"history"] = data[@"close"] = @YES;
         data[@"prominent"] = @NO;
         data[@"expand"] = @"";
@@ -287,7 +342,7 @@ int main(int argc, const char **argv) {
         data[@"expand"] = @"取消";
         data[@"buttons"] = @[@[@40, @"预发"], @[@41, @"生产"], @[@50, @"确认部署"]];
         data[@"latest"] = @NO;
-        data[@"recent"] = @[@[@1000, @"前一条"], @[@1001, @"更早一条"]];
+        data[@"recent"] = @[@{@"title":@"前一条"}, @{@"title":@"更早一条"}];
         data[@"comment"] = @"draft";
         show(handle, data);
         assert(!panel.keyWindow && !view.longBody);
@@ -296,8 +351,7 @@ int main(int argc, const char **argv) {
         assert(NSMinY(view.controls[1].frame) > NSMaxY(view.comment.frame));
         assert(NSMinY(view.comment.frame) > NSMaxY(view.controls[2].frame));
         assert(!NSIntersectsRect(view.expand.frame, view.controls[2].frame));
-        assert(view.recent.count == 2 && NSMaxY(view.recent.firstObject.frame) <= NSMinY(view.controls.lastObject.frame));
-        assert(NSMaxY(view.manage.frame) <= NSMinY(view.recent.lastObject.frame));
+        assert(!view.recent.count && NSMaxY(view.manage.frame) <= NSMinY(view.controls.lastObject.frame));
         [panel makeKeyWindow];
         [panel makeFirstResponder:view.comment];
         received = 0;

@@ -71,6 +71,130 @@ static NSColor *mdn_color(id value) {
                                blue:(rgb & 255) / 255. alpha:alpha];
 }
 
+// The title and summary share one native button and one accessibility target.
+@interface MDNHistoryRow : NSButton
+@property(nonatomic, strong) NSTextField *headline, *summary, *time;
+@property(nonatomic, strong) NSImageView *arrow, *status;
+@end
+
+@implementation MDNHistoryRow
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.bordered = NO;
+    self.title = @"";
+    self.wantsLayer = YES;
+    self.layer.cornerRadius = 8;
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        owner:self userInfo:nil]];
+    _arrow = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"chevron.right" accessibilityDescription:nil]];
+    _arrow.contentTintColor = NSColor.secondaryLabelColor;
+    [_arrow setAccessibilityElement:NO];
+    [self addSubview:_arrow];
+    _status = [NSImageView new];
+    [_status setAccessibilityElement:NO];
+    [self addSubview:_status];
+    _time = [NSTextField labelWithString:@""];
+    _time.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    _time.textColor = NSColor.secondaryLabelColor;
+    _time.alignment = NSTextAlignmentRight;
+    _headline = [NSTextField labelWithString:@""];
+    _summary = [NSTextField labelWithString:@""];
+    _headline.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    _summary.font = [NSFont systemFontOfSize:12];
+    _summary.textColor = NSColor.secondaryLabelColor;
+    for (NSTextField *text in @[_headline, _summary, _time]) {
+        text.lineBreakMode = NSLineBreakByTruncatingTail;
+        text.maximumNumberOfLines = 1;
+        [text setAccessibilityElement:NO];
+        [self addSubview:text];
+    }
+    return self;
+}
+- (void)layout {
+    [super layout];
+    CGFloat right = NSWidth(self.bounds);
+    _arrow.frame = NSMakeRect(right - 16, 17, 16, 16);
+    _time.frame = NSMakeRect(right - 72, 16, 46, 18);
+    _status.frame = NSMakeRect(6, 16, 18, 18);
+    CGFloat width = MAX(0, right - (_time.stringValue.length ? 112 : 58));
+    _headline.frame = NSMakeRect(30, _summary.hidden ? 16 : 6, width, 18);
+    _summary.frame = NSMakeRect(30, 26, width, 17);
+}
+- (void)mouseEntered:(NSEvent *)event {
+    _summary.hidden = !_summary.stringValue.length;
+    self.needsLayout = YES;
+    self.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.1].CGColor;
+}
+- (void)mouseExited:(NSEvent *)event {
+    _summary.hidden = YES;
+    self.needsLayout = YES;
+    self.layer.backgroundColor = nil;
+}
+- (NSView *)hitTest:(NSPoint)point {
+    return [super hitTest:point] ? self : nil;
+}
+@end
+
+static CGFloat mdn_linear(CGFloat value) {
+    return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4);
+}
+
+static CGFloat mdn_luminance(NSColor *color) {
+    NSColor *rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    return 0.2126 * mdn_linear(rgb.redComponent) + 0.7152 * mdn_linear(rgb.greenComponent) +
+           0.0722 * mdn_linear(rgb.blueComponent);
+}
+
+// Nonactivating panels dim standard button bezels even when actions are available.
+@interface MDNActionButton : NSButton
+@property(nonatomic) BOOL primary, danger, island, hovered, form;
+@end
+
+@implementation MDNActionButton
+- (void)updateColors {
+    if (_form || !self.superview) return;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:
+            @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+        NSColor *fill = [NSColor colorWithWhite:dark ? 0.16 : 0.94 alpha:1];
+        NSColor *ink = dark ? NSColor.whiteColor : NSColor.blackColor;
+        if (self.primary) {
+            fill = self.island ? [NSColor colorWithWhite:0.96 alpha:1] : NSColor.controlAccentColor;
+            if (!self.island && mdn_luminance(fill) < 0.32)
+                fill = [fill blendedColorWithFraction:0.18 ofColor:NSColor.blackColor];
+        } else if (self.danger) {
+            ink = dark ? [NSColor colorWithSRGBRed:1 green:0.49 blue:0.46 alpha:1] :
+                         [NSColor colorWithSRGBRed:0.73 green:0.12 blue:0.14 alpha:1];
+        }
+        if (self.hovered) {
+            CGFloat brightness = mdn_luminance(fill);
+            BOOL lighten = self.primary ? (brightness >= 0.179 && brightness < 0.65) : dark;
+            fill = [fill blendedColorWithFraction:self.primary ? 0.12 : 0.045
+                                         ofColor:lighten ? NSColor.whiteColor : NSColor.blackColor];
+        }
+        if (self.primary) ink = mdn_luminance(fill) > 0.179 ? NSColor.blackColor : NSColor.whiteColor;
+        self.layer.backgroundColor = fill.CGColor;
+        self.attributedTitle = [[NSAttributedString alloc] initWithString:self.title attributes:@{
+            NSFontAttributeName:self.font, NSForegroundColorAttributeName:ink
+        }];
+    }];
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self updateColors];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    _hovered = YES;
+    [self updateColors];
+}
+- (void)mouseExited:(NSEvent *)event {
+    _hovered = NO;
+    [self updateColors];
+}
+@end
+
 @interface MDNToastView : NSView
 @property(nonatomic) MDNCallback callback;
 @property(nonatomic) const void *context;
@@ -83,9 +207,6 @@ static NSColor *mdn_color(id value) {
 @property(nonatomic, strong) NSTextField *titleLabel, *detail, *message, *percent;
 @property(nonatomic, strong) NSButton *open, *close, *expand, *more, *history;
 @property(nonatomic) BOOL page, allowHistory, form, front, latest;
-@property(nonatomic, copy) NSArray<NSString *> *summaries;
-@property(nonatomic) NSInteger previewRow;
-@property(nonatomic, strong) NSTextField *preview;
 @property(nonatomic, strong) NSTextField *comment, *commentLabel;
 @property(nonatomic, copy) NSString *draft;
 @property(nonatomic, strong) MDNBar *meter;
@@ -183,8 +304,6 @@ static NSColor *mdn_color(id value) {
         _meter.accent = [NSColor colorWithSRGBRed:0.33 green:0.90 blue:0.78 alpha:1];
         _source = [self label:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium] color:NSColor.secondaryLabelColor];
         _percent.alphaValue = 1;
-        _preview = [self label:[NSFont systemFontOfSize:12] color:NSColor.secondaryLabelColor];
-        _preview.hidden = YES;
         _recent = [NSMutableArray array];
         _manage = [self button:MDNManage];
         _manage.title = @"更多";
@@ -200,7 +319,6 @@ static NSColor *mdn_color(id value) {
     [_surface addSubview:_meter];
     _open = [self button:MDNOpen];
     _history = [self button:MDNHistory];
-    _history.title = @"历史";
     _history.hidden = YES;
     _expand = [self button:MDNExpand];
     _expand.wantsLayer = YES;
@@ -208,16 +326,30 @@ static NSColor *mdn_color(id value) {
     _expand.layer.backgroundColor = [NSColor colorWithWhite:0.55 alpha:0.18].CGColor;
     _expand.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     _more = [self button:MDNMore];
-    _more.alphaValue = 0.76;
     [_more setAccessibilityLabel:@"更多操作"];
     _controls = [NSMutableArray array];
     _close = [self button:MDNClose];
-    _close.title = @"关闭";
-    _close.alphaValue = 0.76;
     [_close setAccessibilityLabel:@"关闭通知"];
+    if (!island) {
+        _history.title = @"历史";
+        _close.title = @"关闭";
+    } else {
+        for (NSButton *tool in @[_history, _close, _more]) {
+            tool.wantsLayer = YES;
+            tool.layer.cornerRadius = 12;
+            tool.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
+            tool.imagePosition = NSImageOnly;
+        }
+        _history.image = [NSImage imageWithSystemSymbolName:@"clock.arrow.circlepath" accessibilityDescription:nil];
+        _close.image = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:nil];
+        _history.toolTip = @"查看全部历史";
+        [_history setAccessibilityLabel:_history.toolTip];
+        _titleLabel.textColor = NSColor.whiteColor;
+        _detail.alphaValue = 0.78;
+    }
     [self addTrackingArea:[[NSTrackingArea alloc]
         initWithRect:NSZeroRect
-        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
         owner:self userInfo:nil]];
     return self;
 }
@@ -276,18 +408,6 @@ static NSColor *mdn_color(id value) {
     else [self beginHover];
 }
 
-- (void)mouseMoved:(NSEvent *)event {
-    if (!_summaries.count) return;
-    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    for (NSButton *row in (_front ? _recent : _controls)) {
-        if (row.tag >= 1000 && NSPointInRect(point, row.frame) && _previewRow != row.tag - 1000) {
-            _previewRow = row.tag - 1000;
-            [self layoutCard];
-            break;
-        }
-    }
-}
-
 - (void)mouseExited:(NSEvent *)event {
     [self scheduleLeave];
 }
@@ -307,7 +427,6 @@ static NSColor *mdn_color(id value) {
         NSData *text = [(_comment.currentEditor.string ?: _comment.stringValue) dataUsingEncoding:NSUTF8StringEncoding];
         _callback(_context, MDNLeave, text.bytes, text.length);
     }
-    _previewRow = _latest ? 0 : -1;
     _hovered = NO;
     [self layoutCard];
 }
@@ -324,14 +443,12 @@ static NSColor *mdn_color(id value) {
     _source.stringValue = @"";
     _titleLabel.stringValue = _message.stringValue = _detail.stringValue = _percent.stringValue = @"";
     [_meter setFraction:-1 remaining:0];
-    [self setButtons:@[] inList:_controls];
-    [self setButtons:@[] inList:_recent];
+    [self setButtons:@[]];
+    [self updateHistoryRows:@[]];
     _manage.hidden = YES;
     [_choiceScroll removeFromSuperview];
     _choiceScroll = nil;
     self.draft = nil;
-    _summaries = nil;
-    _preview.stringValue = @"";
     [_open setAccessibilityLabel:@""];
 }
 
@@ -392,38 +509,80 @@ static NSColor *mdn_color(id value) {
     }
 }
 
-- (void)setButtons:(NSArray<NSArray *> *)buttons inList:(NSMutableArray<NSButton *> *)list {
-    BOOL form = _form && list == _controls;
+- (void)updateHistoryRows:(NSArray<NSDictionary *> *)rows {
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        NSDictionary *item = rows[i];
+        if (i == _recent.count) {
+            MDNHistoryRow *row = [[MDNHistoryRow alloc] initWithFrame:NSZeroRect];
+            row.target = self;
+            row.action = @selector(pressed:);
+            [_surface addSubview:row];
+            [_recent addObject:row];
+        }
+        MDNHistoryRow *row = (MDNHistoryRow *)_recent[i];
+        row.tag = 1000 + i;
+        NSArray *status = @{
+            @"running": @[@"clock", @"进行中", NSColor.systemBlueColor],
+            @"succeeded": @[@"checkmark.circle", @"已完成", _meter.accent],
+            @"failed": @[@"exclamationmark.circle", @"失败", NSColor.systemRedColor],
+            @"cancelled": @[@"xmark.circle", @"已取消", NSColor.secondaryLabelColor],
+            @"interrupted": @[@"pause.circle", @"已中断", NSColor.systemOrangeColor]
+        }[item[@"state"] ?: @""] ?: @[@"bell", @"通知", NSColor.secondaryLabelColor];
+        row.status.image = [NSImage imageWithSystemSymbolName:status[0] accessibilityDescription:nil];
+        row.status.contentTintColor = status[2];
+        NSString *summary = item[@"body"] ?: @"";
+        row.headline.stringValue = item[@"title"];
+        row.time.stringValue = item[@"time"] ?: @"";
+        row.summary.stringValue = [summary stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        row.summary.hidden = YES;
+        row.needsLayout = YES;
+        [row setAccessibilityLabel:[NSString stringWithFormat:@"查看历史通知，%@，%@，%@，%@",
+            status[1], row.headline.stringValue, row.time.stringValue, summary]];
+    }
+    while (_recent.count > rows.count) {
+        [_recent.lastObject removeFromSuperview];
+        [_recent removeLastObject];
+    }
+}
+
+- (void)setButtons:(NSArray<NSArray *> *)buttons {
+    NSMutableArray<NSButton *> *list = _controls;
+    BOOL hasPrimary = NO;
     while (list.count > buttons.count) {
         [list.lastObject removeFromSuperview];
         [list removeLastObject];
     }
     for (NSUInteger i = 0; i < buttons.count; i++) {
         if (list.count == i) {
-            NSButton *button = [self button:0];
+            MDNActionButton *button = [MDNActionButton buttonWithTitle:@"" target:self action:@selector(pressed:)];
+            button.bordered = NO;
             button.wantsLayer = YES;
-
-            button.layer.cornerRadius = 8;
+            button.lineBreakMode = NSLineBreakByTruncatingTail;
+            [button addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+                options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+                owner:button userInfo:nil]];
+            [_surface addSubview:button];
             [list addObject:button];
         }
-        NSButton *button = list[i];
+        MDNActionButton *button = (MDNActionButton *)list[i];
         button.tag = [buttons[i][0] integerValue];
-        button.layer.backgroundColor = [NSColor colorWithWhite:0.55 alpha:0.15].CGColor;
         button.layer.borderWidth = 0;
+        button.layer.cornerRadius = _form ? 8 : 16;
         button.enabled = YES;
         button.keyEquivalent = @"";
-        button.font = [NSFont systemFontOfSize:form ? 13 : 12 weight:NSFontWeightMedium];
         [button setAccessibilitySelected:NO];
         button.title = buttons[i][1];
         button.toolTip = button.title;
-        button.lineBreakMode = NSLineBreakByTruncatingTail;
-        button.alignment = _page && !form ? NSTextAlignmentLeft : NSTextAlignmentCenter;
-        if (_page && !form) {
-            button.title = [@"   " stringByAppendingString:button.title];
-            [button setAccessibilityLabel:button.toolTip];
-        } else {
-            [button setAccessibilityLabel:nil];
-        }
+        [button setAccessibilityLabel:_form ? nil : button.title];
+        NSString *style = [buttons[i] count] > 2 ? buttons[i][2] : nil;
+        button.island = _island;
+        button.form = _form;
+        button.primary = !hasPrimary && [style isEqual:@"primary"];
+        hasPrimary |= button.primary;
+        button.danger = [style isEqual:@"danger"];
+        button.font = [NSFont systemFontOfSize:13 weight:button.primary ? NSFontWeightSemibold : NSFontWeightMedium];
+        if (_form) button.layer.backgroundColor = [NSColor colorWithWhite:0.55 alpha:0.15].CGColor;
+        else [button updateColors];
     }
 }
 
@@ -571,11 +730,12 @@ static NSColor *mdn_color(id value) {
     CGFloat inset = _island ? (_notchWidth ? 38 : 20) : MIN(_padding ?: (w < 220 ? 12 : 16), MAX(12, (w - 136) / 2));
     CGFloat textWidth = w - 2 * inset;
     BOOL reveal = _page || _hovered || _controls.count || NSWorkspace.sharedWorkspace.voiceOverEnabled;
-    BOOL showTools = _hovered || NSWorkspace.sharedWorkspace.voiceOverEnabled;
+    BOOL showTools = _latest || (!_form && _controls.count) || _hovered || NSWorkspace.sharedWorkspace.voiceOverEnabled;
     _history.hidden = !_allowHistory || !showTools;
     BOOL headerTools = _island || _allowHistory;
     _close.hidden = !_allowClose || !(headerTools ? showTools : reveal);
-    CGFloat toolsWidth = headerTools ? ((_history.hidden ? 0 : 42) + (_close.hidden ? 0 : 42)) : 0;
+    CGFloat toolStep = _island ? 34 : 42;
+    CGFloat toolsWidth = headerTools ? ((_history.hidden ? 0 : toolStep) + (_close.hidden ? 0 : toolStep)) : 0;
     _more.hidden = !_allowMore || !reveal;
     _expand.hidden = !_callback || (!_prominent && (!reveal || !_expand.title.length));
     _meter.alphaValue = _meter.task || reveal ? 1 : 0;
@@ -597,7 +757,7 @@ static NSColor *mdn_color(id value) {
         bodyHeight = MIN(bodyHeight, MAX(0, available - titleHeight - 184));
     }
     CGFloat primaryHeight = titleHeight + (bodyHeight ? 4 + bodyHeight : 0);
-    CGFloat secondaryWidth = w < 220 ? 32 : 38;
+    CGFloat secondaryWidth = _island ? 30 : w < 220 ? 32 : 38;
     CGFloat secondarySpace = (_more.hidden ? 0 : secondaryWidth + 4) +
         (headerTools || _close.hidden ? 0 : secondaryWidth + 4);
     CGFloat expandWidth = MAX(0, MIN(MAX(52, ceil(_expand.intrinsicContentSize.width) + 20), textWidth - secondarySpace));
@@ -608,7 +768,13 @@ static NSColor *mdn_color(id value) {
     CGFloat footerHeight = hasInfo || actions ? 30 : 0;
     if (split) footerHeight += 24;
     CGFloat cardHeight = _barHeight + 26 + primaryHeight + footerHeight + (_meter.task ? 10 : 0);
-    NSUInteger columns = _page ? 1 : w >= 330 && _controls.count >= 3 ? 3 : w >= 248 ? 2 : 1;
+    NSUInteger columns = 1;
+    CGFloat widestAction = 96;
+    if (!_form && _controls.count) {
+        for (NSButton *action in _controls)
+            widestAction = MAX(widestAction, action.intrinsicContentSize.width + 36);
+        columns = textWidth >= 2 * widestAction + 8 ? 2 : 1;
+    }
     NSButton *submit = _form && _controls.lastObject.tag == MDNConfirm ? _controls.lastObject : nil;
     NSUInteger choices = _controls.count - (submit ? 1 : 0);
     if (_form && choices) {
@@ -623,15 +789,12 @@ static NSColor *mdn_color(id value) {
     CGFloat bottomSpace = submit || !_expand.hidden ? 52 : 12;
     CGFloat fixedHeight = (_comment ? 40 : 0) + bottomSpace;
     CGFloat footer = _manage && !_manage.hidden ? 40 : 0;
-    CGFloat tail = footer + _recent.count * 34;
+    CGFloat tail = footer + (_recent.count ? _recent.count * 50 + 12 : 0);
     CGFloat available = NSHeight(_target.visibleFrame) - cardHeight - fixedHeight - tail - 54;
     CGFloat gridHeight = MIN(rows * 40, MAX(40, MIN(320, floor(available / 40) * 40)));
-    CGFloat menuHeight = _form ? gridHeight + fixedHeight : (rows ? rows * 34 + 8 : 0);
-    _preview.stringValue = (NSUInteger)_previewRow < _summaries.count ? _summaries[_previewRow] : @"";
-    _preview.hidden = !_preview.stringValue.length;
-    CGFloat previewHeight = _preview.stringValue.length ? 22 : 0;
-    if (_front) tail += previewHeight;
-    else menuHeight += previewHeight;
+    CGFloat actionHeight = 32, spacing = 8;
+    CGFloat rowStep = actionHeight + spacing;
+    CGFloat menuHeight = _form ? gridHeight + fixedHeight : (rows ? rows * rowStep + 8 : 0);
     menuHeight += tail;
     CGFloat h = cardHeight + menuHeight;
     NSRect frame = NSMakeRect(NSMinX(_anchor), NSMinY(_anchor) - (_bottom ? 0 : h), w, h);
@@ -672,8 +835,9 @@ static NSColor *mdn_color(id value) {
     for (NSButton *button in @[_expand, _close, _more, _history]) {
         if (button.hidden) continue;
         if (headerTools && (button == _history || button == _close)) {
-            toolsRight -= 42;
-            button.frame = NSMakeRect(toolsRight, top - 35, 42, 24);
+            CGFloat width = _island ? 26 : 42;
+            button.frame = NSMakeRect(toolsRight - width, top - 35, width, 24);
+            toolsRight -= toolStep;
             continue;
         }
         CGFloat width = button == _expand ? expandWidth : secondaryWidth;
@@ -699,12 +863,8 @@ static NSColor *mdn_color(id value) {
     _manage.frame = NSMakeRect(w - inset - 56, 8, 56, 28);
     CGFloat recentTop = tail;
     for (NSButton *row in _recent) {
-        row.frame = NSMakeRect(inset, recentTop - 28, textWidth, 28);
-        if (previewHeight && row.tag == 1000 + _previewRow) {
-            _preview.frame = NSMakeRect(inset + 10, recentTop - 46, textWidth - 20, 18);
-            recentTop -= previewHeight;
-        }
-        recentTop -= 34;
+        row.frame = NSMakeRect(inset, recentTop - 50, textWidth, 50);
+        recentTop -= 50;
     }
 
     // Grow the menu away from the anchor so its toggle stays under the pointer.
@@ -754,14 +914,11 @@ static NSColor *mdn_color(id value) {
     for (NSUInteger i = 0; i < _controls.count; i++) {
         NSUInteger row = i / columns;
         NSUInteger cells = MIN(columns, _controls.count - row * columns);
-        CGFloat step = (w - 2 * inset + 6) / cells;
-        CGFloat y = menuTop - 28 - row * 34;
-        BOOL preview = previewHeight && _controls[i].tag == 1000 + _previewRow;
-        if (preview) {
-            menuTop -= previewHeight;
-            _preview.frame = NSMakeRect(inset + 10, y - 18, textWidth - 20, 18);
-        }
-        _controls[i].frame = NSMakeRect(inset + (i % columns) * step, y, step - 6, 28);
+        CGFloat step = (textWidth + spacing) / cells;
+        if (_controls.count == 1) step = MIN(step, widestAction + spacing);
+        CGFloat start = w - inset - cells * step + spacing;
+        CGFloat y = menuTop - actionHeight - row * rowStep;
+        _controls[i].frame = NSMakeRect(start + (i % columns) * step, y, step - spacing, actionHeight);
     }
 }
 
@@ -789,6 +946,7 @@ static NSColor *mdn_color(id value) {
     if (panel.ignoresMouseEvents) {
         [NSObject cancelPreviousPerformRequestsWithTarget:self];
         [self.layer removeAnimationForKey:@"dismiss"];
+        if (_island) [self stopMorph];
         panel.ignoresMouseEvents = NO;
     }
     BOOL follow = [data[@"follow"] boolValue];
@@ -837,20 +995,18 @@ static NSColor *mdn_color(id value) {
     if (_overTrigger && _page) _hovered = YES;
     _front = [data[@"front"] boolValue];
     _latest = [data[@"latest"] boolValue];
-    if (![_summaries isEqual:data[@"summaries"]]) _previewRow = _latest ? 0 : -1;
-    _summaries = data[@"summaries"];
     _form = [data[@"form"] boolValue];
     _expand.keyEquivalent = _form ? @"\033" : @"";
     _expand.keyEquivalentModifierMask = 0;
-    _open.hidden = _form && !_front;
+    _open.hidden = _latest || (_form && !_front);
     [_close setAccessibilityLabel:_latest ? @"收起历史" : _page && !_front ? @"退出灵动岛详情" : @"关闭通知"];
     _allowHistory = [data[@"history"] boolValue];
     BOOL focusComment = !_front && data[@"comment"] && ![_draft isEqualToString:data[@"comment"]];
     BOOL retain = [_draft isEqualToString:data[@"retainDraft"]];
     if (retain) _form = YES;
     else self.draft = data[@"comment"];
-    [self setButtons:data[@"buttons"] inList:_controls];
-    [self setButtons:data[@"recent"] inList:_recent];
+    [self setButtons:data[@"buttons"]];
+    [self updateHistoryRows:_latest ? data[@"recent"] : nil];
     _manage.hidden = ![data[@"manage"] boolValue];
     if (_form) {
         for (NSButton *button in _controls) {
@@ -873,8 +1029,14 @@ static NSColor *mdn_color(id value) {
             }
         }
     }
-    _more.title = _controls.count && !_front ? @"返回" : _island ? @"管理" : @"更多";
-    [_more setAccessibilityLabel:_controls.count && !_front ? @"收起操作" : @"更多操作"];
+    BOOL menu = [data[@"menu"] boolValue];
+    [_more setAccessibilityLabel:menu ? @"返回通知操作" : @"更多操作"];
+    if (_island)
+        _more.image = [NSImage imageWithSystemSymbolName:menu ? @"chevron.left" : @"ellipsis" accessibilityDescription:nil];
+    else
+        _more.title = menu ? @"返回" : @"更多";
+    _more.toolTip = _more.accessibilityLabel;
+    _close.toolTip = _close.accessibilityLabel;
     [_open setAccessibilityLabel:data[@"openLabel"] ?: @"展开通知"];
     _meter.task = [data[@"taskProgress"] boolValue];
     [_meter setAccessibilityElement:_meter.task];

@@ -359,10 +359,11 @@ impl Runtime {
                     c.history()
                         .iter()
                         .rev()
-                        .take(5)
+                        .take(3)
                         .map(|item| {
                             let copy = crate::card::toast_copy(item);
-                            json!({"id":item.id,"title":copy.title,"body":copy.body})
+                            json!({"id":item.id,"title":copy.title,"body":copy.body,
+                                "time":crate::timefmt::format_clock(item.timestamp),"state":item.task_state})
                         })
                         .collect()
                 };
@@ -559,7 +560,7 @@ fn projection(c: &NotificationCenter, i: &CardPayload, cx: &Runtime) -> Value {
         .filter(|(_, a)| c.action_available(i, a))
         .map(|(index, a)| {
             json!({
-                "index":index,"label":a.label,"comment":a.wants_comment,
+                "index":index,"label":a.label,"style":a.style,"comment":a.wants_comment,
                 "confirm":a.kind.is_decision()||a.style==ActionStyle::Danger,
                 "options":a.options.iter().map(|o|&o.label).collect::<Vec<_>>()
             })

@@ -1990,6 +1990,28 @@ fn native_roundtrip_rejects_stale_actions_and_keeps_callback_targets_private() {
 }
 
 #[test]
+fn idle_island_lists_only_the_three_newest_notifications() {
+    let mut fixture = Fixture::new();
+    fixture.update(|center, cx| {
+        for title in ["first", "second", "third", "fourth"] {
+            center.deliver(item(title), cx);
+        }
+        cx.event(center, crate::native::UiEvent::Recent);
+    });
+    let commands = fixture.ui.0.lock().unwrap();
+    let Some(UiCommand::Recent { items }) = commands.last() else {
+        panic!("missing recent notifications");
+    };
+    assert_eq!(
+        items
+            .iter()
+            .map(|row| row["title"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["fourth", "third", "second"]
+    );
+}
+
+#[test]
 fn capture_hides_content_at_the_native_boundary() {
     let mut fixture = Fixture::new();
     fixture.update(|center, cx| {
