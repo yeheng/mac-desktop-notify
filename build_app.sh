@@ -1,107 +1,83 @@
-#!/usr/bin/env bash
+#!/bin/bash
+# 打一个可分发的 .app 包。
+#
+#   ./build_app.sh                 # 用 Cargo.toml 里的版本
+#   VERSION=1.2.3 ./build_app.sh   # 指定版本（CI 从 tag 传进来）
+#
+# 产物：build/MacDesktopNotify.app
+#
+# 为什么必须有这个脚本：notch-notify:// 深链靠 Info.plist 里的
+# CFBundleURLTypes 才会被 Launch Services 派发。裸 `cargo run` 的二进制
+# 没有 bundle，深链那条路根本不存在；托盘图标与「菜单栏 Accessory」
+# 也一样只有 bundle 里才成立。
+#
+# 两个环境变量是给本地调试留的出口：
+#   NC_SKIP_BUILD=1  只做打包（改了 Info.plist 不必重编译）
+#   BIN=<path>       指定要打进包的二进制（默认 target/release/gpui-nc）
+
 set -euo pipefail
+
+cd "$(dirname "$0")"
 
 APP_NAME="MacDesktopNotify"
 BUNDLE_ID="com.yeheng.macdesktopnotify"
-# CI 从 tag 注入版本（v1.2.3 → 1.2.3）；本地构建沿用默认值。
-VERSION="${VERSION:-1.1.0}"
-MIN_MACOS_VERSION="14.0"
+BUILD_DIR="build"
+APP_DIR="$BUILD_DIR/$APP_NAME.app"
+CONTENTS="$APP_DIR/Contents"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="${SCRIPT_DIR}/build"
-APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
-
-echo "🧹 清理旧构建..."
-rm -rf "${APP_BUNDLE}"
-mkdir -p "${BUILD_DIR}"
-
-echo "🔨 编译 Release 版本..."
-cd "${SCRIPT_DIR}"
-swift build -c release --build-path "${BUILD_DIR}"
-
-echo "📦 创建 App Bundle..."
-mkdir -p "${APP_BUNDLE}/Contents/MacOS"
-mkdir -p "${APP_BUNDLE}/Contents/Resources"
-
-# 查找可执行文件（SPM --build-path 的产物在 out/Products/<Config>/ 下，且
-# build/release 是指向它的符号链接；不带 -L 的 find 看不到链接指向的内容，
-# -maxdepth 3 也够不到 out/Products/Release 这一层）。
-EXE_PATH=$(find -L "${BUILD_DIR}" -maxdepth 4 -type f -name "${APP_NAME}" | grep -E "Products/Release" | head -n 1)
-if [[ -z "${EXE_PATH}" ]]; then
-    echo "❌ 找不到可执行文件"
-    exit 1
+VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)}"
+if [ -z "$VERSION" ]; then
+  echo "读不出版本号：Cargo.toml 里没有 version 字段" >&2
+  exit 1
 fi
 
-echo "   可执行文件: ${EXE_PATH}"
-cp "${EXE_PATH}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
-chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
-
-# SPM 把内置的 layouts/themes 打成可执行文件旁的 resource bundle；手工拼装的
-# .app 必须把它搬进 Contents/Resources。少了它内置预设会全部消失（BuiltinConfigs
-# 已做非致命兜底，不会像 Bundle.module 那样 fatalError），但这显然不是想要的包。
-RESOURCE_BUNDLE=$(find -L "${BUILD_DIR}" -maxdepth 4 -type d -name "${APP_NAME}_${APP_NAME}.bundle" | grep -E "Products/Release" | head -n 1)
-if [[ -z "${RESOURCE_BUNDLE}" ]]; then
-    echo "❌ 找不到内置配置 resource bundle：${APP_NAME}_${APP_NAME}.bundle"
-    exit 1
-fi
-echo "   内置配置: ${RESOURCE_BUNDLE}"
-rm -rf "${APP_BUNDLE}/Contents/Resources/${APP_NAME}_${APP_NAME}.bundle"
-cp -R "${RESOURCE_BUNDLE}" "${APP_BUNDLE}/Contents/Resources/"
-if [[ ! -d "${APP_BUNDLE}/Contents/Resources/${APP_NAME}_${APP_NAME}.bundle/Contents/Resources/layouts" ]]; then
-    echo "❌ 内置配置复制失败，.app 将没有内置 layouts/themes"
-    exit 1
+if [ "${NC_SKIP_BUILD:-0}" != "1" ]; then
+  VERSION="$VERSION" cargo build --release
 fi
 
-echo "📝 生成 Info.plist..."
-cat > "${APP_BUNDLE}/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>en</string>
-    <key>CFBundleExecutable</key>
-    <string>${APP_NAME}</string>
-    <key>CFBundleIdentifier</key>
-    <string>${BUNDLE_ID}</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>${APP_NAME}</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>${VERSION}</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>${MIN_MACOS_VERSION}</string>
-    <key>LSUIElement</key>
-    <true/>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleURLName</key>
-            <string>${BUNDLE_ID}.push</string>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>notch-notify</string>
-            </array>
-        </dict>
-    </array>
-</dict>
-</plist>
-PLIST
+BIN="${BIN:-target/release/gpui-nc}"
+if [ ! -x "$BIN" ]; then
+  echo "找不到可执行文件：${BIN}" >&2
+  exit 1
+fi
 
-echo "🔏 Ad-hoc 签名..."
-codesign --force --deep --sign - "${APP_BUNDLE}" 2>/dev/null || echo "   签名跳过"
+CLI_BIN="${CLI_BIN:-target/release/mdn}"
+if [ ! -x "$CLI_BIN" ]; then
+  echo "找不到命令行工具：$CLI_BIN" >&2
+  exit 1
+fi
 
-echo ""
-echo "✅ 打包完成: ${APP_BUNDLE}"
-echo ""
-echo "启动方式:"
-echo "   双击:    open '${APP_BUNDLE}'"
-echo "   命令行:  '${APP_BUNDLE}/Contents/MacOS/${APP_NAME}'"
-echo ""
+rm -rf "$APP_DIR"
+mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
+
+cp "$BIN" "$CONTENTS/MacOS/$APP_NAME"
+cp "$CLI_BIN" "$CONTENTS/MacOS/mdn"
+chmod +x "$CONTENTS/MacOS/$APP_NAME"
+
+sed -e "s/__VERSION__/$VERSION/g" \
+  -e "s/__BUNDLE_ID__/$BUNDLE_ID/g" \
+  -e "s/__APP_NAME__/$APP_NAME/g" \
+  packaging/Info.plist > "$CONTENTS/Info.plist"
+
+# 未配置 Developer ID 时仅生成本机测试包。
+if [ -n "${MDN_SIGN_IDENTITY:-}" ]; then
+  for file in "$CONTENTS/MacOS/mdn" "$APP_DIR"; do
+    codesign --force --options runtime --timestamp --sign "$MDN_SIGN_IDENTITY" "$file"
+  done
+  codesign --verify --deep --strict "$APP_DIR"
+  if [ -n "${MDN_NOTARY_PROFILE:-}" ]; then
+    ditto -c -k --keepParent "$APP_DIR" "$BUILD_DIR/notarize.zip"
+    xcrun notarytool submit "$BUILD_DIR/notarize.zip" --keychain-profile "$MDN_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP_DIR"
+    xcrun stapler validate "$APP_DIR"
+  fi
+elif [ -n "${MDN_NOTARY_PROFILE:-}" ]; then
+  echo "公证需要 MDN_SIGN_IDENTITY" >&2
+  exit 1
+elif command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$CONTENTS/MacOS/mdn"
+  codesign --force --sign - "$APP_DIR"
+  codesign --verify --deep --strict "$APP_DIR"
+fi
+
+echo "打好了：${APP_DIR}（版本 ${VERSION}）"

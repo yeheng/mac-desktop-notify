@@ -1,0 +1,50 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>通知中心 · 交互样稿</title>
+<style>
+*{box-sizing:border-box}body{--bg:#eeefec;--paper:white;--ink:#202124;--muted:#62646a;--edge:#e6e7e9;--soft:#f5f6f7;--blue:#285acb;--red:#b43226;background:var(--bg);color:var(--ink);font:13px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;margin:0;padding:5vh 18px}
+body.dark{--bg:#191a1c;--paper:#242528;--ink:#f1f2f3;--muted:#b4b6bb;--edge:#393b40;--soft:#303238;--blue:#9bbaff;--red:#ffa79b}
+main{max-width:904px;margin:auto}header,.bar,nav{display:flex;align-items:center;gap:6px}header{margin-bottom:26px}h1{font-size:20px;margin:0}small,.meta,time,aside{color:var(--muted);font-size:12px}b{font-size:14px}i{flex:1}button,input,select{background:transparent;color:inherit;border:none;font:inherit;padding:6px 9px;border-radius:7px}button,select{cursor:pointer}button:hover,select,input,nav,.active,article:hover{background:var(--soft)}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--blue)}.primary{background:#285acb!important;color:white}.primary:hover{filter:brightness(1.15)}.link,.on{color:var(--blue)}.danger{color:var(--red)}.grid{display:grid;grid-template-columns:minmax(0,440px) minmax(0,382px);justify-content:space-between;gap:36px}.paper{background:var(--paper);border-radius:15px;box-shadow:0 14px 35px #15233712,0 2px 5px #1523370a,0 0 0 1px #1523370b;overflow:hidden}.panel{height:680px;display:flex;flex-direction:column}.tools{padding:12px 16px;border-bottom:1px solid var(--edge)}input{width:100%;margin:10px 0}nav{padding:3px;gap:2px}nav button{flex:1;padding:4px}nav .on{background:var(--paper);box-shadow:0 1px 3px #0001}#rows{flex:1;overflow:auto}article{padding:12px 15px 12px 28px;border-bottom:1px solid var(--edge);position:relative}article>button:first-child{display:block;text-align:left;width:100%;padding:0}article>button:first-child:hover{background:transparent}.dot:before{content:'';position:absolute;left:12px;top:19px;width:7px;height:7px;background:var(--blue);border-radius:50%}p{margin:4px 0 7px;overflow-wrap:anywhere}.detail{padding-top:9px}.label{padding:14px 16px 4px;color:var(--muted);font-size:12px}.toast{padding:14px;position:relative;margin:16px 0 28px}.toast b{font-size:15px}.toast p{margin:6px 0 12px}.toast:after{content:'';display:block;position:absolute;bottom:0;left:0;background:var(--blue);width:var(--life,0%);height:2px}aside{padding:14px 0;border-top:1px solid var(--edge);line-height:2}footer{padding:10px 16px;border-top:1px solid var(--edge);color:var(--muted)}#note{min-height:36px;padding:8px 0;color:var(--blue)}@media(max-width:800px){.grid{display:flex;flex-direction:column-reverse;align-items:center;gap:18px}.panel{width:min(440px,100%)}section{width:min(382px,100%)}header{flex-wrap:wrap}}
+</style>
+<main><header><h1>通知中心</h1><small>　交互样稿　/　模拟数据</small><i></i><button onclick="document.body.classList.toggle('dark')">◐　明暗</button><button onclick="location.reload()">重置</button></header>
+<div class="grid"><div class="paper panel"><div class="tools"><div class="bar"><b>全部通知</b><small id="count"></small><i></i><button id="restore" hidden>撤销删除</button></div>
+<input type="search" id="query" placeholder="搜索标题、正文或来源　　　　　　 ⌘ F" aria-label="搜索通知">
+<nav id="filters"></nav></div><div id="rows"></div><footer id="foot"></footer></div>
+<section><div class="bar"><b>桌面横幅</b><i></i><select aria-label="切换横幅" id="scene"><option value="0">关键审批</option><option value="1">普通通知</option><option value="2">进度更新</option></select></div>
+<div id="banner"></div><div id="note" role="status"></div>
+<aside><b>试一试</b><p>选择审批范围并提交。样稿会模拟一次送达失败，点「重试」后，左侧记录也会更新。</p><p>切换到普通通知，点「保留未读」，再到未读列表中查找。单击行查看全文，打开原文需单独点击。</p><p>在列表中删除一条记录，试试 ⌘Z。所有变化只保留到刷新前。</p></aside></section></div></main>
+<script>
+const $=id=>document.getElementById(id)
+const items=[
+['发布 v2.8 到生产环境？','构建 #842 已通过检查。请选择发布范围。','Release','10:42',1],
+['构建完成','42 个用例全部通过，用时 1 分 16 秒。','CI','10:40',1],
+['正在上传构建产物','已上传 68 MB，共 100 MB。','Build','10:38',0],
+['回归测试未通过','支付流程有 2 个用例失败。展开查看日志。','CI','10:21',1,1],
+['设计评审记录已更新','新增 3 条批注，请查看横幅与列表的间距。','Design','09:35',0],
+['备份已完成','共同步 128 个文件。','Backup','08:00',0,1],
+['依赖检查完成','没有发现需要更新的依赖。','CI','07:52',0]]
+let filter=0,open=-1,deleted=-1,stage=0,choice='灰度 10%',hiddenCards=new Set(),labels=['全部','未读','未上屏']
+function decision(){return ['需处理','确认范围','正在发送','已批准 · 未送达','已批准 · 已送达'][stage]}
+function controls(){return [`<div class="bar"><select aria-label="发布范围" onchange="choice=this.value;render()"><option>灰度 10%</option><option ${choice==='全量'?'selected':''}>全量</option></select><i></i><button class="primary" onclick="stage=1;render()">审核发布</button></div>`,`<div class="bar"><button onclick="stage=0;render()">返回</button><i></i><button class="primary" onclick="send(false)">批准 · ${choice}</button></div>`,'正在发送…',`<div class="bar"><span class="danger">回调超时 · ${choice}</span><i></i><button class="link" onclick="send(true)">重试</button></div>`,`批准 · ${choice}　✓ 已送达`][stage]}
+function send(retry){if(stage!== (retry?3:1))return;stage=2;items[0][4]=0;render();setTimeout(()=>{stage=retry?4:3;render()},650)}
+function dismiss(n,read){items[n][4]=read?0:1;hiddenCards.add(n);$('note').textContent=read?'已关闭并标为已读':'已收起，可在未读中找回';render()}
+function undo(){if(deleted<0)return;items[deleted].gone=false;deleted=-1;render()}
+$('restore').onclick=undo
+function render(){
+let n=+$('scene').value,a=items[n]
+$('banner').innerHTML=hiddenCards.has(n)||a.gone?'<p class="meta">横幅已收起</p>':`<div class="paper toast" style="--life:${n===1?62:0}%"><div class="bar meta">${a[2]}　<span class="${stage===3?'danger':'link'}">${n===0?decision():''}</span><i></i>${n?`<button onclick="dismiss(${n},false)">保留未读</button><button aria-label="关闭并标已读" title="关闭并标已读" onclick="dismiss(${n},true)">✕</button>`:''}</div><b>${a[0]}</b><p>${a[1]}</p>${n===0?controls():n===2?'<progress value="68" max="100"></progress>　68%':''}</div>`
+$('filters').innerHTML=labels.map((l,i)=>`<button class="${filter===i?'on':''}" onclick="filter=${i};render()">${l}</button>`).join('')
+$('count').textContent=items.filter(a=>!a.gone&&a[4]).length+' 条未读'
+$('restore').hidden=deleted<0
+let total=0
+$('rows').innerHTML=items.map((a,i)=>{
+if(a.gone||filter&&!a[filter+3]||!a.slice(0,3).join(' ').toLowerCase().includes($('query').value.trim().toLowerCase()))return ''
+total++
+return `<article class="${a[4]?'dot ':''}${open===i?'active':''}"><button aria-expanded="${open===i}" onclick="open=open===${i}?-1:${i};render();thisFocus(${i})" id="row${i}"><span class="bar"><b>${a[0]}</b><i></i><time>${a[3]}</time></span><span style="display:block;margin:3px 0">${a[1]}</span><small>${a[2]}　${a[5]?'未上屏':''}<span class="${stage===3?'danger':'link'}">${i===0?decision():''}</span></small></button>${open===i?`<div class="detail">${i===0?controls():i===3?'<code>CheckoutTest · timeout (30s)</code>':''}<div class="bar"><button onclick="items[${i}][4]^=1;render()">标为${a[4]?'已':'未'}读</button>${i===1||i===3?`<button class="link" onclick="items[${i}][4]=0;$('note').textContent='已模拟打开原文';render()">打开原文 ↗</button>`:''}<i></i>${i?`<button class="danger" onclick="deleted=${i};items[deleted].gone=true;hiddenCards.add(deleted);open=-1;render()">删除</button>`:''}</div></div>`:''}</article>`}).join('')||'<div class="label">没有匹配的通知　<button class="link" onclick="clearAll()">查看全部</button></div>'
+$('foot').textContent=total+' 条记录　·　单击展开全文'
+}
+function thisFocus(i){$('row'+i)?.focus({preventScroll:true})}
+function clearAll(){filter=0;$('query').value='';render()}
+$('scene').onchange=()=>{$('note').textContent='';render()}
+$('query').oninput=render
+document.onkeydown=e=>{if(e.metaKey||e.ctrlKey){if(e.key==='f'){e.preventDefault();$('query').focus()}if(e.key==='z'&&e.target!==$('query')){e.preventDefault();undo()}}}
+render()
+</script></html>

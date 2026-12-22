@@ -1,693 +1,538 @@
-# NotchNotify
+# MacDesktopNotify
 
-通过 URL Scheme 或本地 API（HTTP / WebSocket / Unix socket）向 macOS 灵动岛（Dynamic Notch）推送 Markdown 通知的轻量工具。
+macOS 的桌面通知与任务中心。追踪终端任务、处理审批、按来源筛选通知。支持 HTTP、WebSocket、Unix socket 和本机脚本。
 
-![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-blue)
-![Swift](https://img.shields.io/badge/Swift-6.0-orange)
-![License](https://img.shields.io/badge/license-MIT-green)
+[快速接入、任务 API、自动化模板与备份](docs/tasks.md) · [可直接运行的请求](notify.http)
 
-## 特性
+Rust 处理通知、审批和持久化。macOS 客户端使用 Objective-C、AppKit 和 Core Animation，常驻菜单栏。见[原生接口与迁移计划](docs/native-api.md)。
 
-- 🖥️ **Vibe Island 风格 UI** — 常驻摘要态、悬停/点击展开、消息自动展开和内容切换动画；自动弹出只显示当前消息单卡，悬停/点击进入完整消息中心
-- 🍞 **浮动 Toast 呈现** — 不依赖刘海的第二种呈现：消息卡片出现在屏幕右上角，点击展开面板、点击外部收起，任何显示器都可用；设置 → 通用 → 呈现方式 切换（即时生效）。消息流、历史、已读、动作回执、勿扰感知等能力两种呈现完全共享，切换的只是像素落点
-- 🔗 **URL Scheme 推送** — 通过 `notch-notify://` 协议从任何语言/脚本发送通知
-- 🔌 **本地 API** — HTTP / WebSocket / Unix Socket 三种对接方式，仅本机监听，推送结果同步返回
-- 💾 **历史持久化** — 消息与已读状态原子写入磁盘，重启后仍在（防抖合并写，可在设置关闭）
-- 🧹 **分组去重** — 带 `group` 参数的重复推送顶掉旧消息，CI 这类高频任务不再刷屏
-- 📨 **动作回执** — `notch-notify://ack` 按钮把点击结果写回磁盘，脚本可轮询拿到审批结论；`&input=1` 可要求一行批注，回执携带 `comment` 字段
-- 🔕 **勿扰感知** — 锁屏/屏保/睡眠三档静默（照常显示 / 静默存入历史 / 仅紧急穿透），消息永不丢失
-- 🖥️ **多显示器** — 刘海跟随指针所在的屏幕，拔插显示器自动同步；可选所有屏幕镜像摘要，无刘海屏降级为顶部迷你摘要条（可关）
-- ✅ **可操作通知** — 最多 3 个操作按钮，点击打开回调 URL，轻松实现审批流
-- 📜 **JSC 脚本** — 推送带 `script=` 由 JS 生成内容、操作按钮绑定脚本、`POST /v1/exec` 手动执行；受限 `fetch` + 通知 API，15s 看门狗
-- 📝 **Markdown 渲染** — 通知正文支持 Markdown（行内格式 + 代码块），解析结果带缓存
-- ⏱️ **智能收起** — 信息卡 10 秒自动收起（指针进入取消计时，看过即收）；可操作卡与 Critical 常驻不自动收起，闲置 5 分钟才恢复倒计时；新推送总是立即顶替当前卡片，被顶替的消息留在历史里保持未读
-- ↩️ **删除可撤销** — 历史窗口中单条/整组删除 4 秒内可撤销，连续删除自动合并计数；仅「清空全部」仍需确认
-- 🫳 **触觉反馈** — 进入触发区、点击刘海时触控板轻戳确认，可在设置关闭
-- 🎥 **屏录隐藏** — 屏幕共享、录屏与截图时刘海不入画面，会议演示不泄露消息
-- 🪶 **轻提醒档位** — `display=peek` 让普通消息只在摘要栏停留（时长跟随消息 `timeout` 或全局停留设置），不展开面板，适合低价值高频消息
-- 📂 **历史分组聚合** — 同 `group` 的重复推送顶掉旧条目，未读数自动累计；整组清理走 `clear?group=`
-- 🗂️ **历史信息窗口** — 右键菜单打开独立历史窗口，以列表形式逐条浏览全部消息（同组分别列出）：搜索标题/正文、全部/未读/紧急筛选、逐条已读/删除、点击手风琴展开正文、全部已读/清除历史、删除可撤销且提示不遮挡列表
-- 🖱️ **右键菜单** — 面板右键即可打开/收起、历史信息、静默 1 小时或进入设置；「管理消息」统一提供清除历史与清除全部，面板头部「更多操作」使用相同管理入口
-- ⌨️ **键盘操作** — `⌃⌥N` 全局切换面板（系统级热键，无需辅助功能授权）；`Esc` 收起面板（指针在面板/刘海区域，或面板由点击/悬停打开时生效）
-- 📜 **消息列表** — 正在显示与历史（最多 50 条）同屏连续展示，无分区标题；正文手风琴展开（点哪条开哪条，同时只展开一条）；面板只读，删除/标读/搜索在历史窗口完成
-- ♿ **阅读与辅助功能** — 自动展开卡片可直接进入全部消息；标题支持完整阅读，历史行支持 VoiceOver 展开及命名操作，面板遵循系统「减少动态效果」设置
-- ✅ **已读管理** — 已读 = 用户点开：点击打开面板即读当前消息，展开某行即读该行；超时、悬停、自动弹出都不标读；面板头部一键全部已读，历史窗口可单条切换
-- 🔵 **未读指示** — 摘要 pill 显示紧急度 glyph 与 `×N` 未读徽章；没点开过的消息（含被新推送顶掉的、超时退下的）一律保持未读，历史窗口可手动切换
-- 🎨 **紧急度颜色** — 低/中/高三级紧急度对应不同颜色和图标指示
-- 🔇 **全屏隐藏** — 检测到全屏应用时自动隐藏，避免干扰
-- 🔔 **分级声音** — Low 静默，Normal/Critical 使用不同系统提示音，可在设置中关闭
-- ⚙️ **完整设置** — 行为、显示、通知、声音、快捷键和登录启动配置
+```bash
+cargo build          # 产物 target/debug/gpui-nc
+cargo test           # 运行单元、交互和 mdn 线路测试
+cargo run --bin gpui-nc  # 启动：菜单栏托盘 + 横幅窗口 + 三通道 API
+```
+
+菜单栏显示未读数和静默状态。点铃铛可进入通知中心、待处理、进行中、设置和脚本工作台。横幅支持进度、稍后提醒、分组静音和带选项或批注的审批。移入横幅暂停普通倒计时，发送方的等待期限继续计算。
+
+在通知中心按状态或分组筛选，按 ⌘F 搜索当前范围，按 ⌘J 搜索全部。列表支持多选、置顶、复制原文、修改已读状态和删除。焦点在列表时按回车打开链接，按 ⌘Z 撤销最近一次删除。展开在屏通知时按 Esc 关闭窗口。
 
 ---
 
-## 快速开始
+## 装
 
-### 构建
-
-```bash
-git clone https://github.com/yeheng/mac-desktop-notify.git
-cd mac-desktop-notify
-swift build -c release
-```
-
-### 构建 .app 包
+### 从源码跑
 
 ```bash
-./build_app.sh
+git clone <repo> && cd mac-desktop-notify
+cargo run --bin gpui-nc
 ```
 
-生成的 `build/MacDesktopNotify.app` 可拖入 `/Applications` 目录。
+### 打一个 .app
 
-### 启动
+```bash
+./build_app.sh                 # 用 Cargo.toml 里的版本
+VERSION=1.2.3 ./build_app.sh   # 指定版本
+```
 
-双击 `MacDesktopNotify.app` 或从 Xcode 运行。启动后菜单栏出现铃铛图标。
+产物在 `build/MacDesktopNotify.app`。把它拖进 `/Applications` 即可。
+
+深链 `notch-notify://` 依赖应用包的 Info.plist。默认打包使用 ad-hoc 签名，适合本机测试。正式签名与公证见[发布说明](docs/tasks.md#发布与验证)。
+
+### 命令行 `mdn`
+
+应用包内含命令行。在「设置」点击「安装 mdn」，将 `~/.local/bin` 加入 PATH。源码开发也可以直接运行 `target/debug/mdn`。
+
+```bash
+mdn push --title "构建完成" --body "42 个用例全过" --group ci --tag ci
+mdn ask  --title "部署到生产？" --action "批准#primary" --option "批准:灰度" --wait 120
+mdn wrap --track -- cargo test          # 显示运行状态和结果，同组并发独立
+mdn wrap --only-fail -- make test        # 失败才推通知；退出码照抄 make 的
+mdn silence 30 --group ci                # 只静音这一组 30 分钟
+mdn silence --off                        # 解除全局静默
+mdn status
+mdn watch                                # 订阅事件流，每帧一行 JSON
+```
+
+- 默认走 `127.0.0.1:4770`（`--port` 或 `NC_HTTP_PORT` 可改）；`--unix` 改走 `MacDesktopNotify/api.sock`，`--socket PATH` 指定路径。
+- 动作的小语法：`'标签'`（纯回答，给 `ask` 用）、`'标签#primary'`（带样式）、`'标签=URL'`（打开链接）、`'标签@URL'`（回调）、`'标签!脚本名'`（跑脚本）。`--option '动作标签:选项[=值]'` 给某个动作加下拉项；指向不存在的动作会报错，不会静悄悄丢掉。
+- `--json '<整份推送体>'` 直接提供推送体，`--sensitive` 仍会生效。
+- **退出码**：`0` 成功（`ask` = 用户决定了）、`1` 传输或协议错误、`2` 用法错误；`ask` 另有 `2` 决策没送达、`3` 卡片离屏、`4` 等待超时、`5` 被静默拦下。`wrap` 原样返回被包命令的退出码——通知推不出去也不改它。
+- `wrap` 默认成功失败都推；`--only-fail` 只在失败时推。失败的卡片是 critical，分组默认 `wrap:<命令名>`，每次运行有独立任务 ID。使用 `--track` 可在执行期间显示进度状态，`--only-fail` 优先。
+
+### 设置面板
+
+从菜单栏打开「设置」。侧栏分为「通用」「通知」「横幅与灵动岛」「外观」和「工具」。在「横幅与灵动岛」中打开「使用灵动岛」即可切换显示方式。切换分类时会保留未保存的修改，点击「保存」统一应用。开发时使用 `NC_OPEN_SETTINGS=1` 可直接打开设置。
+
+在设置中按 ⌘F 跨分类搜索，输入“圆角”或“进度”可直接定位控件。「外观」中的「横幅配色」可分别调整浅色和深色的背景、标题、正文与进度色。字号、圆角、左右内边距和不透明度留空时沿用系统默认值。灵动岛保留独立的黑色外观。点击「预览通知」展示 5 秒示例，不写入历史。点击「撤销修改」还原到上次保存的设置。「恢复横幅默认主题」需保存后才会生效。
+
+「发送测试」提供普通、长文、进度、审批和选项五类示例。测试消息会进入真实历史，审批写入本机回执。横幅和灵动岛都会直接显示操作按钮，按钮末尾的省略号表示还需选择或确认。灵动岛有当前通知时，点击时钟图标可打开通知中心。空闲时悬停在屏幕顶部，最多显示三条最近通知，移入条目可预览摘要，点击可定位到对应记录。旧配置中的 `gpui` 值仍可读取，使用 AppKit 显示。旧自绘主题的逐控件样式不再适用。
+
+高级选项如 HTTP、Unix socket、来源策略、快捷键和脚本入口规则保留在 `settings.json` 中。退出应用后编辑，重新启动生效。
+
+设置文件：`~/Library/Application Support/GpuiNc/settings.json`（`NC_SETTINGS_PATH` 可改道）。写入是「临时文件 + rename」原子落盘，权限 `0600`。
+
+### 动作选项与样式
+
+动作可以带一列选项，让用户挑一项，**挑选结果跟着决策一起回传给发送方**。
+
+```json
+{
+  "title": "部署到哪个环境？",
+  "actions": [{
+    "label": "部署",
+    "style": "primary",
+    "callback": "https://example.com/deploy",
+    "options": [{ "label": "预发", "value": "staging" }, { "label": "生产" }]
+  }]
+}
+```
+
+- `value` 缺省与 `label` 相同；label ≤ 24 字、value ≤ 64 字、最多 8 项，坏项只丢自己。
+- **选项只挂在能把结果送回去的动作上**：`callback`、`script`、回执按钮（`notch-notify://ack`）、纯回答（`reply`）。普通网页链接（`url`）没有回传通道，选项会被丢掉。
+- 挑中的那一项送到哪：`callback` 的请求体多一个 `option`；回执文件和 WS 的 `ack` 帧多一个 `option`；脚本钩子的 `input` 多一个 `option`；`/v1/ask` 的应答体多一个 `option`。没挑过就没有这个键——老发送方不受影响。
+- `style` 是按钮的视觉语义：`"primary"` 强调主操作，`"danger"` 警示不能点错的那个（也认 `"destructive"`）；缺省是描边按钮。「允许 / 驳回」这种一对，值得标上。
+- 界面：鼠标移入横幅，动作和选项会直接出现在正文下方。选中后再确认提交。
+- 回调载荷长这样：
+
+  ```json
+  {"label":"部署","notificationID":"<uuid>","decidedAt":1700000000.0,"option":{"label":"生产","value":"prod"}}
+  ```
+
+- 动作同时要批注（`input: 1`）时：先挑一项，批注框打开并把挑中的那项显示在输入框旁边，发送时两者一起回传。
+
+### 决策记录与重试
+
+能把结果送回去的动作（`callback`、`script`、回执按钮、纯回答 `reply`）算一次**决策**。点了哪个、挑了什么、批注写了什么、什么时候点的，都记在这条通知的历史条目里（`resolution`，随 `history.json` 落盘，`/v1/history` 也带出来）。
+
+- **送达后不能再点**：历史里这条通知的决策按钮不再画——再点一次等于把同一次批准重发。同一条上的普通链接不受影响，照常能点。
+- **失败可以重试**：回调没送到（非 2xx、连不上）或脚本钩子抛错时，除了照旧推一张诊断卡，历史里还会记下原因。诊断卡和历史行上都带「重试」，按**原来的动作、选项、批注和决策时刻**再发一次，`decidedAt` 不变——发送方可以按 `(notificationID, decidedAt)` 认出这是同一次决策的重发，而不是又一次批准。重试成功后，指向这次失败的诊断卡一并收掉。
+- 打开网页链接（普通 `url` 动作）不算决策：不记录，点几次都行。
+- 纯回答（`reply`）没有外部出口可失败：点了就算送达，`/v1/ask` 的等待者立刻拿到 `decided`。
 
 ---
 
-## URL Scheme 协议
+## 推送协议
 
-应用注册了 `notch-notify://` URL Scheme，可通过 `open` 命令或任何语言的 HTTP 客户端调用。
+### HTTP
 
-### `notch-notify://push` — 推送通知
+默认监听 `127.0.0.1:4770`（`NC_HTTP=0` 可关）。Unix socket 默认 `~/Library/Application Support/MacDesktopNotify/api.sock`（`NC_SOCKET=0` 可关），两者承载**同一套路由**。
 
-#### 参数
+| 方法 | 路径 | 请求体 | 成功响应 |
+|---|---|---|---|
+| POST | `/v1/push` | 推送 JSON（见下） | `{"outcome":"displayed"\|"withheld","id":"<uuid>"}` |
+| POST | `/v1/ask` | 推送 JSON + 可选 `waitTimeout`（秒） | `{"status":"decided"\|"failed"\|"dismissed"\|"withheld"\|"timeout","id":"<uuid>",…}`（见「同步提问」） |
+| PATCH | `/v1/tasks/{id}` | 任务补丁，可含 `taskState` | `{"ok":true,"updated":true\|false,"taskId":"<uuid>"}` |
+| PATCH | `/v1/live/{group}` | 补丁 JSON（`title` / `body` / `island` / `actions`） | `{"ok":true,"updated":true\|false,"group":"ci"}`（见「原地更新」） |
+| POST | `/v1/clear` | 可选 `{"group":"ci"}` | `{"ok":true}` |
+| POST | `/v1/exec` | `{"script":"ci","input":{…},"timeoutMs":10000}` | `{"ok":true\|false,"result":?,"error":?,"logs":[…]}` |
+| POST | `/v1/silence` | 可选 `{"minutes":60}`；另可带 `group` 只静音一组 | `{"ok":true,"silenced":true,"until":<epoch秒>}`；带组时多一个 `group` |
+| DELETE | `/v1/silence` | — | `{"ok":true,"silenced":false}` |
+| GET | `/v1/history?limit=20` | — | `{"items":[…],"unreadCount":3}` |
+| GET | `/v1/status` | — | `{"unreadCount":3,"historyCount":50,"silenced":false,"pendingCount":0,"groupSilence":[],"listening":{…}}` |
 
-| 参数 | 类型 | 必填 | 默认值 | 说明 |
-|------|------|------|--------|------|
-| `title` | `string` | ✅ | — | 通知标题 |
-| `body` | `string` | ❌ | _(空)_ | 通知正文，最大 5000 字符，支持 Markdown |
-| `urgency` | `string` | ❌ | `"normal"` | 紧急度：`"low"` / `"normal"` / `"critical"` |
-| `timeout` | `number` | ❌ | 设置值（默认 `5` 秒） | 自动收起秒数，范围 1-60；未传时使用「设置 → 通知」中的停留时长 |
-| `group` | `string` | ❌ | _(无)_ | 分组键，最长 64 字符。同组新消息**顶掉**旧消息（含历史与屏上），适合 CI 等重复任务；空白串视为无分组 |
-| `actions` | `string` | ❌ | _(空)_ | 操作按钮，JSON 数组 `[{"label":"允许","url":"http://..."}]`，最多 3 个。`url` 若为 `notch-notify://ack` 则记录回执而非打开浏览器（见下文） |
-| `click` | `string` | ❌ | _(无)_ | 点击通知卡打开的链接，须带 scheme（URL Scheme 入口为 `click`，本地 API 为 `clickUrl`）；非法值丢弃不影响消息。点击后消息标已读并关闭 |
-| `blocks` | `array` | ❌ | _(无)_ | 仅本地 API（HTTP/WS）：结构化正文块数组，JSON 原生免转义；非空时优先于 `body`（见 [docs/api.md](docs/api.md#31-blocks结构化正文)） |
-| `island` | `object` | ❌ | _(无)_ | 仅本地 API（HTTP/WS）：灵动岛状态行 `{"text","progress","icon"}`，驱动刘海 pill / 迷你条 / peek 停留态的紧凑面（见 [docs/api.md](docs/api.md#32-island灵动岛状态行)） |
-| `display` | `string` | ❌ | 设置值 | 展示档位：`"peek"` 轻提醒（只在摘要栏停留，不展开面板）/ `"expand"` 正常展开；未传时由「设置 → 通知 → 普通消息使用轻提醒」决定；critical 恒为展开，忽略此参数 |
+错误形状统一 `{"error":"原因"}`，校验失败额外带 `{"field":"title"}`。状态码：`400` 非法请求、`403` 非本机 Host/Origin、`404` 未知路径、`405` 已知路径错方法、`413` 请求体超限（> 32 KiB）、`431` 请求头超限（> 8 KiB）、`429` 同时等待的提问太多、`503` 通知中心不可用或连接数达上限。
 
-#### 编码与转义（重要）
+- **静默**：`minutes` 缺省 = 60；`≤ 0` = 解除静默；上限 1440 分钟。带 `group` 时同一套规则只作用于这一组，不改全局租约；trim 后为空是 `400`。`DELETE /v1/silence` 仍只解除全局。组租约不进设置文件，进程退出即消失。静默拦下的历史条目带 `withheld: true`。
+- **status** 的 `groupSilence` 是未到期的组租约，`[{group, until}]`，按组名排序。`listening` 除了 `http` / `unixSocket`，还有 `httpPort`、`socketPath`（实际绑上的端口与路径）、`httpError`、`socketError`、`socketNotice`——监听没就位时，启动后还会推一条「本地接口异常」卡片。
+- **exec**：脚本失败也是 `200`，错误在载荷的 `error` 里。`timeoutMs` 缺省 10000，钳制到 100…10000。
+- **history**：`limit` 缺省 20，钳制到 1…50；返回**最新**若干条（后缀）。条目里除了推送字段，还有 `read`、`withheld`、`pinned`（置顶时才有），以及做过决策时的 `resolution`：`{"actionIndex":2,"label":"部署","option":{"label":"生产","value":"prod"},"comment":"走灰度","decidedAt":1700000000.0,"delivery":{"state":"failed","reason":"HTTP 502"}}`。`option` 和 `comment` 没有就不出键；`delivery` 三种状态同一个形状——`{"state":"done"}`、`{"state":"pending"}`，失败的多一个 `reason`。
+- **clear**：无体/空体 = 清全部；有体必须能解析——坏 JSON 报 `400`，**绝不**悄悄清全部。
+- **push 的 outcome** 包括已上屏 `displayed`、仅入历史 `withheld` 和入口丢弃 `dropped`。接收任务时另返回 `taskId`。通知中心没应答时是 `503`，**不会**拿 `withheld` 顶替——那会把「没送出去」说成「送出去了」。
+- 响应一律 `Connection: close`（无 keep-alive）；请求头 ≤ 8 KiB。
 
-URL 的编码规则取决于调用方式，用错了正文会变成乱码或静默丢失：
+### 同步提问
 
-| 调用方式 | 规则 |
-|----------|------|
-| 终端 `open '...'` | **直接写原文，不要 percent-encode**。`open` 会把 `%` 二次编码成 `%25`，已编码的内容会显示为字面 `%XX`。中文、空格、emoji、真实换行（写在引号内）原样传递即可；但 `#`（fragment 起点，会截断其后的所有参数）和 `&`（参数分隔符）**无法**通过此方式传递 |
-| `osascript -e 'open location "..."'` | 与标准 URL 规则一致：**必须 percent-encode**（`%20` / `%0A` / `%23` / `%26`…），解码正确，`#`、`&` 编码后可用；但 AppleScript 源码里的非 ASCII 原文会乱码，不要混用 |
-| HTTP / Unix Socket API | JSON 请求体，无转义问题，是唯一能携带任意正文的通道 |
-
-经验法则：纯文本消息用 `open` 写原文；正文含 `#` / `&`，或 `actions` 的 URL 里带 `&`（如 ack 回执）时，改用 osascript 编码调用或本地 API。
-
-#### 基础示例
+`POST /v1/ask` 把「推一条通知」和「等用户回答」合成一次调用：卡片上屏，连接**阻塞**到用户做出决策、卡片离屏或等待超时，然后一次返回结局。它是给脚本和 CI 用的——`curl` 挂在那儿等批准，比轮询历史干净。
 
 ```bash
-open 'notch-notify://push?title=构建完成&body=项目编译成功&urgency=normal'
+curl -s localhost:4770/v1/ask -d '{
+  "title": "部署到生产？",
+  "urgency": "critical",
+  "actions": [
+    {"label": "批准", "style": "primary", "reply": true, "options": [{"label": "灰度"}, {"label": "全量"}]},
+    {"label": "再等等", "reply": true}
+  ],
+  "waitTimeout": 120
+}'
 ```
 
-#### 使用 Markdown 正文
+- 请求体 = 一份普通推送 JSON，多一个可选 `waitTimeout`（**秒**，缺省 120，钳制到 1…600；不是数字报 `400` 并带 `field: "waitTimeout"`）。
+- 应答恒 `200`，靠 `status` 区分结局：
 
-换行直接写在引号内（`#` 无法经 `open` 传递，标题样式用粗体代替）：
+  | `status` | 含义 | 额外字段 |
+  |---|---|---|
+  | `decided` | 用户选了动作，决策也送达了 | `action`、`label`、`decidedAt`、`delivery`，挑了选项/写了批注时多 `option` / `comment` |
+  | `failed` | 用户选了动作，但回传没送到（回调失败、脚本抛错、回执写盘失败） | 同上，另带 `reason` |
+  | `dismissed` | 卡片离屏，没人做决策 | `reason`：`timeout` / `closed` / `replaced` / `cleared` / `deleted` / `action`（点了普通链接，不是决策） |
+  | `withheld` | 被静默闸门拦下，只进了历史——立刻返回，不等 |
+  | `timeout` | 等的人先超时了，决策还没发生 | — |
+
+- **`reply` 动作**：只有 `label` 的动作一向会被丢掉；加 `"reply": true`（或 `1`）才留下，语义是「把这次选择回传给正在等的人」，没有任何外部出口。`reply` 排在 `script` / `callback` / `url` 之后——同一条动作上写了别的出口，`reply` 不生效。
+- **答复的是结局，不是「用户点过了」**：`callback` / `script` 动作要等投递有结果（成功或失败）才答复，所以等待者可能比用户的手慢几秒。
+- 同时阻塞的提问上限 **16** 条（每条占一个连接线程），超出回 `429`。通知中心没应答时是 `503`——不会编一个 `timeout` 顶替。
+- WebSocket 上有同名操作：`{"op":"ask", …}`，结果帧先回 `{"type":"result","ok":true,"id":"…","pending":true}`，入口丢弃时直接返回 `pending:false,status:"dropped"`。已受理的结局稍后以 `askResult` 帧扇出（形状同上面的应答体，多一个 `type`）。
+
+### 原地更新
+
+`PATCH /v1/live/{group}` 改这一组**最新的一张在屏卡**，不新推一条、不动寿命。进度条、长跑任务的日志尾部、事后才出现的按钮，都该走这里——每 500ms 重推一条只会把屏幕堆满，还把入场动画重播十次。
 
 ```bash
-open 'notch-notify://push?title=部署报告&body=**部署摘要**
-
-- API Server：✅
-- Web App：✅
-- 耗时：2m30s&urgency=normal&timeout=10'
+curl -s -X PATCH localhost:4770/v1/live/ci -d '{"island":{"text":"60%","icon":"rocket","progress":0.6}}'
+# {"ok":true,"updated":true,"group":"ci"}
 ```
 
-需要 `##` 标题或正文含 `#` / `&` 时，改用本地 API（完整规则见 [docs/api.md](docs/api.md)）：
+- 只认四个字段：`title`、`body`、`island`、`actions`。认不出的字段忽略（与推送同款宽容），但一个可更新字段都没有是 `400`——拼错字段名不能静悄悄地什么都不做。
+- **`island` 传 `{}` = 清掉状态行**；传 `null` 是「别动它」。`actions` 走和推送一样的归一化（含严格形状检查）。
+- **寿命不动**：已经跑起来的倒计时不重置，阻塞卡不因为被更新就转成倒计时。
+- `title`、`body`、`island` 和 `actions` 都直接更新当前横幅。
+- 该组没有在屏的卡（已超时、关掉、被顶替）不是错误：回 `200 {"ok":true,"updated":false}`。通知中心没应答是 `503`。
+- 历史里同一条一并改（`history.json` 与 `/v1/history` 看到的是最终状态）；WS 同步发一帧 `{"type":"updated","id":"…","group":"…"}`。
+- WebSocket：`{"op":"update","group":"ci","island":{…}}`，结果帧只说 `ok`。
 
-```bash
-curl http://127.0.0.1:4770/v1/push \
-  -d '{"title":"部署报告","body":"## 部署摘要\n\n- 全部 ✅","timeout":10}'
-```
+### 本机与跨站防御
 
-#### 紧急通知
+两道闸，都在路由之前：
 
-```bash
-open 'notch-notify://push?title=磁盘空间不足&body=剩余空间仅 2GB&urgency=critical&timeout=30'
-```
+- **Host 头**必须点名本机（`127.0.0.1` / `localhost` / `[::1]`）——防 DNS rebinding。缺席 Host = 非浏览器客户端（curl、脚本），放行。
+- **Origin 头**必须指向本机——防跨站请求（CSRF）。浏览器发起的跨站 POST 一定带 Origin，所以「打开一个网页就往你桌面推通知 / 清历史 / 跑脚本」这条路是堵死的；不带 Origin 的命令行客户端放行。本机来源按 host 判，端口不比（浏览器的 Origin 带端口）。
 
-#### 静默通知
+本机 HTTP 默认不要求令牌。可配置 `httpToken` 或 `NC_HTTP_TOKEN`，CLI 也会读取后者。Unix socket 依靠文件权限。详见下方「远程访问」。
 
-```bash
-open 'notch-notify://push?title=任务完成&body=后台任务正常运行&urgency=low'
-```
+### WebSocket
 
-Low 紧急度不播放提示音，适合高频、无需打扰的后台消息。
+`GET /v1/events` 升级为 WebSocket（`Sec-WebSocket-Version` 必须是 `13`）。
 
-#### 轻提醒（display=peek）
+服务端帧：
 
-低价值但需要瞥一眼的消息，可指定 `display=peek`：不展开面板、不抢焦点，只在摘要栏停留。停留时长与普通消息同源——消息自带 `timeout`，未传则用「设置 → 通知」的停留时长（默认 5 秒）。摘要栏本身只显示紧急度 glyph 与未读数（推送带 `island` 时另显示一行状态文本），标题只出现在通知卡与消息中心：
+| 帧 | 形状 |
+|---|---|
+| 握手问候 | `{"type":"hello","unreadCount":3}` |
+| 命令结果 | `{"type":"result","ok":true\|false,"ref":"<原样回传>","result":?,"error":?,"logs":[…]}` |
+| 未读数变化 | `{"type":"unreadCount","count":4}` |
+| 动作回执 | `{"type":"ack","token":"…","label":"…","notificationID":"…","decidedAt":<epoch秒>,"persisted":true}`；挑过下拉选项时多一个 `"option":{"label":"…","value":"…"}` |
+| 已投递 | `{"type":"delivered","id":"<uuid>","outcome":"displayed"\|"withheld"}` |
+| 决策 | `{"type":"decision","id":"<uuid>","action":0,"label":"批准","decidedAt":<epoch秒>,"delivery":{"state":"done"}}`；挑了选项/写了批注时多 `option` / `comment`。决策做出时发一次（`delivery` 是 `pending`），回传有结局再发一次 |
+| 离屏 | `{"type":"dismissed","id":"<uuid>","reason":"timeout"\|"closed"\|"replaced"\|"cleared"\|"deleted"}`；决策离屏不发这帧 |
+| 原地更新 | `{"type":"updated","id":"<uuid>","group":"ci"}` |
+| 静默变化 | `{"type":"silenceChanged","silenced":true,"until":<epoch秒>\|null,"groupSilence":[{"group":"ci","until":<epoch秒>}]}` |
+| 提问结局 | `{"type":"askResult","id":"<uuid>","status":"decided"\|"failed"\|"dismissed"\|"withheld"\|"timeout",…}`（字段同 `/v1/ask` 应答体） |
 
-```bash
-open 'notch-notify://push?title=Lint 通过&display=peek'
-```
+客户端命令帧：`{"op":"push"|"ask"|"update"|"clear"|"silence"|"exec", …}`，字段与对应 HTTP 端点一致（`push` / `ask` 帧支持 `actions` / `tags` / `blocks` 数组）。每条命令一帧结果，用 `ref` 关联；`logs` 字段只在 `exec` 的结果帧里出现。`ask` 的结果帧只说「已上屏」，结局走 `askResult`。
 
-在「设置 → 通知」中开启「普通消息使用轻提醒」后，未指定 `display` 的普通消息默认走 peek 档；发送方仍可用 `display=expand` 逐条要求展开。critical 消息恒为展开，忽略此参数。
+### URL Scheme
 
-#### 可操作通知（审批流）
+`notch-notify://` 由 deep link 接管（**需要 .app 包**，见「装」）：
 
-通过 `actions` 参数给通知添加按钮，点击后用默认浏览器/对应 App 打开回调 URL（支持 http(s) 和自定义 scheme）。对当前消息执行操作后会自动关闭它：
+- `notch-notify://push?title=…&body=…&urgency=critical&timeout=8&group=ci&tags=ci,prod&click=…&script=…&actions=<JSON数组>`
+  `actions` 是一段 JSON 文本（≤ 1000 字符，解析失败按空处理）；`tags` 逗号分隔。
+- `notch-notify://clear` —— 清全部；`notch-notify://clear?group=ci` —— 只清某组。
+- `notch-notify://ack?token=…&label=…&input=1` —— **不是推送入口**，是动作按钮的 URL 形式：点了就写回执文件，不开浏览器。`input=1` 表示该按钮要一行批注。
 
-```bash
-open 'notch-notify://push?title=部署审批&body=版本 v1.2.3 等待发布&urgency=critical&actions=[{"label":"允许","url":"http://localhost:8080/approve"},{"label":"拒绝","url":"http://localhost:8080/deny"}]'
-```
-
-规则：最多 3 个按钮，第一个渲染为主按钮；`label` 最长 24 字符；`url` 必须带 scheme；无效条目会被静默丢弃，不影响通知本身。注意 action 的 `url` 里不能含 `#` / `&`（如 ack 回执 URL 含 `&`，须改用 osascript 或本地 API，见下文动作回执一节）。
-
-不想占用按钮位、只想要「点卡片直达」时，用 `click` 参数（本地 API 为 `clickUrl`）：点击通知卡打开链接、标已读并关闭卡片。卡片头部以 ↗ 图标提示可点；与操作按钮互不冲突，两者可同时使用。
-
-**Python 示例（urlencode 编码后须经 `osascript` 调用——`open` 会把 `%` 二次编码）：**
-
-```python
-import json
-import urllib.parse
-import subprocess
-
-actions = json.dumps([
-    {"label": "允许", "url": "http://localhost:8080/approve"},
-    {"label": "拒绝", "url": "http://localhost:8080/deny"},
-], ensure_ascii=False)
-params = urllib.parse.urlencode({
-    "title": "部署审批",
-    "body": "版本 v1.2.3 等待发布",
-    "urgency": "critical",
-    "actions": actions,
-})
-subprocess.run(["osascript", "-e", f'open location "notch-notify://push?{params}"'])
-```
-
-#### 分组去重
-
-给推送带同一个 `group`，后到的会**顶掉**先到的——历史与屏上一并替换，已读状态不泄漏。适合 CI、文件监视器这类同一任务的重复报告：
-
-```bash
-open 'notch-notify://push?title=构建中&group=ci-build'
-open 'notch-notify://push?title=构建成功&group=ci-build'   # 顶掉上一条，不堆叠
-```
-
-顶替时卡片和历史行会显示 `×N` 累计次数（这是该任务的第 N 次报告）；`clear?group=` 清空该组后从 1 重新计。
-
-#### 动作回执（脚本可读的审批结论）
-
-普通 `actions` 点击后只是打开一个 URL，发起方无从得知结果。把按钮的 `url` 换成 `notch-notify://ack`，点击会**写一个 JSON 文件到磁盘**而不是打开浏览器，脚本随后轮询即可拿到结论：
-
-```bash
-TOKEN="approve-$$"   # 自选，字母数字与 -_ 组成，最长 128
-# ack URL 内含 &，必须整体 percent-encode 后经 osascript 调用（open 会二次编码 %）
-osascript -e "open location \"notch-notify://push?title=%E9%83%A8%E7%BD%B2%E5%AE%A1%E6%89%B9&urgency=critical&actions=%5B%7B%22label%22%3A%22%E5%85%81%E8%AE%B8%22%2C%22url%22%3A%22notch-notify%3A%2F%2Fack%3Ftoken%3D${TOKEN}%26label%3Dapprove%22%7D%5D\""
-
-# 轮询直到文件出现
-while [ ! -f "$HOME/Library/Application Support/MacDesktopNotify/acks/${TOKEN}.json" ]; do
-  sleep 1
-done
-cat "$HOME/Library/Application Support/MacDesktopNotify/acks/${TOKEN}.json"
-# {"token":"approve-123","label":"approve","notificationID":"...","decidedAt":"..."}
-```
-
-回执文件位于 `~/Library/Application Support/MacDesktopNotify/acks/<token>.json`，超过 24 小时自动清理。发起方拿完结果后自行删除该文件即可。
-
-#### 要求审批批注（input=1）
-
-在 ack URL 上加 `&input=1`，按钮点击后会先弹出**一行输入框**，用户填写原因并确认才写入回执——「驳回并说明理由」由此闭环。回执 JSON 会多一个可选的 `comment` 字段（用户留空或未要求批注时无此值，最长 500 字符）：
-
-```bash
-TOKEN="deny-$$"
-osascript -e "open location \"notch-notify://push?title=%E9%83%A8%E7%BD%B2%E5%AE%A1%E6%89%B9&urgency=critical&actions=%5B%7B%22label%22%3A%22%E9%A9%B3%E5%9B%9E%22%2C%22url%22%3A%22notch-notify%3A%2F%2Fack%3Ftoken%3D${TOKEN}%26label%3Ddeny%26input%3D1%22%7D%5D\""
-# 回执示例：{"token":"deny-123","label":"deny","notificationID":"...","decidedAt":"...","comment":"staging 还没回归"}
-```
-
-注意：要求批注的按钮需在展开的输入行中填写并提交（回车或「提交」按钮），必须经过确认。
-
-#### 其他语言调用示例
-
-**Python:**
-```python
-import urllib.parse
-import subprocess
-
-title = "构建完成"
-body = "## 构建摘要\n\n- 状态: ✅\n- 耗时: 2m 30s"
-urgency = "normal"
-timeout = 8
-
-params = urllib.parse.urlencode({
-    "title": title,
-    "body": body,
-    "urgency": urgency,
-    "timeout": timeout
-})
-# urlencode 的结果含 %，必须经 osascript 调用；subprocess 走 open 会把 % 二次编码
-subprocess.run(["osascript", "-e", f'open location "notch-notify://push?{params}"'])
-```
-
-**Node.js:**
-```javascript
-const { exec } = require('child_process');
-
-const params = new URLSearchParams({
-  title: '构建完成',
-  body: '## 摘要\n\n- ✅ 编译成功',
-  urgency: 'normal',
-  timeout: '8'
-});
-
-// 同上：编码后的 URL 经 osascript 传递，不要用 open
-exec(`osascript -e 'open location "notch-notify://push?${params}"'`);
-```
-
-**Swift:**
-```swift
-var components = URLComponents()
-components.scheme = "notch-notify"
-components.host = "push"
-components.queryItems = [
-    URLQueryItem(name: "title", value: "构建完成"),
-    URLQueryItem(name: "body", value: "## 摘要\n\n编译成功"),
-    URLQueryItem(name: "urgency", value: "normal"),
-    URLQueryItem(name: "timeout", value: "8")
-]
-NSWorkspace.shared.open(components.url!)
-```
+`notify.http` 里有成套的调用示例。
 
 ---
 
-### `notch-notify://clear` — 清除通知
+## 推送字段
 
-```bash
-# 清除全部：当前展示与摘要历史
-open 'notch-notify://clear'
+| 字段 | 规则 |
+|---|---|
+| `title` | 必填（除非带 `script`），trim 后 ≤ **200** 字（按字素簇，不切碎 emoji） |
+| `body` | ≤ **5000** 字 |
+| `urgency` | `low` / `normal` / `critical`；关键通知在横幅底部标注「需处理」 |
+| `timeout` | 秒，**1…60**；NaN/Inf 视为未提供 |
+| `group` | trim 后 ≤ **64** 字；空白组永不折叠任何东西 |
+| `tags` | 最多 **8** 个，每个 ≤ **24** 字，大小写不敏感去重 |
+| `actions` | 最多 **3** 个；`label` ≤ **24** 字且非空；可带 `style`（见「动作选项与样式」） |
+| `island` | `{text?, icon?, progress?}`；`progress` 钳到 0…1；全空则整体缺席。横幅只展示状态文字与进度，正文可直接写 emoji。历史视图的 `icon` 认一组语义名（`rocket`、`check`、`error`、`warning`、`clock`、`git`…），认不出的原样当文字显示 |
+| `native` | `true`/`false` 或整数（≠0 算真）；缺省跟随应用设置 |
+| `clickUrl` | `http`/`https`/`mailto`，以及放行的 scheme（见下） |
+| `script` | 脚本名（规则见下）；带 `script` 时 `title` 可缺省（占位标题） |
+| `blocks` | 入口糖：`text` / `code` / `heading`（`level` 1…6）/ `list`（`items`, `ordered`）；脱糖成 Markdown 正文 |
 
-# 只清除某个分组（group 语义与 push 一致），其余历史不动
-open 'notch-notify://clear?group=ci-build'
-```
+**超长截断而非拒绝**；一个动作不合法只丢自己，推送永不因动作失败。
 
----
+**动作的 url / script / callback / focus / reply**：本实现按**优先级**取第一个有效值（script > callback > url > focus > reply），而不是要求严格三选一。callback 只认 `http`/`https`。`url` 按钮只认 `http`/`https`/`mailto`、`notch-notify://ack`，以及**用户在设置里放行的 scheme**（见下）。`focus` 是 bundle id（字母数字与 `.-_`，≤ 128 字），点了把那个应用切到前台——不是决策：不记 `resolution`，没有回传通道，所以选项和批注都会被丢掉。`reply` 要显式写 `"reply": true`（或 `1`）才生效：只有 `label` 的动作照旧丢掉。`callback` 与 `reply` 的批注意图来自 `input` 标志；`url` 按钮的批注意图来自 ack URL 里的 `input=1`。
 
-## 本地 API（HTTP / WebSocket / Unix Socket）
+**放行的 URL scheme**：默认只有 `http` / `https` / `mailto` 与回执按钮能点开——`file://` 点下去等于把本地应用启动起来，通知不该有这份权力。要让 `vscode://`、`slack://` 这类 scheme 能用：`settings.json` 的 `allowedUrlSchemes`，或 `NC_ALLOWED_URL_SCHEMES=vscode,slack`。**`file`、`javascript`、`data`、`vbscript`、`about` 永远放行不了**，写了也会被过滤掉。这份白名单是进程级策略：校验闸与历史解码共用同一份，改了当场生效。
 
-三种对接方式共用同一套路由与校验（`APIRouter`），仅监听本机（127.0.0.1），不对外网开放。在「设置 → 接口」中启用：
-
-| 传输 | 默认 | 地址 |
-|------|------|------|
-| Unix Socket | 开 | `~/Library/Application Support/MacDesktopNotify/api.sock`（权限 0600，退出时删除） |
-| HTTP | 关（设置中开启） | `http://127.0.0.1:4770` |
-| WebSocket | 随 HTTP 一同开启 | `ws://127.0.0.1:4770/v1/events` |
-
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| `POST` | `/v1/push` | 推送通知，同步返回 `outcome` 与 `id`（URL Scheme 做不到） |
-| `POST` | `/v1/clear` | 清除通知；body 缺省或为空 = 清空全部，`{"group":"ci"}` 只清该分组 |
-| `POST` | `/v1/exec` | 手动执行脚本，同步等结果 |
-| `GET` | `/v1/history?limit=20` | 最近历史，默认 20 条、上限 50 条，含已读标记与未读数 |
-| `GET` | `/v1/status` | 未读数、历史条数、静默状态与各监听器状态 |
-
-```bash
-# Unix Socket 默认开启，无需任何设置；JSON 正文，没有 URL 编码问题
-curl --unix-socket "$HOME/Library/Application Support/MacDesktopNotify/api.sock" \
-  http://127.0.0.1/v1/push -d '{"title":"构建完成","body":"全部通过","urgency":"normal","timeout":10}'
-# → {"outcome":"displayed","id":"…"}
-# 个别 curl 版本处理不好带空格的路径：失败就先 ln -sf 到无空格软链（见 docs/api.md §4.7）
-
-# HTTP 需先在「设置 → 接口」开启（默认关闭）
-curl http://127.0.0.1:4770/v1/push \
-  -d '{"title":"构建完成","body":"全部通过","urgency":"normal","timeout":10}'
-# → {"outcome":"displayed","id":"…"}
-```
-
-WebSocket 连上先收 `hello`（带当前未读数），随后实时推送 `ack`（审批回执）与 `unreadCount`（未读数变化）——磁盘轮询可以退役了。同一连接也可直接发 `push` / `clear` / `exec` 命令，`ref` 关联请求与结果。
-
-仅绑定本机地址并不足以挡住浏览器：DNS rebinding 能把恶意域名解析到 127.0.0.1（Host 头是唯一还写着预期主机的东西）。因此每个请求都校验 Host，WebSocket 升级时额外校验 Origin，两者只有本机取值才放行，其余返回 403。
-
-**这不是鉴权，也不打算是**：该服务只服务本机，任何本机进程都能直连它，接口没有 token。HTTP 端口默认关闭，需要时在「设置 → 接口」手动开启；Unix socket 权限 0600，且浏览器无法连接。
-
-📖 **完整指南：[docs/api.md](docs/api.md)** — 全部推送字段（含 `blocks` / `island` / `actions` 的完整规则）、HTTP 状态码表、WebSocket 帧全谱、命令行调用方式与编码陷阱、排错清单。
+**blocks 的类型匹配会 trim 并转小写**（`"Text"`、`" CODE "` 都认）；未知类型丢弃；全部为空则让位给 `body`。
 
 ---
 
-## Markdown 支持
+## 寿命规则
 
-正文支持以下 Markdown 格式：
+一张卡能活多久，是一张表（`src/dwell.rs`）：
 
-| 格式 | 示例 |
-|------|------|
-| 粗体 | `**text**` |
-| 斜体 | `*text*` |
-| 行内代码 | `` `code` `` |
-| 代码块 | ` ```\ncode\n``` ` |
-| 链接 | `[text](url)` |
-| 标题 | `## Heading`（1-6 级，独立槽位渲染） |
-| 列表 | `- item` / `1. item`（独立槽位渲染） |
+| urgency | actions | budget（自退倒计时） | holds（挂起倒计时） | ages out（老化降级） |
+|---|---|---|---|---|
+| `critical` | — | 无（阻塞，永不自退） | 无 | 5 分钟后转 5 分钟倒计时 |
+| 其他 | 有 | `timeout ?? dwell` | 有 | 无 |
+| 其他 | 无 | `timeout ?? dwell` | 无 | 无 |
 
-代码块以独立卡片样式渲染，标题与列表各占一个原生槽位（加粗加大 / bullet 编号行），其余内容作行内 Markdown 渲染。
+`dwell` 缺省 5 秒（设置项 `dwellSeconds`，可调 0.1…60）。`ageOutCriticals` 关时 critical 永不老化。按钮的 hold 在 5 分钟无人理会后释放。
+
+屏上同时可以有很多张卡，但**每帧只排版最新 3 张**（折叠堆本来就只露 3 层）。推送再多也不会把界面拖成幻灯片。
 
 ---
 
 ## 脚本
 
-把 `.js` 文件放进 `~/Library/Application Support/MacDesktopNotify/scripts/`，
-文件名（去扩展名）即引用名（`[A-Za-z0-9_-]`，最长 64）。脚本以
-JavaScriptCore 执行（进程内，权限等同你自己写的 shell 脚本——不要放来路不明的脚本）。
+### 放哪、叫什么
 
-**契约**：脚本体是一个收到 `input` 的函数体，返回值（对象）按触发点解释：
+脚本放在 `~/Library/Application Support/MacDesktopNotify/scripts/<name>.js`。`<name>` 只接受 `[A-Za-z0-9_-]{1,64}`——这条规则同时是路径穿越防线。
 
-| 触发 | 怎么触发 | input | 返回值 |
-|------|---------|-------|--------|
-| 推送时生成 | `push` 带 `script=name`（URL / HTTP / WS 通用；`title` 可省） | 推送字段 | 对象字段覆盖消息（title/body/urgency/timeout/group/actions） |
-| 操作按钮 | action 用 `{"label":"批准","script":"approve","input":1,"args":{...}}` 替代 `url` | `{label, comment?, args?, notification}` | 任意（一般用 `notify.push` 报结果） |
-| 手动执行 | `POST /v1/exec`，body `{"script":"name","input":{...},"timeoutMs":1000}` | 指定对象 | 原样返回：`{"ok":true,"result":…,"logs":[…]}` |
+### 怎么写
 
-**全局 API**：`fetch(url, {method,headers,body})` 同步返回 `{status,ok,body}`（仅
-http/https，超时 10s）；`notify.push({...})`（**拒绝 script 字段**，防递归）、
-`notify.clear([group])`；`console.log` 进执行日志（exec 响应带回）。
+脚本正文被包成 `return function (input) { … }` 调用，因此顶层 `return` 可用。脚本只看得见三个桥和一个入参：
 
-**超时**：推送回填/按钮钩子 15s、exec 默认 10s。超时后放弃等待；正在跑的线程会
-泄漏到进程结束（引擎无法安全中断）——死循环脚本请自己修。
+| 全局 | 说明 |
+|---|---|
+| `console.log(…)` | 日志；最多保留最近 200 行、每行 2000 字符 |
+| `notify.push(fields)` | 推一条新通知，返回 `"displayed"` / `"withheld"` / `"rejected: …"`。**不允许再带 `script`**（防递归），`actions` 只认 `{label, url}` |
+| `notify.clear(group?)` | 清全部或某组 |
+| `notify.update(id, fields)` | 原地改**指定 id** 的那张卡（屏上与历史一起），返回 `"updated"` / `"rejected: …"`。字段规则同 `/v1/live`：`title` / `body` / `island` / `actions`，寿命不动 |
+| `kv.get(key)` / `kv.set(key, value)` / `kv.del(key)` / `kv.keys()` | 键值存储：键 ≤ 128 字、值 ≤ 64 KiB、总数 ≤ 1000。原子落盘在 `MacDesktopNotify/kv.json`（0600）。写入被拒时返回 `{ok:false, error:…}` |
+| `fetch(url, options?)` | **同步**返回响应（10 秒超时，只允许 http/https）。这就是为什么脚本能写 `const r = fetch(...)` |
 
-**完整示例**——CI 状态推送 + 带参数的重跑按钮（两个文件，覆盖回填/按钮/批注全链路）：
+`input` 的字段：`{id, title, body, urgency, timeout?, group?, actions?[]}`。动作钩子的 `input` 是 `{label, comment?, option?, args?, notification}`——`comment` 和 `option` 是用户点按钮时写的那句批注、挑的那一项，没有就不出这两个键。
 
-`~/Library/Application Support/MacDesktopNotify/scripts/ci-status.js`（推送时执行）：
+### 三条触发路径
 
-```js
-const r = fetch("https://ci.example.com/api/runs/42", { method: "GET" })
-const run = JSON.parse(r.body)
-console.log("run state:", run.state)          // 进执行日志（exec 响应带回）
-const failed = run.state === "failed"
-return {
-  title: "CI #" + run.id,
-  body: failed ? "❌ " + run.failedSteps.join("、") : "✅ 全绿",
-  urgency: failed ? "critical" : "normal",
-  group: "ci",                                 // 同组重复推送只留一条
-  actions: [
-    { label: "重跑 staging", script: "ci-retry", args: { env: "staging" } },
-    { label: "重跑 prod",    script: "ci-retry", args: { env: "prod" }, input: 1 }
-  ]                                            // input:1 = 点击先弹批注框
+1. **回填**：推送带 `script` 字段 → 推送先落地（标题是 `⏳ 脚本生成中：<name>`），脚本返回的**对象**里出现的字段覆盖原消息（缺席的键保持原值；唯一例外 `clickUrl`，缺席即清除）。覆盖后的字段全部重新走一遍入口归一化。脚本失败也是回填：正文变成 `⚠️ 脚本失败：…` 并附日志尾部 3 行。
+2. **按钮钩子**：点了 `script` 类动作 → 卡片随点击退役，钩子在后台跑，失败推一条诊断通知。
+3. **手动执行**：`POST /v1/exec` 或 WS `{"op":"exec"}` → 同步等结果。
+4. **定时探针**（`schedules`，见「定时探针」）：到点在后台跑脚本，脚本自己决定推不推。
+5. **入口钩子**（`on_ingress.js`，见「入口规则与钩子」）：每条外部推送先过它。
+
+并发上限 **4**，超出的执行立即失败（`error: "busy"`，不排队）。回填与钩子的预算是 **15 秒**，exec 缺省 10 秒（钳到 100 ms…10 s）。
+
+**引擎是进程内 QuickJS**：超时由中断打断，不起子进程，也不留僵尸线程。
+
+### 脚本工作台
+
+从菜单栏打开「脚本工作台」。可以载入示例、编辑、保存或删除脚本。输入 JSON 后点击「运行已保存脚本」。试跑使用独立 KV 和空通知宿主，仍可联网。只运行可信代码。
+
+---
+
+## 入口规则与钩子
+
+通知从外面进中心之前有**两道闸**：先规则，后钩子。都作用于外部推送（HTTP / WS / `notify.push` / 深链）；通知中心自己产生的卡片（诊断卡、测试卡）不受影响。闸门跑在**投递线程**上——钩子是脚本，可能跑十几秒，不能占着主线程把界面冻住。
+
+### 规则（`settings.json` 的 `ingress.rules`）
+
+```json
+[{
+  "name": "丢掉夜间构建的噪音",
+  "match": { "group": "ci", "tags": ["nightly"], "urgency": "low" },
+  "action": { "action": "drop" }
+}, {
+  "name": "生产告警提到关键",
+  "match": { "bodyContains": "生产" },
+  "action": { "action": "rewrite", "urgency": "critical" }
+}, {
+  "name": "告警都归到 ops 组",
+  "match": { "tags": ["alert"] },
+  "action": { "action": "route", "group": "ops" }
+}]
+```
+
+- **第一条命中的规则说了算**——像防火墙，不像管道：两条规则都改标题时，结果不该取决于谁写在前面。
+- 匹配字段之间是**与**，`tags` 之内是**或**（命中一个就行）。`group` 精确匹配（trim 后比），`titleContains` / `bodyContains` 不区分大小写。
+- 动作三种：`drop`（整条丢掉，**连历史都不进**）、`rewrite`（改 `title` / `body` / `urgency` / `group` / `tags`，缺席的键不动）、`route`（只改分组）。规则改过的字段照常走归一化闸。
+- 被丢掉的推送：`/v1/push` 返回 `{"outcome":"dropped","id":…}`，`/v1/ask` 立刻回 `{"status":"dropped"}`。
+
+### 钩子（`on_ingress.js`）
+
+把 `on_ingress.js` 放进脚本目录就生效（配置里的 `ingress.hook` 是脚本名，默认 `on_ingress`；文件不在就安静跳过，不报错）。脚本拿到推送的字段 `{title, body, urgency, group?, tags?, actions?, clickUrl?, timeout?}`，返回：
+
+- `{"drop": true}` → 丢掉这条推送；
+- 带字段的对象（`title` / `body` / `urgency` / `group` / `tags` / `timeout` / `actions` / `clickUrl` / `island`）→ 改写后再入中心，缺席的键不动；
+- 别的（`null`、字符串…）→ 照旧推送。
+
+钩子写坏了**不会**让通知消失：照旧推送，错误打一行日志。钩子里 `notify.push` 不会递归再进钩子（规则照跑）。
+
+---
+
+## 定时探针
+
+`settings.json` 的 `schedules` 让脚本按计划自动跑——「探针」就是定时去问一句「现在怎么样了」，脚本自己决定推不推通知：
+
+```json
+[{
+  "name": "ci", "script": "ci-status", "everyMinutes": 5, "args": {"repo": "app"},
+  "notifyOnFailure": true
+}, {
+  "name": "日报", "script": "daily-report", "at": "09:30"
+}]
+```
+
+- 两种节奏：`everyMinutes`（钳到 1…1440）与 `at`（每天的 `HH:MM`）。上限 16 条；脚本名不合法或两种节奏都没写的计划不排。
+- 到点在**后台线程**跑脚本（预算 15 秒），成功时安静——通知由脚本自己 `notify.push`。失败推一张诊断卡（`notifyOnFailure: false` 可以关掉），WS 同步发一帧 `{"type":"scheduleRan","name":…,"ok":…}`。
+- 改配置重排计划时，同名的**沿用原来的下次触发时刻**——改设置不该让所有探针立刻重跑一遍。
+
+---
+
+## 升级转发与远程访问
+
+### 升级转发（`escalation`）
+
+critical 的通知挂了太久没人理，就转发到别处（值班、短信网关、另一台机器）：
+
+```json
+{
+  "escalation": {
+    "enabled": true,
+    "afterSeconds": 300,
+    "webhook": "https://ops.example/hook",
+    "token": "secret"
+  }
 }
 ```
 
-`~/Library/Application Support/MacDesktopNotify/scripts/ci-retry.js`（点按钮后执行）：
+- 触发条件：critical 的卡在屏上超过 `afterSeconds`（缺省 300）仍**没有决策**。已经批准 / 驳回过的、非 critical 的、转发过一次的，都不再碰——转出去是提醒，不是骚扰。
+- webhook 收到 `POST` JSON：`{"id","title","body","group","tags","escalatedAt"}`；配了 `token` 就带 `Authorization: Bearer <令牌>`。只认 `http`/`https` 的 webhook。转发失败只记日志，不影响通知中心自己。
 
-```js
-const env = input.args.env                     // 按钮各自的参数原样到达
-const r = fetch("https://ci.example.com/api/runs/42/retry", {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ env: env })
-})
-if (!r.ok) throw new Error("重跑失败：HTTP " + r.status)
-notify.push({
-  title: "✅ 已重跑 " + env,
-  body: "来自「" + input.label + "」" + (input.comment ? "\n批注：" + input.comment : ""),
-  group: "ci"
-})
-return "done"
+### 远程访问（`httpBind` + `httpToken`）
+
+接口默认只听 `127.0.0.1`。要让别的机器推通知进来：
+
+```json
+{ "httpBind": "0.0.0.0", "httpToken": "一长串随机字符串" }
 ```
 
-触发与流转：
-
-```bash
-open "notch-notify://push?script=ci-status"                       # 或
-curl -X POST localhost:4770/v1/push -d '{"script":"ci-status"}'   # 需开 HTTP
-```
-
-消息先以「⏳ 脚本生成中：ci-status」落地 → 脚本完成后原地变成 CI #42（失败则正文写入
-`⚠️ 脚本失败：<原因>` 与日志尾 3 行）→ 点「重跑 staging」直接执行 ci-retry；
-点「重跑 prod」先弹批注框（内容进 `input.comment`）→ 重跑结果由 `notify.push` 报回。
+- **非回环地址必须配令牌**，否则启动时直接拒绝监听——没有鉴权的远程通知接口等于把桌面内容送给整个局域网。
+- 设了令牌后每个请求都要带 `Authorization: Bearer <令牌>`，不对就 `401`。远程模式下 Host / Origin 两道本机闸不再适用（远端请求的 Host 本来就不是本机名）；Unix socket 不受影响（0600 的本机文件，不走令牌）。
+- 令牌可以用环境变量给（不必落盘）：`NC_HTTP_BIND=0.0.0.0 NC_HTTP_TOKEN=…`；`NC_HTTP_TOKEN=`（空）显式清除。
 
 ---
 
-## 数据落盘
+## 情景感知与日常
 
-| 数据 | 位置 | 说明 |
-|------|------|------|
-| 消息历史 | `~/Library/Application Support/MacDesktopNotify/history.json` | 含已读状态，写入防抖合并；删除该文件即清空历史 |
-| 动作回执 | `~/Library/Application Support/MacDesktopNotify/acks/<token>.json` | 24 小时后自动清理 |
+下列选项通过 `settings.json` 配置，部分也可在设置窗口调整。
 
-历史持久化可在「设置 → 通知」关闭；关闭后重启回到空会话，但运行期间一切正常。
+- **定时静默**（`quietHours`）：每天的固定时间段不上屏，只进历史。跨午夜也算（`22:00`–`08:00`）。与手动静默是「或」的关系。钟点写坏了当没开——宁可出声，别把通知吞了。
+- **录屏脱敏**（`privacy.redactWhenCaptured`，默认开）。共享或录制期间，横幅隐藏来源、标题、正文和动作。通过横幅打开通知中心前会提示历史包含原文。
+- **提示音**（`sound`，默认关）：打开后按紧急度放一声系统提示音（`Ping` / `Sosumi` / `Blow`…），某一组想用别的声音写进 `sound.groups`。卡片没上屏（静默拦下）时不出声。
+- **开机自启**（`launchAtLogin`，默认关）：走 `SMAppService`；`cargo run` 的裸二进制没有 bundle，注册不上（静默失败）。启动时只在配置为真时注册，不去注销用户在系统设置里手动开的。
+- **全局热键**（`hotkeys`，默认一个都不注册）：`{"history": "cmd+shift+n", "silence": "cmd+shift+alt+s"}`。走 Carbon 的 `RegisterEventHotKey`——**不需要辅助功能权限**，也不会吞掉别的应用的组合键（被占了就注册失败，只打一行日志）。默认不注册是因为 ⌘⇧N 在很多应用里是「新建窗口」。
+- **托盘状态**：有未读时铃铛点红点，静默时画斜杠，提示里写未读数与静默；菜单里有「全部标为已读」「静音 / 解除」「最近几个分组的静音 / 解除」和「发一条测试通知」。
 
----
-
-## 菜单栏菜单
-
-点击菜单栏铃铛图标可打开菜单（图标随未读状态切换 `bell` / `bell.badge`）：
-
-| 选项 | 说明 |
-|------|------|
-| **打开面板** | 展开消息面板（同 `⌃⌥N`） |
-| **清除消息…** | 清除当前与历史消息（弹出确认） |
-| **静默 1 小时 / 取消静默** | 临时静默：所有消息（含 critical）只进历史，一小时后自动恢复 |
-| **设置…** | 打开设置窗口（通用、外观、通知、接口、关于） |
-| **退出 NotchNotify** | 退出应用 |
+「通用」里可启用横幅跟随鼠标所在屏幕。每叠开始时选屏，保持到这叠结束。
 
 ---
 
-## 交互操作
+## 环境变量
 
-| 操作 | 说明 |
-|------|------|
-| 鼠标靠近刘海 | 延迟 150ms（可调）后展开消息中心（hover 打开，不标读任何消息） |
-| 点击刘海 / `⌃⌥N` / 菜单「打开面板」 | 立即展开完整消息中心（click 打开），当前消息标为已读；历史行需逐条点开 |
-| 推送自动弹开 | 单卡模式：只显示当前一张通知卡 |
-| 新推送到达 | 立即顶替当前卡片上屏（critical 占屏时除外：普通推送存为未读历史）；被顶替的消息留在列表中保持未读，点击即可再看 |
-| 信息卡（无操作按钮、非紧急） | 10s 自动收起；指针进入卡片取消计时，进入后离开立即收起 |
-| 可操作卡（带按钮或紧急） | 不自动收起：操作完成收起；无人理睬 5 分钟后恢复倒计时；也可关闭按钮/Esc/点击外部 |
-| 右键 → 稍后提醒 | 当前消息立即收起（保持未读），30 分钟或 1 小时后自动重新上屏（重现规则与新推送一致，critical 照常占屏）；期间已读、删除或清空则提醒自动作废。一次只有一条提醒在途，新的替换旧的；提醒是进程内定时器，退出 app 即丢弃 |
-| 悬停打开的面板 | 指针完全离开后 260ms 收起（可在设置关闭） |
-| `Esc` | 收起面板——指针在面板/刘海区域，或面板由点击/悬停打开时生效；需辅助功能授权 |
-| 点击面板外 | 收起面板（「鼠标离开时自动收起」关闭时不收起） |
-| 点击历史行 | 就地展开/收起正文与操作按钮（手风琴，开合间保留）；展开即标为已读 |
-| 点击当前通知卡（带 `click`） | 打开发送方链接、标为已读并收起卡片——与操作按钮同一条处理路径 |
-| 面板内管理 | 面板只读：删除/标读/撤销/搜索请用右键「历史信息…」独立历史窗口 |
-| 面板头部 | 「全部已读」「更多操作」菜单、关闭按钮、触感反馈保留 |
-| 刘海 pill | 环境态：紧急度色 glyph + `×N` 未读徽章（N>1）；推送带 `island` 时 glyph（或发送方 icon）旁显示一行状态文本；标题只出现在通知卡与消息中心 |
-| 设置 / 历史信息 / 引导窗口 | `⌘W` 关闭该窗口，`⌘Q` 退出应用。本应用是无主菜单的 accessory，这两个键由窗口自己的本地监视器提供 |
+### 行为开关
 
-**未读语义：** 消息只有两种归宿——未读 或 历史（已读）。没点开就是没点开：超时退下、被新推送顶替、悬停看过、自动弹出，都不会把消息变成历史；只有用户点开（点击打开面板读当前消息、展开某一行、点击消息上的操作按钮）才算历史。历史窗口徽章与之一致：正在显示 / 未读 / 历史。
-
-**首次运行引导：** 首次启动会出现三步引导（发一条测试通知 / 复制接入片段 / 选择安静·平衡·即时档位），可跳过，并可在「设置 → 关于」重新打开。
-
-**推送诊断：** `push` 缺少 `title` 时不再静默丢弃——写 stderr 并在刘海弹出一条「推送格式错误」的普通通知说明原因。
-
-**全局热键：** `⌃⌥N` 默认开启（系统级注册，无需辅助功能授权，任何 App 中可用），可在「设置 → 通知 → 快捷键」关闭。若该组合已被其他应用占用，注册会失败——设置页会就此给出提示，而不是让开关停在一个不生效的 ON 上。
-
-`Esc` 依赖全局键盘监听，**需要辅助功能授权**（「设置 → 通知 → 快捷键」内检测并引导授权），未授权时不生效；它不做系统级注册——否则指针停在面板上时会偷走终端/vim 的 `Esc`。⌘ 系全局快捷键（`⌘,` / `⌘⇧N` / `⌘Delete`）与面板内数字/列表快捷键已移除——它们与 Finder 及多数 App 的自身快捷键冲突，`⌃⌥N` 已覆盖面板切换，列表操作交给鼠标与历史窗口。
-
----
-
-## 系统要求
-
-- macOS 14.0 (Sonoma) 或更高版本
-- Swift 6.0+（使用严格并发检查）
-- Xcode 16.0+（用于构建）
-
-> **注意：** 无物理刘海的 Mac（如 iMac、Mac mini）会自动降级为浮动窗口样式；摘要态以屏幕顶部居中的迷你摘要条呈现（紧急度、状态行——`island` 文本优先——与未读数，`island.progress` 另加一条底边进度细条，可在「设置 → 通用 → 显示器」关闭）。
-
----
-
-## 依赖
-
-| 库 | 说明 |
-|----|------|
-| [DynamicNotchKit](https://github.com/yeheng/DynamicNotchKit) | macOS 灵动岛窗口、摘要态与转场基础。**已本地 vendor**：源码在 `Sources/DynamicNotchKit/`（MIT，随附 `LICENSE`），基线为上游 `cd0b3e5` + pill 圆角调整，本地改动在源码中以 `local patch:` 标出（回退了把 floating 渲染裁成 `Capsule` 的改动）。不再依赖远端包，`Package.resolved` 随之移除 |
-
----
-
-## 设置
-
-设置窗口包含以下分类：
-
-| 分类 | 配置项 |
-|------|--------|
-| **通用** | 悬停展开、鼠标离开收起、空闲隐藏、全屏隐藏、屏幕录制时隐藏、触觉反馈、悬停延迟、显示器（无刘海屏迷你摘要条、所有屏幕显示摘要）、登录启动 |
-| **外观** | 面板宽度/高度上限、内容字号、摘要栏紧急度图标与未读数量 |
-| **接口** | Unix Socket 开关与路径、HTTP / WebSocket 开关与端口（默认 4770，仅绑定 127.0.0.1，回车或「应用」后生效） |
-| **通知** | 提醒档位（安静/平衡/即时）、普通消息轻提醒（`display` 未指定时生效）、保留历史、声音、快捷键（`⌃⌥N` 为系统级热键无需授权；`Esc` 需辅助功能授权，含授权引导）、离开时行为（照常显示 / 静默存入历史 / 仅紧急消息穿透） |
-| **关于** | 版本、系统要求、项目链接、接入示例、重新运行引导 |
-
-**提醒档位**是通知行为的主开关：安静＝到达不展开只亮摘要栏；平衡＝自动展开停留 5 秒；即时＝自动展开停留 10 秒且 critical 不自动降级。刘海偏移微调与校准框属于调试工具，默认隐藏，可用 `defaults write com.yeheng.macdesktopnotify island.debugGeometry -bool true` 后在「设置 → 外观 → 高级」中启用。
-
-面板高度为**上限**语义：面板随内容收缩，短消息不再占用整块面板空间。
-
----
-
-## 自定义灵动岛外观
-
-灵动岛的**外壳**（刘海 pill 两面、展开面板、无刘海迷你条）可以按主题和 JSON 布局定制。在「设置 → 外观」里选主题与布局；文件存在即生效，删文件即回退，无需重启。定制的是外壳，不是消息正文，也不是行为（点击 / URL / 脚本 / 窗口几何留在 Swift）。
-
-📖 **完整指南：[docs/island-appearance.md](docs/island-appearance.md)** — 全部 token 默认值与范围、11 种节点逐键参考、通用修饰键、9 绑定 + 13 谓词、示例布局/主题、上限与诊断、排错清单。下面只留速查。
-
-### 文件位置
-
-```
-~/Library/Application Support/MacDesktopNotify/
-  island.json                 # 旧位置的布局（「自动」时使用）
-  layouts/
-    classic.json              # 自己的布局；同名会覆盖 app 内置的同名预设
-  themes/
-    midnight.json             # 自己的主题；缺失 = 内置默认（等于今天的字面量）
-```
-
-app 内置了一套预设（`layouts/`、`themes/`，随包发布），下拉里带 **「（内置）」** 标记：内置先加载，用户目录下的同名文件叠在上面（自定义赢）。用户目录里没有文件时，内置预设依然可选。
-
-「设置 → 外观」可切换主题/布局、预览 `expanded` 布局、查看解析诊断，并有「打开配置文件夹」。改文件后自动热重载（200ms 去抖）。
-
-### 主题 token
-
-主题是一个 JSON：`{"name":"...","tokens":{...}}`。颜色支持 `#RRGGBB` / `#RRGGBBAA` 或 `{"light":"#...","dark":"#..."}`。未知 token 忽略，缺失取默认，数值 clamp。
-
-| token | 默认 | 说明 |
+| 变量 | 取值 | 作用 |
 |---|---|---|
-| `panelFill` | `#000000` | 面板底色 |
-| `panelBorder` | `#FFFFFF2E` | 面板描边 |
-| `divider` | `#FFFFFF1F` | 分隔线 |
-| `textPrimary` | `#FFFFFFFF` | 主文本 |
-| `textSubtle` | `#FFFFFFA8` | 次级文本 |
-| `textTimestamp` | `#FFFFFF9E` | 时间戳 |
-| `cardFill` / `cardFillHover` | `#FFFFFF17` / `#FFFFFF24` | 当前卡片底 / hover |
-| `historyRowFill` / `historyRowFillHover` | `#FFFFFF12` / `#FFFFFF1F` | 历史行底 / hover |
-| `miniBarFill` | `#000000B8` | 迷你条胶囊底 |
-| `badgeFill` | `#FFFFFF3D` | 未读徽章底 |
-| `accent` / `critical` | `.blue` / `.red` | 普通 / 紧急色 |
-| `panelRadius` / `cardRadius` / `historyRowRadius` | `22` / `12` / `10` | 圆角（0…48） |
-| `paddingPanel` / `paddingCard` | `16` / `12` | 内边距（0…64） |
-| `fontDesign` | `rounded` | 固定枚举 `default\|rounded\|serif\|monospaced` |
-| `fontScale` | `1.0` | 壳层字号乘数（0.8…1.6） |
-| `monoDigits` | `true` | 数字等宽 |
-| `fontFamily` | 无（系统字体） | 外壳比例文本的字体族，如 `"JetBrainsMono Nerd Font"` |
-| `monoFontFamily` | 无（系统等宽） | 等宽文本（代码块）的字体族 |
-| `panelMaterial` | `solid` | `solid\|popover` |
-| `motionScale` | `1.0` | 动效倍率（0…2） |
+| `NC_TOAST_BACKEND` | `appkit` / `island` | 启动时覆盖 `toast.backend` |
+| `NC_SILENCED` | `1`/`0` | `1` = 永久静默：只入历史，永不上屏（不受菜单/API 的定时静默影响） |
+| `NC_AGE_OUT_CRITICALS` | `1`/`0` | `0` = critical 永不老化降级 |
+| `NC_HTTP` | `1`/`0` | `0` = 不监听 TCP |
+| `NC_SOCKET` | `1`/`0` | `0` = 不监听 Unix socket |
+| `NC_HTTP_PORT` | 端口 | TCP 端口，缺省 `4770` |
+| `NC_POSITION` | `topRight`/`topCenter`/`topLeft`/`bottomRight`/`bottomLeft`/`bottomCenter` | 卡片锚点 |
+| `NC_DWELL` | ≥ `0.1` 秒 | 无 `timeout` 时的默认寿命 |
+| `NC_SYSTEM_NOTIFICATION` | `off`/`whenHidden`/`always` | 镜像到系统通知中心的档位 |
+| `NC_ALLOWED_URL_SCHEMES` | 逗号分隔的 scheme | 额外放行可点开的 URL scheme（`file` / `javascript` / `data` 等永远不行） |
+| `NC_HTTP_BIND` | 监听地址 | 缺省 `127.0.0.1`；改成别的地址即远程监听（必须配令牌，见「远程访问」） |
+| `NC_HTTP_TOKEN` | Bearer 令牌 | 每个请求都要带对 `Authorization: Bearer <令牌>`；空串 = 显式清除 |
 
-### 布局文档
+**优先级：默认值 → `settings.json` → `NC_*` 环境变量。** 环境变量压过文件，是为了让 `NC_HTTP=0` / `NC_SOCKET=0` 这类「出事时用环境变量关掉接口」的手柄一直有效——设置面板写出来的文件带着全部字段（包括 `httpEnabled`），文件优先等于第一次改设置就把逃生阀弄失效。
 
-`island.json` 顶层是 `{ "version": 1, "surfaces": { ... } }`。四个 surface 各自独立：`compactLeading`、`compactTrailing`、`expanded`、`miniBar`。某个 surface 缺失或无效时，只有它回退内置视图。
+`NC_SILENCED` 只播种运行时静默，永不持久化。
 
-**节点闭集（11 种）**：
+### 测试缝与调试
 
-| `type` | 键 |
+| 变量 | 作用 |
 |---|---|
-| `vstack` / `hstack` / `zstack` | `spacing`, `alignment`, `children` |
-| `text` | `value`(绑定/字面串), `size`, `weight`, `design`, `tint`, `lineLimit`, `fontFamily`(Nerd Font 图标), `marquee`(超长时走马灯) |
-| `image` | `system`(SF Symbol，可为绑定), `size`, `weight`, `tint` |
-| `dot` | `size`, `fill` |
-| `badge` | `value`(`$unread`), **`format` 必填**（`timesN`=`×N`，`count`=裸数字）, `fill`, `clip` |
-| `progress` | `value`(`$progress`), `height`, `fill`, `track` |
-| `divider` | — |
-| `spacer` | `minLength` |
-| `slot` | `name` ∈ `headerActions` / `messageBody` / `footerActions` |
+| `NC_SETTINGS_PATH` | 改道 `settings.json` |
+| `NC_HISTORY_PATH` | 改道 `history.json` |
+| `NC_SCRIPTS_DIR` | 改道脚本目录 |
+| `NC_ACKS_DIR` | 改道回执目录 |
 
-**通用修饰键**（任意节点；应用顺序固定 `if` → `frame` → `padding` → `background` → `clip` → `opacity` → `a11y`）：
+---
 
+## 落盘路径
+
+| 路径 | 内容 |
+|---|---|
+| `~/Library/Application Support/GpuiNc/settings.json` | 设置 |
+| `~/Library/Application Support/GpuiNc/history.json` | 历史快照（`schemaVersion` / `items` / `readIds`） |
+| `~/Library/Application Support/MacDesktopNotify/scripts/` | 用户脚本 `<name>.js` |
+| `~/Library/Application Support/MacDesktopNotify/acks/` | 动作回执 `<token>.json` |
+| `~/Library/Application Support/MacDesktopNotify/api.sock` | Unix socket |
+
+写入一律「临时文件 + rename」原子落盘，权限 `0600`。历史快照读不动时**归档**而不是覆盖（`history-unreadable-<ts>.json`），绝不把坏档静默写成空历史。
+
+`MacDesktopNotify/` 下的三处（脚本目录、回执目录、socket 路径）是**客户端契约**：别的工具（CI 脚本、编辑器插件）按这几个路径读写，改动会让既有客户端失效。设置与历史在本版自己的目录里，不与别的实现互相覆盖。
+
+### 回执文件格式
+
+`acks/<token>.json`：
+
+```json
+{"token":"approve-123","label":"批准","notificationID":"<uuid>","decidedAt":700000000.0,"comment":"staging 还没回归","option":{"label":"生产","value":"prod"}}
 ```
-frame:      { width, height, minWidth, maxWidth, minHeight, maxHeight, alignment }
-padding:    { top, bottom, leading, trailing, horizontal, vertical }
-background: { fill, radius, clip: "rounded"|"capsule", stroke, strokeWidth }
-a11y:       { label, hidden }
-```
 
-**取值规则**：`$xxx` = 绑定；`@xxx` 或裸名 = 主题 token；`#RRGGBB` / `#RRGGBBAA` = 字面色。没有表达式、插值、运算或拼接。颜色 token 也可写成 `{"light":"#...","dark":"#..."}`。
+`comment` 和 `option` 都是挑过 / 写过才有，没挑过就没有这两个键。
 
-**绑定（9 个，全部预格式化）**：`$status`、`$islandText`、`$panelTitle`、`$panelSubtitle`、`$icon`、`$unread`、`$progress`、`$urgency`、`$latestUnreadTitle`（最新未读标题，收起 pill 的走马灯用它）。
+两个刻意的怪癖，**不要「修」**：
 
-**谓词（13 个，用于 `if`）**：`hasStatus`、`hasIslandText`、`hasCurrent`、`hasUnread`、`manyUnread`、`isCritical`、`showUrgency`、`showHistoryCount`、`showsPillBadge`、`showsMiniBarBadge`、`hasProgress`、`showsCurrentCard`、`showsUnreadTitle`（有未读且无 island 文本）。未知谓词按 **true（可见）** 处理。
+- 键名是 `notificationID`（属性名原样，不是 camelCase）。
+- `decidedAt` 是 **2001 参考纪元秒**（`JSONEncoder` 默认日期编码），不是 Unix 秒。WS 的 ack 帧里 `decidedAt` 才是 Unix 秒——这个不对称同样是契约。
 
-**原生内容槽**：`messageBody` 是消息卡片/历史列表（含滚动与内边距），`headerActions` 是面板头部按钮，`footerActions` 是「查看全部消息」。这些内容、Markdown 正文、点击/URL/脚本都留在 Swift，JSON 只决定盒子怎么摆。
+`token` 只接受 `[A-Za-z0-9_-]{1,128}`；`comment` 上限 500 字符。
 
-### 内置预设与覆盖
+---
 
-`layouts/`、`themes/` 里的预设已**随 app 打包**，下拉菜单直接可用，带「（内置）」标记（如 `classic（内置）`、`github-dark（内置）`）：
-
-- 主题：`midnight`、`solar`、`github-dark`、`nerd-font`
-- 布局：`classic`（等于 Swift 内置壳布局）、`progress`、`github`、`nerd`
-
-**加载顺序：内置先，用户目录后。** 把同名文件放进配置目录就会覆盖内置版本（用户赢）；删掉它又回到内置，而不是直接回默认。
-
-> **打包注意**：内置预设来自 SPM 生成的 `MacDesktopNotify_MacDesktopNotify.bundle`。`build_app.sh` 会把它复制进 `Contents/Resources`，找不到就**中止构建**（手工打包漏了它是发版事故）。即使真的漏了，app 也能启动，只是下拉里没有内置预设 —— `BuiltinConfigs` 刻意不用会 `fatalError` 的 `Bundle.module`。
+## 开发
 
 ```bash
-CFG=~/Library/Application\ Support/MacDesktopNotify
-mkdir -p "$CFG/themes" "$CFG/layouts"
-cp Sources/MacDesktopNotify/Builtin/themes/*.json "$CFG/themes/"   # 想改哪个就先拷出来覆盖（只选用、不改，下拉里直接选即可）
-cp Sources/MacDesktopNotify/Builtin/layouts/*.json "$CFG/layouts/"
-# 然后在「设置 → 外观」里选主题和布局
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
 
-### 回退与边界
+CI（`.github/workflows/ci.yml`）跑的就是这三道闸；`v*` tag 上再打一个 `.app` 包发到 Release。
 
-- **逐 surface 回退**：某个 surface 解析失败、根节点被丢空、或文件里没写它 → 只回退该面，其余不受影响，绝不出现空白岛。
-- **宽容解码**：未知 `type` 丢该子树、未知键忽略、字段类型错丢该字段、`version` 未知整体回退；上限为文件 ≤ 64KB、深度 ≤ 12、每 surface 节点 ≤ 256、单字符串 ≤ 256、frame 数值 ≤ 4000。
-- **诊断带节点路径**（如 `surfaces.expanded.children[2].background.fill: 颜色解析失败`），显示在「设置 → 外观」。
-- **收起路径永远在 Swift**：`Esc`、`⌃⌥N`、右键菜单与 DSL 无关，自定义布局无法移除它们；删文件立即回退。
+在 Mac 桌面上可分别重放同一组通知。脚本使用临时设置、历史和独立端口。渲染事件数不能换算为帧率。
 
-**不做**：表达式/条件组合、循环或列表模板、在 JSON 里定义按钮或点击行为、描述消息正文、窗口宽高与刘海几何、每节点动画、多主题继承 / `$ref` / 跨文件 include、per-surface 主题（主题全局，布局 per-surface）。
+```sh
+./build_app.sh
+NC_TOAST_BACKEND=appkit MDN_REPLAY=1 python3 tools/smoke-bundle.py
+NC_TOAST_BACKEND=island MDN_REPLAY=1 python3 tools/smoke-bundle.py
+clang -fobjc-arc -framework AppKit -framework QuartzCore tools/test-appkit-toast.m -o /tmp/mdn-panel-test
+/tmp/mdn-panel-test
+clang -fobjc-arc -framework AppKit -framework QuartzCore -framework ServiceManagement -framework UserNotifications tools/test-native.m -o /tmp/mdn-native-test
+/tmp/mdn-native-test
+```
+
+### 结构
+
+| 文件 | 职责 |
+|---|---|
+| `src/app.rs` | 启动业务线程、监听器和 AppKit 事件循环 |
+| `src/center.rs` | 通知、审批期限、静默、历史、脚本调度和回执 |
+| `src/native.rs` | NativeUi、展示命令和交互事件 |
+| `native/macos/App.m` | 菜单栏、通知面板、原生窗口和系统集成 |
+| `src/appkit_toast.m` | NSPanel、灵动岛和动画 |
+| `src/api.rs`、`src/bin/mdn.rs` | 三通道 API 和命令行 |
+| `src/center_tests.rs`、`tools/test-native.m` | 无窗口业务测试和 AppKit 交互测试 |
 
 ---
 
-## 项目结构
+## 已知边界
 
-```
-Sources/DynamicNotchKit/                  # 本地 vendor 的 DynamicNotchKit（MIT）
-├── DynamicNotch/                         # DynamicNotch 主体、样式、状态、转场配置、hover 行为
-├── DynamicNotchInfo/                     # 预设信息卡样式（应用未使用，随库保留）
-├── Utility/                              # NSScreen 刘海测量、panel、环境值、材质视图
-└── Views/                                # NotchView / NotchlessView / NotchShape 等渲染
-
-Sources/MacDesktopNotify/
-├── main.swift                          # 入口
-├── AppDelegate.swift                   # 应用代理，URL Scheme 处理，菜单栏，快捷键，提示音
-├── AppSettings.swift                    # 类型化设置与持久化（@Observable）
-├── IslandDisplayState.swift             # 两态展示状态（NotchDisplayState + OpenReason，打开意图随状态流转）
-├── IslandGeometry.swift                 # 刘海区域计算、触发区、屏幕标识
-├── Island/                              # 自定义外观：主题 token + JSON-DSL 布局
-│   ├── IslandTokens.swift               # token 闭集 + 默认值（= 今天的字面量）
-│   ├── IslandThemeStore.swift           # themes/ 目录、当前主题、热重载
-│   ├── IslandNode.swift                 # 11 种节点 + 修饰键（纯值类型）
-│   ├── IslandLayoutParser.swift         # 宽容 JSON walker + 上限 + 路径诊断
-│   ├── IslandLayoutStore.swift          # island.json 加载与热重载
-│   ├── IslandBindings.swift             # 9 个绑定 + 13 个谓词
-│   ├── IslandNodeView.swift             # 递归渲染器（具体类型，无 AnyView）
-│   ├── IslandSurfaceView.swift          # surface 入口 + 原生 slot
-│   └── BuiltinConfigs.swift             # app bundle 里的内置 layouts/themes 定位
-├── Builtin/                             # 随包发布的内置预设（预设源文件在此）
-│   ├── layouts/                         # classic / progress / github / nerd
-│   └── themes/                          # midnight / solar / github-dark / nerd-font
-├── IslandHaptics.swift                  # 触控板触觉反馈（触发区进入、点击、手势确认）
-├── NotificationManager.swift            # 当前消息、历史、未读、dwell 状态机、静默闸门（@MainActor）
-├── NotificationLog.swift                # 消息历史与已读集合（50 条上限、分组整组移除、撤销恢复）
-├── DelayedEvents.swift                  # 延迟事件簿记（hover 展开、手动收起等定时器，可单独/整体取消）
-├── NotchNotification.swift              # 通知数据模型（标题/正文/紧急度/超时/分组/操作按钮）
-├── NotificationActionHandler.swift      # 操作按钮点击处理（URL 回调 / ack 回执与批注输入 / 稍后处理降级）
-├── NotificationHistoryStore.swift       # 历史持久化（原子写 + schemaVersion）
-├── NotificationAckStore.swift          # 动作回执（token 校验 + 落盘 + 过期清理）
-├── ScriptStore.swift                   # 脚本目录解析与名字校验（防路径穿越）、按名读源码
-├── ScriptRunner.swift                  # ScriptValue/ScriptEngine（JSC 线程+VM+看门狗）与编排 facade（并发闸、回填、钩子）
-├── PresenceMonitor.swift                # 锁屏/屏保/睡眠感知（AwaySource 集合）
-├── NotchPresenter.swift                 # DynamicNotchKit 桥接、全屏探测缓存、指针监控
-├── PerScreenInstances.swift            # 每显示器一个 notch 实例的簿记
-├── MiniSummaryBar.swift                 # 无刘海屏的迷你摘要条（每屏一个常驻 NSPanel）
-├── URLNotificationParser.swift          # URL Scheme 参数解析（push/clear/ack，含长度限制）
-├── PushValidator.swift                 # 推送字段校验（长度/紧急度/分组/动作按钮截断），各入口共用
-├── APIRouter.swift                     # 四个端点与 WS 命令的路由（纯逻辑，返回 JSON）
-├── HTTPCodec.swift                     # HTTP 报文解析与响应编码
-├── HTTPServer.swift                    # NWListener 监听（127.0.0.1 TCP / Unix socket）与升级回调
-├── WSCodec.swift                       # WebSocket 帧编解码（握手、分片、close）
-├── WSSession.swift                     # 单个 WS 连接的帧循环（ping/close/命令分发）
-├── WSEventHub.swift                    # WS 会话登记与事件广播（hello/ack/unreadCount）
-├── APIListenerService.swift            # 两个监听器的生命周期（默认 socket 开、HTTP 关）
-├── SystemHotkey.swift                  # 系统热键（Carbon 注册，无需辅助功能授权）：⌃⌥N 常驻
-├── MarkdownNotificationView.swift       # 展开视图、摘要视图、消息列表、操作按钮
-├── HistoryWindowController.swift       # 历史信息窗口（列表浏览、逐条已读/删除、手风琴展开）
-├── MarkdownCache.swift                  # Markdown 解析缓存（NSCache）
-├── MarkdownRenderer.swift              # Markdown 解析器（正文/代码块分离）
-├── OnboardingView.swift                # 首次运行引导（试一试/接入/选档位）
-├── OnboardingWindowController.swift    # 引导窗口生命周期
-├── SettingsView.swift                   # 设置页面（NavigationSplitView，5 分类）
-└── SettingsWindowController.swift       # 设置窗口生命周期
-```
-
----
-
-## 许可证
-
-MIT License
+- **本机接口默认开放**。按需设置令牌、关闭 HTTP 或将 `ingress.allowScriptRequests` 设为 `false`。
+- **`/v1/ask` 占一条连接线程**：提问期间那条连接不干别的，同时最多 16 条（超出 `429`）。等待者由 actor 的寿命时钟叫醒，时钟步长 250ms——超时报答最多晚一步。
+- **深链要 .app 包**：`cargo run` 出来的二进制收不到 `notch-notify://`。
+- **入口钩子拖慢所有推送**：`on_ingress.js` 跑在投递线程上，跑多久推送就等多久（预算 15 秒）。只放轻逻辑；重的轮询请用定时探针。
+- **定时探针最多 16 条**：每条到点占一个脚本并发名额（上限 4），探针太密会互相挤掉（`busy`）。
+- **全局热键的 FFI 没跑过**：解析与 id→动作的映射有单测，Carbon 的注册与回调只验证到「编译 + 链接」。真机上第一次用之前，建议先用 `cmd+shift+alt+s` 这类不常用的组合试一下。
+- **多屏跟随**默认关闭，混合缩放和热插拔仍需多台显示器验收。
+- **单实例靠共享 socket**：启动前探测 `MacDesktopNotify/api.sock`，被占了（另一个实例）就退出。`NC_SOCKET=0` 时没有这道保护——两个实例会抢同一个 TCP 端口。
+- 横幅栈只排版最前面的通知内容，最多再画两层边缘。
+- 顶部横幅窗口在排版前估算文字行数和动作行数。估算偏大时会多留一点透明空间。
