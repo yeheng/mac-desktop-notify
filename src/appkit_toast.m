@@ -220,7 +220,7 @@ static CGFloat mdn_luminance(NSColor *color) {
 @property(nonatomic, strong) NSScreen *target;
 @property(nonatomic) BOOL follow;
 @property(nonatomic) BOOL island, reduce, canCompact, settled, compact, collapsing;
-@property(nonatomic) CGFloat notchWidth, barHeight;
+@property(nonatomic) CGFloat notchWidth, barHeight, islandRadius;
 @property(nonatomic, strong) NSTextField *source;
 @end
 
@@ -250,6 +250,7 @@ static CGFloat mdn_luminance(NSColor *color) {
     self = [super initWithFrame:frame];
     if (!self) return nil;
     _island = island;
+    _islandRadius = 32;
     self.wantsLayer = YES;
     NSView *material;
     if (island) {
@@ -372,7 +373,7 @@ static CGFloat mdn_luminance(NSColor *color) {
 - (void)checkTrigger:(NSPoint)point {
     if (!_callback) return;
     BOOL visible = self.window.visible && !self.window.ignoresMouseEvents;
-    if (visible && !_overTrigger) return;
+    if (visible && !_overTrigger && !_latest) return;
     BOOL inside = NO;
     for (NSScreen *screen in NSScreen.screens) {
         NSRect frame = screen.frame;
@@ -387,6 +388,9 @@ static CGFloat mdn_luminance(NSColor *color) {
         _wakeTimer = nil;
         // A wide trigger can open the panel before the pointer enters its bounds.
         if (visible && _page && !NSPointInRect(point, self.window.frame)) [self scheduleLeave];
+    } else if (visible) {
+        // Keep the trigger latched across a click until the pointer leaves it.
+        return;
     } else if (_triggerDelay > 0) {
         _wakeTimer = [NSTimer scheduledTimerWithTimeInterval:_triggerDelay target:self
             selector:@selector(wake:) userInfo:nil repeats:NO];
@@ -589,10 +593,10 @@ static CGFloat mdn_luminance(NSColor *color) {
 // Both states use the same four curves so Core Animation can interpolate the camera shoulders.
 - (CGPathRef)islandPath:(NSSize)size CF_RETURNS_RETAINED {
     CGFloat top = NSHeight(self.bounds), bottom = top - size.height;
-    CGFloat shoulder = _notchWidth ? MIN(18, size.height * 0.18) : 0;
+    CGFloat shoulder = _notchWidth ? MIN(MIN(18, _islandRadius), size.height * 0.18) : 0;
     CGFloat left = (NSWidth(self.bounds) - size.width) / 2 + shoulder;
     CGFloat right = NSWidth(self.bounds) - left;
-    CGFloat r = MIN(32, size.height / 2);
+    CGFloat r = MIN(_islandRadius, size.height / 2);
     CGMutablePathRef path = CGPathCreateMutable();
     CGPathMoveToPoint(path, NULL, left - shoulder, top);
     CGPathAddCurveToPoint(path, NULL, left - shoulder * .4, top, left, top - shoulder * .4, left, top - shoulder);
@@ -642,6 +646,13 @@ static CGFloat mdn_luminance(NSColor *color) {
     ink.fillMode = kCAFillModeBoth;
     ink.removedOnCompletion = opening;
     [_surface.layer addAnimation:ink forKey:@"ink"];
+}
+
+- (void)setIslandRadius:(CGFloat)radius {
+    if (!_island || _islandRadius == radius) return;
+    _islandRadius = radius;
+    if (_target && !_collapsing)
+        [self morphFrom:NSZeroSize to:self.bounds.size duration:0];
 }
 
 - (void)stopMorph {
@@ -1100,7 +1111,6 @@ static CGFloat mdn_luminance(NSColor *color) {
         [panel makeKeyWindow];
         [panel makeFirstResponder:_comment];
     }
-    if (!_callback) [self performSelector:@selector(hide) withObject:nil afterDelay:5];
 }
 @end
 

@@ -779,12 +779,14 @@ fn native_theme_edits_keep_other_profiles_and_accept_older_clients() {
             "type":"configure","island":false,"dwell":5,"login":false,"follow":false,
             "focus":"daily","position":"topRight","theme":"dark","sound":true,
             "redact":true,"mirror":"off","quiet":{"enabled":false,"start":"22:00","end":"08:00"},
-            "width":400,"margin":12,"lines":3,"trigger":[240,28,250],
+            "width":400,"margin":12,"lines":3,"islandRadius":0,"trigger":[240,28,250],
             "profile":{"fontSize":99,"dark":[null,null,null,"#FF0000"]}
         });
         cx.event(center, serde_json::from_value(event.clone()).unwrap());
         event.as_object_mut().unwrap().remove("profile");
+        event.as_object_mut().unwrap().remove("islandRadius");
         cx.event(center, serde_json::from_value(event.clone()).unwrap());
+        assert_eq!(center.config.toast.island_radius, 0);
         let profiles = &center.config.toast.profiles;
         assert_eq!(profiles[0].font_size, Some(32.));
         assert_eq!(profiles[0].dark[3].as_deref(), Some("#FF0000"));

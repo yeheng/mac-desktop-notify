@@ -186,7 +186,7 @@ impl ToastBackend {
         match self {
             Self::Gpui => (356., 16.),
             Self::AppKit => (343., 17.),
-            Self::Island => (448., 8.),
+            Self::Island => (540., 8.),
         }
     }
 }
@@ -209,6 +209,7 @@ pub struct ToastSettings {
     pub shadow_pad: f32,
     /// 横幅正文最多几行。
     pub body_max_lines: usize,
+    pub island_radius: u32,
     pub island_trigger_width: u32,
     pub island_trigger_height: u32,
     pub island_trigger_delay_ms: u32,
@@ -225,6 +226,7 @@ impl Default for ToastSettings {
             corner_inset: 12.0,
             shadow_pad: 16.0,
             body_max_lines: 2,
+            island_radius: 32,
             island_trigger_width: 240,
             island_trigger_height: 28,
             island_trigger_delay_ms: 250,
@@ -893,6 +895,7 @@ impl Config {
             }
         }
         toast.body_max_lines = toast.body_max_lines.clamp(1, 20);
+        toast.island_radius = toast.island_radius.min(48);
         toast.island_trigger_width = toast.island_trigger_width.clamp(40, 600);
         toast.island_trigger_height = toast.island_trigger_height.clamp(4, 80);
         toast.island_trigger_delay_ms = toast.island_trigger_delay_ms.min(1500);
@@ -1241,6 +1244,8 @@ mod tests {
             (k == "NC_TOAST_BACKEND").then(|| "appkit".into())
         });
         assert_eq!((native.toast.width, native.toast.margin), (343., 17.));
+        native.toast.select_backend(ToastBackend::Island);
+        assert_eq!((native.toast.width, native.toast.margin), (540., 8.));
         native.toast.select_backend(ToastBackend::Gpui);
         assert_eq!(native.toast.width, 356.);
         native.toast.width = 411.;
@@ -1275,15 +1280,17 @@ mod tests {
     #[test]
     fn island_trigger_settings_are_bounded_and_backward_compatible() {
         let old: ToastSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.island_radius, 32);
         assert_eq!(old.island_trigger_width, 240);
         assert_eq!(old.island_trigger_height, 28);
         assert_eq!(old.island_trigger_delay_ms, 250);
         let config = serde_json::from_str::<Config>(
             r#"{"toast":{
-            "islandTriggerWidth":10,"islandTriggerHeight":200,"islandTriggerDelayMs":3000}}"#,
+            "islandRadius":72,"islandTriggerWidth":10,"islandTriggerHeight":200,"islandTriggerDelayMs":3000}}"#,
         )
         .unwrap()
         .sanitize();
+        assert_eq!(config.toast.island_radius, 48);
         assert_eq!(config.toast.island_trigger_width, 40);
         assert_eq!(config.toast.island_trigger_height, 80);
         assert_eq!(config.toast.island_trigger_delay_ms, 1500);

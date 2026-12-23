@@ -59,7 +59,7 @@ static void trace(const char *event) {
                               NSWindowDelegate, NSSearchFieldDelegate, UNUserNotificationCenterDelegate>
 @property const void *context;
 @property MDNPost post;
-@property void *panel, *previewPanel;
+@property void *panel;
 @property(strong) NSSearchField *settingsSearch;
 @property(strong) NSView *form;
 @property(strong) NSTableView *sidebar;
@@ -82,6 +82,8 @@ static void trace(const char *event) {
 @property(strong) NSPopUpButton *filter, *focus, *scripts, *groups;
 @property(strong) NSTextView *detail, *editor;
 @property(strong) NSTextField *dwell, *scriptName, *input;
+@property(strong) NSSlider *islandRadius;
+@property(strong) NSTextField *radiusValue;
 @property(strong) NSSwitch *useIsland, *follow, *login;
 @property(strong) NSButton *remind, *muteButton;
 @property(strong) NSStackView *actions;
@@ -307,8 +309,6 @@ static void clicked(const void *, int, const void *, size_t);
         _liveCount = [d[@"count"] integerValue];
         NSDictionary *next = _live.firstObject;
         BOOL changed = ![_front[@"id"] isEqual:next[@"id"]];
-        if (changed && next)
-            [self endPreview];
         if (changed && (_front || next)) {
             _latest = NO;
             self.recent = nil;
@@ -535,7 +535,10 @@ static void clicked(const void *, int, const void *, size_t);
         self.recent = nil;
         _latest = _hover = NO;
         [self pause];
-        [self render:NO];
+        if (tag == MDNClose)
+            mdn_panel_hide(_panel, YES);
+        else
+            [self render:NO];
         return;
     }
     if (!i)
@@ -670,7 +673,7 @@ static void clicked(const void *, int, const void *, size_t);
 }
 - (void)windowWillClose:(NSNotification *)n {
     if (n.object == _settingsWindow) {
-        [self endPreview];
+        [self restoreIslandRadius];
         for (NSColorWell *well in _wells)
             [well deactivate];
     }
@@ -1016,17 +1019,18 @@ static void clicked(const void *, int, const void *, size_t);
     return menu;
 }
 - (NSArray *)settingsPages {
-    return @[ @"通用", @"通知", @"横幅与灵动岛", @"外观", @"工具" ];
+    return @[ @"通用", @"通知", @"布局", @"灵动岛", @"外观", @"工具" ];
 }
 - (NSView *)sidebarCell:(NSInteger)index {
     NSString *name = self.settingsPages[index];
     NSString *symbol = @[
-        @"gearshape.fill", @"bell.fill", @"rectangle.stack.fill", @"paintbrush.fill",
+        @"gearshape.fill", @"bell.fill", @"rectangle.stack.fill", @"capsule.fill",
+        @"paintbrush.fill",
         @"wrench.and.screwdriver.fill"
     ][index];
     NSColor *color = @[
-        NSColor.systemGrayColor, NSColor.systemRedColor, NSColor.systemBlueColor, NSColor.systemIndigoColor,
-        NSColor.systemOrangeColor
+        NSColor.systemGrayColor, NSColor.systemRedColor, NSColor.systemBlueColor, NSColor.systemTealColor,
+        NSColor.systemIndigoColor, NSColor.systemOrangeColor
     ][index];
     NSTableCellView *cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, 166, 32)];
     NSView *badge = [[NSView alloc] initWithFrame:NSMakeRect(2, 5, 22, 22)];
@@ -1089,11 +1093,19 @@ static void clicked(const void *, int, const void *, size_t);
         } else if ([c isKindOfClass:NSSegmentedControl.class]) {
             for (NSInteger i = 0; i < _theme.segmentCount; i++)
                 keywords = [keywords stringByAppendingString:[_theme labelForSegment:i]];
+        } else if ([c isKindOfClass:NSSlider.class]) {
+            size.width = 160;
+            [c setAccessibilityLabel:title];
         } else if ([c isKindOfClass:NSColorWell.class]) {
             size = NSMakeSize(46, 25);
             keywords = [keywords stringByAppendingString:c.toolTip];
         } else if ([c isKindOfClass:NSTextField.class]) {
-            size = NSMakeSize(86, 24);
+            if (((NSTextField *)c).editable) {
+                size = NSMakeSize(86, 24);
+                keywords = [keywords stringByAppendingString:c.accessibilityLabel];
+            } else if (c == _radiusValue) {
+                size.width = 48;
+            }
             ((NSTextField *)c).alignment = NSTextAlignmentRight;
         } else if ([c isKindOfClass:NSButton.class]) {
             keywords = [keywords stringByAppendingString:((NSButton *)c).title];
@@ -1110,7 +1122,7 @@ static void clicked(const void *, int, const void *, size_t);
     label.frame = NSMakeRect(14, note ? 30 : 12, MAX(0, x - 14), 20);
     if (note) {
         NSTextField *subtitle = [NSTextField labelWithString:note];
-        subtitle.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+        subtitle.font = [NSFont systemFontOfSize:12];
         subtitle.textColor = NSColor.secondaryLabelColor;
         subtitle.frame = NSMakeRect(14, 10, MAX(0, x - 14), 18);
         subtitle.autoresizingMask = NSViewWidthSizable;
@@ -1135,7 +1147,7 @@ static void clicked(const void *, int, const void *, size_t);
         [_sidebar selectRowIndexes:[NSIndexSet indexSetWithIndex:_page] byExtendingSelection:NO];
         return;
     }
-    _pageTitle.stringValue = query.length ? @"搜索结果" : self.settingsPages[_page];
+    NSUInteger matches = 0;
     CGFloat y = 10;
     for (MDNSettingsGroup *box in _sections) {
         NSString *category = self.settingsPages[box.page];
@@ -1145,8 +1157,10 @@ static void clicked(const void *, int, const void *, size_t);
         for (NSView *row in box.contentView.subviews) {
             row.hidden =
                 !all && !(query.length && [row.identifier localizedCaseInsensitiveContainsString:query]);
-            if (!row.hidden)
+            if (!row.hidden) {
                 height += NSHeight(row.frame);
+                matches++;
+            }
         }
         box.hidden = box.heading.hidden = !height;
         if (!height)
@@ -1163,7 +1177,9 @@ static void clicked(const void *, int, const void *, size_t);
         }
         y += NSHeight(box.frame) + 20;
     }
-    _empty.hidden = y > 10;
+    _pageTitle.stringValue = query.length ? [NSString stringWithFormat:@"搜索结果（%lu）", (unsigned long)matches]
+                                          : self.settingsPages[_page];
+    _empty.hidden = matches > 0;
     [_form setFrameSize:NSMakeSize(NSWidth(_form.bounds), y)];
     [_form scrollPoint:NSZeroPoint];
 }
@@ -1178,12 +1194,13 @@ static void clicked(const void *, int, const void *, size_t);
         side.material = NSVisualEffectMaterialSidebar;
         side.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         [self place:side in:w frame:NSMakeRect(0, 0, 204, 610) mask:NSViewHeightSizable];
-        self.settingsSearch = [[NSSearchField alloc] initWithFrame:NSMakeRect(14, 536, 176, 26)];
+        self.settingsSearch = [[NSSearchField alloc] initWithFrame:NSMakeRect(14, 530, 176, 28)];
         _settingsSearch.placeholderString = @"搜索设置";
+        [_settingsSearch setAccessibilityLabel:@"搜索设置"];
         _settingsSearch.delegate = self;
         _settingsSearch.autoresizingMask = NSViewMinYMargin;
         [side addSubview:_settingsSearch];
-        NSScrollView *list = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 204, 524)];
+        NSScrollView *list = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 204, 516)];
         list.autoresizingMask = NSViewHeightSizable;
         list.drawsBackground = NO;
         list.automaticallyAdjustsContentInsets = NO;
@@ -1193,7 +1210,7 @@ static void clicked(const void *, int, const void *, size_t);
         _sidebar.style = NSTableViewStyleSourceList;
         _sidebar.backgroundColor = NSColor.clearColor;
         _sidebar.rowHeight = 32;
-        _sidebar.intercellSpacing = NSMakeSize(0, 3);
+        _sidebar.intercellSpacing = NSMakeSize(0, 6);
         [_sidebar setAccessibilityLabel:@"设置分类"];
         [_sidebar addTableColumn:[[NSTableColumn alloc] initWithIdentifier:@"category"]];
         _sidebar.dataSource = self;
@@ -1204,24 +1221,20 @@ static void clicked(const void *, int, const void *, size_t);
         divider.boxType = NSBoxSeparator;
         [self place:divider in:w frame:NSMakeRect(204, 0, 1, 610) mask:NSViewHeightSizable];
         self.pageTitle = [NSTextField labelWithString:@""];
-        _pageTitle.font = [NSFont boldSystemFontOfSize:19];
-        [self place:_pageTitle in:w frame:NSMakeRect(228, 554, 300, 28) mask:NSViewMinYMargin];
-        NSButton *preview = [self button:@"预览通知" action:@selector(previewSettings)];
-        preview.image = [NSImage imageWithSystemSymbolName:@"play.fill" accessibilityDescription:nil];
-        preview.imagePosition = NSImageLeading;
-        [self place:preview in:w frame:NSMakeRect(646, 552, 124, 32) mask:NSViewMinXMargin | NSViewMinYMargin];
+        _pageTitle.font = [NSFont boldSystemFontOfSize:22];
+        [self place:_pageTitle in:w frame:NSMakeRect(227, 536, 541, 32) mask:NSViewMinYMargin | NSViewWidthSizable];
         NSScrollView *scroll = [NSScrollView new];
         scroll.hasVerticalScroller = YES;
         scroll.drawsBackground = NO;
         scroll.automaticallyAdjustsContentInsets = NO;
         [self place:scroll
                  in:w
-              frame:NSMakeRect(205, 62, 585, 480)
+              frame:NSMakeRect(205, 62, 585, 464)
                mask:NSViewWidthSizable | NSViewHeightSizable];
         self.form = [[MDNSettingsForm alloc] initWithFrame:scroll.contentView.bounds];
         _form.autoresizingMask = NSViewWidthSizable;
         scroll.documentView = _form;
-        self.empty = [NSTextField labelWithString:@"没有匹配的设置"];
+        self.empty = [NSTextField labelWithString:@"没有匹配的设置，请尝试其他关键词"];
         _empty.alignment = NSTextAlignmentCenter;
         _empty.textColor = NSColor.secondaryLabelColor;
         [self place:_empty
@@ -1229,18 +1242,17 @@ static void clicked(const void *, int, const void *, size_t);
               frame:NSMakeRect(205, 300, 585, 24)
                mask:NSViewWidthSizable | NSViewMinYMargin | NSViewMaxYMargin];
         self.sections = [NSMutableArray array];
-        [self section:@"启动" page:0];
+        [self section:@"启动与显示" page:0];
         [self row:@"登录时启动"
             controls:@[ self.login = [NSSwitch new] ]
                 note:@"登录 Mac 后自动在菜单栏运行。"];
-        [self section:@"显示" page:0];
         [self row:@"跟随指针所在屏幕"
             controls:@[ self.follow = [NSSwitch new] ]
                 note:@"新通知会出现在鼠标指针所在的显示器上。"];
         [self section:@"隐私" page:0];
         [self row:@"录屏时隐藏内容"
             controls:@[ self.redact = [NSSwitch new] ]
-                note:@"检测到录屏时隐藏横幅和最近通知的内容，历史记录仍可查看。"];
+                note:@"隐藏横幅和最近通知的内容，历史记录仍可查看。"];
 
         [self section:@"通知方式" page:1];
         [self row:@"通知模式"
@@ -1252,25 +1264,36 @@ static void clicked(const void *, int, const void *, size_t);
         [self row:@"停留时间（秒）" controls:@[ self.dwell = [self field:@"停留秒数"] ]];
         [self section:@"定时静默" page:1];
         [self row:@"启用定时静默" controls:@[ self.quiet = [NSSwitch new] ]];
-        [self row:@"开始时间" controls:@[ self.start = [self field:@"开始时间"] ]];
-        [self row:@"结束时间" controls:@[ self.end = [self field:@"结束时间"] ]];
+        [self row:@"静默时段"
+            controls:@[ self.start = [self field:@"开始时间"], [NSTextField labelWithString:@"至"],
+                        self.end = [self field:@"结束时间"] ]
+                note:@"使用 24 小时制，可跨午夜。"];
+        _start.placeholderString = @"22:00";
+        _end.placeholderString = @"08:00";
 
         [self section:@"横幅布局" page:2];
         [self row:@"横幅位置"
             controls:@[ self.position =
                             [self popup:@[ @"右上", @"顶部居中", @"左上", @"右下", @"底部居中", @"左下" ]] ]];
-        [self row:@"宽度" controls:@[ self.width = [self field:@"宽度"] ]];
-        [self row:@"边距" controls:@[ self.margin = [self field:@"边距"] ]];
+        [self row:@"展开宽度（pt）" controls:@[ self.width = [self field:@"宽度"] ]
+                note:@"灵动岛默认展开宽度为 540 pt。"];
+        [self row:@"屏幕边距（pt）" controls:@[ self.margin = [self field:@"边距"] ]];
         [self row:@"正文行数" controls:@[ self.lines = [self field:@"正文行数"] ]];
-        [self section:@"灵动岛" page:2];
+        [self section:@"显示方式" page:3];
         [self row:@"使用灵动岛"
             controls:@[ self.useIsland = [NSSwitch new] ]
                 note:@"在屏幕顶部居中显示，悬停可查看最近通知。"];
-        [self row:@"触发区域宽度" controls:@[ self.triggerWidth = [self field:@"触发区宽度"] ]];
-        [self row:@"触发区域高度" controls:@[ self.triggerHeight = [self field:@"触发区高度"] ]];
+        self.islandRadius = [NSSlider sliderWithValue:32 minValue:0 maxValue:48 target:self
+                                               action:@selector(changeIslandRadius)];
+        _islandRadius.continuous = YES;
+        self.radiusValue = [NSTextField labelWithString:@"32 pt"];
+        [self row:@"灵动岛圆角" controls:@[ _islandRadius, _radiusValue ]];
+        [self section:@"悬停触发" page:3];
+        [self row:@"触发区域宽度（pt）" controls:@[ self.triggerWidth = [self field:@"触发区宽度"] ]];
+        [self row:@"触发区域高度（pt）" controls:@[ self.triggerHeight = [self field:@"触发区高度"] ]];
         [self row:@"悬停延迟（毫秒）" controls:@[ self.delay = [self field:@"悬停延迟"] ]];
 
-        [self section:@"横幅主题" page:3];
+        [self section:@"横幅主题" page:4];
         self.theme = [NSSegmentedControl segmentedControlWithLabels:@[ @"跟随系统", @"浅色", @"深色" ]
                                                        trackingMode:NSSegmentSwitchTrackingSelectOne
                                                              target:nil
@@ -1280,11 +1303,11 @@ static void clicked(const void *, int, const void *, size_t);
         self.metrics = @[
             [self field:@"字号"], [self field:@"圆角"], [self field:@"左右内边距"], [self field:@"不透明度"]
         ];
-        [self row:@"字号" controls:@[ _metrics[0] ]];
-        [self row:@"圆角" controls:@[ _metrics[1] ]];
-        [self row:@"左右内边距" controls:@[ _metrics[2] ]];
+        [self row:@"字号（pt）" controls:@[ _metrics[0] ]];
+        [self row:@"横幅圆角（pt）" controls:@[ _metrics[1] ]];
+        [self row:@"左右内边距（pt）" controls:@[ _metrics[2] ]];
         [self row:@"不透明度（%）" controls:@[ _metrics[3] ]];
-        [self section:@"横幅配色" page:3];
+        [self section:@"横幅配色" page:4];
         self.wells = [NSMutableArray array];
         for (NSString *mode in @[ @"浅色", @"深色" ]) {
             NSMutableArray *group = [NSMutableArray array];
@@ -1294,21 +1317,22 @@ static void clicked(const void *, int, const void *, size_t);
                 well.action = @selector(changeProfileColor:);
                 well.toolTip = [mode stringByAppendingString:key];
                 [well setAccessibilityLabel:well.toolTip];
+                [group addObject:[NSTextField labelWithString:key]];
                 [group addObject:well];
+                [_wells addObject:well];
             }
-            [_wells addObjectsFromArray:group];
-            [self row:[mode stringByAppendingString:@"背景 / 标题 / 正文 / 进度"] controls:group];
+            [self row:mode controls:group];
         }
-        [self row:@"系统材质与配色"
+        [self row:@"横幅样式"
             controls:@[ [self button:@"恢复横幅默认主题" action:@selector(resetProfile)] ]];
-        [self section:@"测试与诊断" page:4];
-        [self row:@"测试通知"
+        [self section:@"通知测试" page:5];
+        [self row:@"测试通知类型"
             controls:@[
                 self.sample = [self popup:@[ @"普通", @"长文", @"进度", @"审批", @"选项" ]],
                 [self button:@"发送测试" action:@selector(test)]
             ]
                 note:@"测试通知会写入历史记录。"];
-        [self section:@"开发工具" page:4];
+        [self section:@"开发工具" page:5];
         [self row:@"命令行工具"
             controls:@[ [self button:@"安装 mdn" action:@selector(installCli)] ]
                 note:@"将 mdn 安装到 ~/.local/bin。"];
@@ -1320,8 +1344,8 @@ static void clicked(const void *, int, const void *, size_t);
         [self place:footer in:w frame:NSMakeRect(227, 60, 541, 1) mask:NSViewWidthSizable];
         [self place:[self button:@"撤销修改" action:@selector(loadSettings)]
                  in:w
-              frame:NSMakeRect(557, 14, 110, 32)
-               mask:NSViewMinXMargin];
+              frame:NSMakeRect(225, 14, 110, 32)
+               mask:NSViewNotSizable];
         NSButton *save = [self button:@"保存" action:@selector(save)];
         save.keyEquivalent = @"\r";
         [self place:save in:w frame:NSMakeRect(672, 14, 98, 32) mask:NSViewMinXMargin];
@@ -1414,54 +1438,21 @@ static void clicked(const void *, int, const void *, size_t);
             return [self invalid:field hint:@"请使用 24 小时制，例如 22:30。"];
     return YES;
 }
-- (void)endPreview {
-    if (_previewPanel)
-        mdn_panel_destroy(_previewPanel);
-    _previewPanel = NULL;
+- (void)applyIslandRadius:(NSInteger)radius {
+    _islandRadius.integerValue = radius;
+    _radiusValue.stringValue = [NSString stringWithFormat:@"%ld pt", (long)radius];
+    ((MDNToastView *)((__bridge NSPanel *)_panel).contentView).islandRadius = radius;
 }
-- (void)previewSettings {
-    if (![self validateSettings])
-        return;
-    [self endPreview];
-    BOOL island = _useIsland.state == 1;
-    _previewPanel = mdn_panel_create(NULL, NULL, island);
-    NSPanel *panel = (__bridge NSPanel *)_previewPanel;
-    BOOL dark =
-        _theme.selectedSegment == 0
-            ? [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqual:@"Dark"]
-            : _theme.selectedSegment == 2;
-    panel.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
-    NSInteger pos = _position.indexOfSelectedItem;
-    double width = _width.doubleValue, margin = _margin.doubleValue;
-    if (island != _island && width == (_island ? 448 : 343) && margin == (_island ? 8 : 17)) {
-        width = island ? 448 : 343;
-        margin = island ? 8 : 17;
-    }
-    [(MDNToastView *)panel.contentView show:@{
-        @"profile" : [_draft copy],
-        @"width" : @(width),
-        @"margin" : @(margin),
-        @"topGap" : @(width == 343 && margin == 17 ? 10 : margin),
-        @"lines" : @(_lines.integerValue),
-        @"follow" : jsonBool(_follow.state == 1),
-        @"bottom" : @(!island && pos >= 3),
-        @"x" : @(island ? 0.5 : 1. - (pos % 3) * 0.5),
-        @"title" : @"通知预览",
-        @"body" : @"正在整理文件。预览将在 5 秒后关闭，不会写入历史。",
-        @"detail" : @"文件同步",
-        @"source" : @"通知中心",
-        @"expand" : @"",
-        @"buttons" : @[],
-        @"enter" : @YES,
-        @"taskProgress" : @YES,
-        @"percent" : @"65%"
-    }];
-    mdn_panel_progress(_previewPanel, 0.65, 0);
+- (void)restoreIslandRadius {
+    [self applyIslandRadius:[(_settings[@"toast"][@"islandRadius"] ?: @32) integerValue]];
+}
+- (void)changeIslandRadius {
+    [self applyIslandRadius:lround(_islandRadius.doubleValue)];
 }
 - (void)loadSettings {
+    [self restoreIslandRadius];
     if (!_settingsWindow || !_settings)
         return;
-    [self endPreview];
     [self loadProfile:_profile];
     _useIsland.state = _island;
     _follow.state = [_settings[@"follow"] boolValue];
@@ -1496,7 +1487,6 @@ static void clicked(const void *, int, const void *, size_t);
 - (void)save {
     if (![self validateSettings])
         return;
-    [self endPreview];
     [self send:@{
         @"type" : @"configure",
         @"profile" : _draft,
@@ -1518,6 +1508,7 @@ static void clicked(const void *, int, const void *, size_t);
         @"width" : @(_width.doubleValue),
         @"margin" : @(_margin.doubleValue),
         @"lines" : @(MAX(1, _lines.integerValue)),
+        @"islandRadius" : @(_islandRadius.integerValue),
         @"trigger" : @[
             @(MAX(0, _triggerWidth.integerValue)), @(MAX(0, _triggerHeight.integerValue)),
             @(MAX(0, _delay.integerValue))

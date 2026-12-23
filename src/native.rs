@@ -162,6 +162,8 @@ pub enum UiEvent {
         width: f32,
         margin: f32,
         lines: usize,
+        #[serde(rename = "islandRadius")]
+        island_radius: Option<u32>,
         trigger: [u32; 3],
         profile: Option<Box<crate::config::ToastOverrides>>,
     },
@@ -457,6 +459,7 @@ impl Runtime {
                 width,
                 margin,
                 lines,
+                island_radius,
                 trigger,
                 profile,
             } => {
@@ -475,6 +478,9 @@ impl Runtime {
                 cfg.toast.width = width;
                 cfg.toast.margin = margin;
                 cfg.toast.body_max_lines = lines;
+                if let Some(radius) = island_radius {
+                    cfg.toast.island_radius = radius;
+                }
                 [
                     cfg.toast.island_trigger_width,
                     cfg.toast.island_trigger_height,
