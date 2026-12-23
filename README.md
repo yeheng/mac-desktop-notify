@@ -1,6 +1,6 @@
 # MacDesktopNotify
 
-macOS 的桌面通知与任务中心。追踪终端任务、处理审批、按来源筛选通知。支持 HTTP、WebSocket、Unix socket 和本机脚本。
+macOS 的桌面通知与任务中心。追踪终端任务、处理审批、按来源筛选通知。支持 HTTP、WebSocket 和 Unix socket。
 
 [快速接入、任务 API、自动化模板与备份](docs/tasks.md) · [可直接运行的请求](notify.http)
 
@@ -12,7 +12,7 @@ cargo test           # 运行单元、交互和 mdn 线路测试
 cargo run --bin gpui-nc  # 启动：菜单栏托盘 + 横幅窗口 + 三通道 API
 ```
 
-菜单栏显示未读数和静默状态。点铃铛可进入通知中心、待处理、进行中、设置和脚本工作台。横幅支持进度、稍后提醒、分组静音和带选项或批注的审批。移入横幅暂停普通倒计时，发送方的等待期限继续计算。
+菜单栏显示未读数和静默状态。点铃铛可进入通知中心、待处理、进行中和设置。横幅支持进度、稍后提醒、分组静音和带选项或批注的审批。移入横幅暂停普通倒计时，发送方的等待期限继续计算。
 
 在通知中心按状态或分组筛选，按 ⌘F 搜索当前范围，按 ⌘J 搜索全部。列表支持多选、置顶、复制原文、修改已读状态和删除。焦点在列表时按回车打开链接，按 ⌘Z 撤销最近一次删除。展开在屏通知时按 Esc 关闭窗口。
 
@@ -54,7 +54,7 @@ mdn watch                                # 订阅事件流，每帧一行 JSON
 ```
 
 - 默认走 `127.0.0.1:4770`（`--port` 或 `NC_HTTP_PORT` 可改）；`--unix` 改走 `MacDesktopNotify/api.sock`，`--socket PATH` 指定路径。
-- 动作的小语法：`'标签'`（纯回答，给 `ask` 用）、`'标签#primary'`（带样式）、`'标签=URL'`（打开链接）、`'标签@URL'`（回调）、`'标签!脚本名'`（跑脚本）。`--option '动作标签:选项[=值]'` 给某个动作加下拉项；指向不存在的动作会报错，不会静悄悄丢掉。
+- 动作的小语法：`'标签'`（纯回答，给 `ask` 用）、`'标签#primary'`（带样式）、`'标签=URL'`（打开链接）、`'标签@URL'`（回调）。`--option '动作标签:选项[=值]'` 给某个动作加下拉项；指向不存在的动作会报错，不会静悄悄丢掉。
 - `--json '<整份推送体>'` 直接提供推送体，`--sensitive` 仍会生效。
 - **退出码**：`0` 成功（`ask` = 用户决定了）、`1` 传输或协议错误、`2` 用法错误；`ask` 另有 `2` 决策没送达、`3` 卡片离屏、`4` 等待超时、`5` 被静默拦下。`wrap` 原样返回被包命令的退出码——通知推不出去也不改它。
 - `wrap` 默认成功失败都推；`--only-fail` 只在失败时推。失败的卡片是 critical，分组默认 `wrap:<命令名>`，每次运行有独立任务 ID。使用 `--track` 可在执行期间显示进度状态，`--only-fail` 优先。
@@ -67,7 +67,7 @@ mdn watch                                # 订阅事件流，每帧一行 JSON
 
 「工具」中的「发送测试」提供普通、长文、进度、审批和选项五类示例。测试消息会进入真实历史，审批写入本机回执。横幅和灵动岛都会直接显示操作按钮，按钮末尾的省略号表示还需选择或确认。灵动岛有当前通知时，点击时钟图标可打开通知中心。空闲时悬停在屏幕顶部，最多显示三条最近通知，移入条目可预览摘要，点击可定位到对应记录。旧配置中的 `gpui` 值仍可读取，使用 AppKit 显示。旧自绘主题的逐控件样式不再适用。
 
-高级选项如 HTTP、Unix socket、来源策略、快捷键和脚本入口规则保留在 `settings.json` 中。退出应用后编辑，重新启动生效。
+高级选项如 HTTP、Unix socket、来源策略、快捷键和入口规则保留在 `settings.json` 中。退出应用后编辑，重新启动生效。
 
 设置文件：`~/Library/Application Support/GpuiNc/settings.json`（`NC_SETTINGS_PATH` 可改道）。写入是「临时文件 + rename」原子落盘，权限 `0600`。
 
@@ -88,8 +88,8 @@ mdn watch                                # 订阅事件流，每帧一行 JSON
 ```
 
 - `value` 缺省与 `label` 相同；label ≤ 24 字、value ≤ 64 字、最多 8 项，坏项只丢自己。
-- **选项只挂在能把结果送回去的动作上**：`callback`、`script`、回执按钮（`notch-notify://ack`）、纯回答（`reply`）。普通网页链接（`url`）没有回传通道，选项会被丢掉。
-- 挑中的那一项送到哪：`callback` 的请求体多一个 `option`；回执文件和 WS 的 `ack` 帧多一个 `option`；脚本钩子的 `input` 多一个 `option`；`/v1/ask` 的应答体多一个 `option`。没挑过就没有这个键——老发送方不受影响。
+- **选项只挂在能把结果送回去的动作上**：`callback`、回执按钮（`notch-notify://ack`）、纯回答（`reply`）。普通网页链接（`url`）没有回传通道，选项会被丢掉。
+- 挑中的那一项送到哪：`callback` 的请求体多一个 `option`；回执文件和 WS 的 `ack` 帧多一个 `option`；`/v1/ask` 的应答体多一个 `option`。没挑过就没有这个键——老发送方不受影响。
 - `style` 是按钮的视觉语义：`"primary"` 强调主操作，`"danger"` 警示不能点错的那个（也认 `"destructive"`）；缺省是描边按钮。「允许 / 驳回」这种一对，值得标上。
 - 界面：鼠标移入横幅，动作和选项会直接出现在正文下方。选中后再确认提交。
 - 回调载荷长这样：
@@ -102,10 +102,10 @@ mdn watch                                # 订阅事件流，每帧一行 JSON
 
 ### 决策记录与重试
 
-能把结果送回去的动作（`callback`、`script`、回执按钮、纯回答 `reply`）算一次**决策**。点了哪个、挑了什么、批注写了什么、什么时候点的，都记在这条通知的历史条目里（`resolution`，随 `history.json` 落盘，`/v1/history` 也带出来）。
+能把结果送回去的动作（`callback`、回执按钮、纯回答 `reply`）算一次**决策**。点了哪个、挑了什么、批注写了什么、什么时候点的，都记在这条通知的历史条目里（`resolution`，随 `history.json` 落盘，`/v1/history` 也带出来）。
 
 - **送达后不能再点**：历史里这条通知的决策按钮不再画——再点一次等于把同一次批准重发。同一条上的普通链接不受影响，照常能点。
-- **失败可以重试**：回调没送到（非 2xx、连不上）或脚本钩子抛错时，除了照旧推一张诊断卡，历史里还会记下原因。诊断卡和历史行上都带「重试」，按**原来的动作、选项、批注和决策时刻**再发一次，`decidedAt` 不变——发送方可以按 `(notificationID, decidedAt)` 认出这是同一次决策的重发，而不是又一次批准。重试成功后，指向这次失败的诊断卡一并收掉。
+- **失败可以重试**：回调没送到（非 2xx、连不上）时，除了照旧推一张诊断卡，历史里还会记下原因。诊断卡和历史行上都带「重试」，按**原来的动作、选项、批注和决策时刻**再发一次，`decidedAt` 不变——发送方可以按 `(notificationID, decidedAt)` 认出这是同一次决策的重发，而不是又一次批准。重试成功后，指向这次失败的诊断卡一并收掉。
 - 打开网页链接（普通 `url` 动作）不算决策：不记录，点几次都行。
 - 纯回答（`reply`）没有外部出口可失败：点了就算送达，`/v1/ask` 的等待者立刻拿到 `decided`。
 
@@ -124,7 +124,6 @@ mdn watch                                # 订阅事件流，每帧一行 JSON
 | PATCH | `/v1/tasks/{id}` | 任务补丁，可含 `taskState` | `{"ok":true,"updated":true\|false,"taskId":"<uuid>"}` |
 | PATCH | `/v1/live/{group}` | 补丁 JSON（`title` / `body` / `island` / `actions`） | `{"ok":true,"updated":true\|false,"group":"ci"}`（见「原地更新」） |
 | POST | `/v1/clear` | 可选 `{"group":"ci"}` | `{"ok":true}` |
-| POST | `/v1/exec` | `{"script":"ci","input":{…},"timeoutMs":10000}` | `{"ok":true\|false,"result":?,"error":?,"logs":[…]}` |
 | POST | `/v1/silence` | 可选 `{"minutes":60}`；另可带 `group` 只静音一组 | `{"ok":true,"silenced":true,"until":<epoch秒>}`；带组时多一个 `group` |
 | DELETE | `/v1/silence` | — | `{"ok":true,"silenced":false}` |
 | GET | `/v1/history?limit=20` | — | `{"items":[…],"unreadCount":3}` |
@@ -134,7 +133,6 @@ mdn watch                                # 订阅事件流，每帧一行 JSON
 
 - **静默**：`minutes` 缺省 = 60；`≤ 0` = 解除静默；上限 1440 分钟。带 `group` 时同一套规则只作用于这一组，不改全局租约；trim 后为空是 `400`。`DELETE /v1/silence` 仍只解除全局。组租约不进设置文件，进程退出即消失。静默拦下的历史条目带 `withheld: true`。
 - **status** 的 `groupSilence` 是未到期的组租约，`[{group, until}]`，按组名排序。`listening` 除了 `http` / `unixSocket`，还有 `httpPort`、`socketPath`（实际绑上的端口与路径）、`httpError`、`socketError`、`socketNotice`——监听没就位时，启动后还会推一条「本地接口异常」卡片。
-- **exec**：脚本失败也是 `200`，错误在载荷的 `error` 里。`timeoutMs` 缺省 10000，钳制到 100…10000。
 - **history**：`limit` 缺省 20，钳制到 1…50；返回**最新**若干条（后缀）。条目里除了推送字段，还有 `read`、`withheld`、`pinned`（置顶时才有），以及做过决策时的 `resolution`：`{"actionIndex":2,"label":"部署","option":{"label":"生产","value":"prod"},"comment":"走灰度","decidedAt":1700000000.0,"delivery":{"state":"failed","reason":"HTTP 502"}}`。`option` 和 `comment` 没有就不出键；`delivery` 三种状态同一个形状——`{"state":"done"}`、`{"state":"pending"}`，失败的多一个 `reason`。
 - **clear**：无体/空体 = 清全部；有体必须能解析——坏 JSON 报 `400`，**绝不**悄悄清全部。
 - **push 的 outcome** 包括已上屏 `displayed`、仅入历史 `withheld` 和入口丢弃 `dropped`。接收任务时另返回 `taskId`。通知中心没应答时是 `503`，**不会**拿 `withheld` 顶替——那会把「没送出去」说成「送出去了」。
@@ -162,13 +160,13 @@ curl -s localhost:4770/v1/ask -d '{
   | `status` | 含义 | 额外字段 |
   |---|---|---|
   | `decided` | 用户选了动作，决策也送达了 | `action`、`label`、`decidedAt`、`delivery`，挑了选项/写了批注时多 `option` / `comment` |
-  | `failed` | 用户选了动作，但回传没送到（回调失败、脚本抛错、回执写盘失败） | 同上，另带 `reason` |
+  | `failed` | 用户选了动作，但回传没送到（回调失败、回执写盘失败） | 同上，另带 `reason` |
   | `dismissed` | 卡片离屏，没人做决策 | `reason`：`timeout` / `closed` / `replaced` / `cleared` / `deleted` / `action`（点了普通链接，不是决策） |
   | `withheld` | 被静默闸门拦下，只进了历史——立刻返回，不等 |
   | `timeout` | 等的人先超时了，决策还没发生 | — |
 
-- **`reply` 动作**：只有 `label` 的动作一向会被丢掉；加 `"reply": true`（或 `1`）才留下，语义是「把这次选择回传给正在等的人」，没有任何外部出口。`reply` 排在 `script` / `callback` / `url` 之后——同一条动作上写了别的出口，`reply` 不生效。
-- **答复的是结局，不是「用户点过了」**：`callback` / `script` 动作要等投递有结果（成功或失败）才答复，所以等待者可能比用户的手慢几秒。
+- **`reply` 动作**：只有 `label` 的动作一向会被丢掉；加 `"reply": true`（或 `1`）才留下，语义是「把这次选择回传给正在等的人」，没有任何外部出口。`reply` 排在 `callback` / `url` 之后——同一条动作上写了别的出口，`reply` 不生效。
+- **答复的是结局，不是「用户点过了」**：`callback` 动作要等投递有结果（成功或失败）才答复，所以等待者可能比用户的手慢几秒。
 - 同时阻塞的提问上限 **16** 条（每条占一个连接线程），超出回 `429`。通知中心没应答时是 `503`——不会编一个 `timeout` 顶替。
 - WebSocket 上有同名操作：`{"op":"ask", …}`，结果帧先回 `{"type":"result","ok":true,"id":"…","pending":true}`，入口丢弃时直接返回 `pending:false,status:"dropped"`。已受理的结局稍后以 `askResult` 帧扇出（形状同上面的应答体，多一个 `type`）。
 
@@ -194,7 +192,7 @@ curl -s -X PATCH localhost:4770/v1/live/ci -d '{"island":{"text":"60%","icon":"r
 两道闸，都在路由之前：
 
 - **Host 头**必须点名本机（`127.0.0.1` / `localhost` / `[::1]`）——防 DNS rebinding。缺席 Host = 非浏览器客户端（curl、脚本），放行。
-- **Origin 头**必须指向本机——防跨站请求（CSRF）。浏览器发起的跨站 POST 一定带 Origin，所以「打开一个网页就往你桌面推通知 / 清历史 / 跑脚本」这条路是堵死的；不带 Origin 的命令行客户端放行。本机来源按 host 判，端口不比（浏览器的 Origin 带端口）。
+- **Origin 头**必须指向本机——防跨站请求（CSRF）。浏览器发起的跨站 POST 一定带 Origin，所以「打开一个网页就往你桌面推通知 / 清历史」这条路是堵死的；不带 Origin 的命令行客户端放行。本机来源按 host 判，端口不比（浏览器的 Origin 带端口）。
 
 本机 HTTP 默认不要求令牌。可配置 `httpToken` 或 `NC_HTTP_TOKEN`，CLI 也会读取后者。Unix socket 依靠文件权限。详见下方「远程访问」。
 
@@ -217,13 +215,13 @@ curl -s -X PATCH localhost:4770/v1/live/ci -d '{"island":{"text":"60%","icon":"r
 | 静默变化 | `{"type":"silenceChanged","silenced":true,"until":<epoch秒>\|null,"groupSilence":[{"group":"ci","until":<epoch秒>}]}` |
 | 提问结局 | `{"type":"askResult","id":"<uuid>","status":"decided"\|"failed"\|"dismissed"\|"withheld"\|"timeout",…}`（字段同 `/v1/ask` 应答体） |
 
-客户端命令帧：`{"op":"push"|"ask"|"update"|"clear"|"silence"|"exec", …}`，字段与对应 HTTP 端点一致（`push` / `ask` 帧支持 `actions` / `tags` / `blocks` 数组）。每条命令一帧结果，用 `ref` 关联；`logs` 字段只在 `exec` 的结果帧里出现。`ask` 的结果帧只说「已上屏」，结局走 `askResult`。
+客户端命令帧：`{"op":"push"|"ask"|"update"|"clear"|"silence", …}`，字段与对应 HTTP 端点一致（`push` / `ask` 帧支持 `actions` / `tags` / `blocks` 数组）。每条命令一帧结果，用 `ref` 关联。`ask` 的结果帧只说「已上屏」，结局走 `askResult`。
 
 ### URL Scheme
 
 `notch-notify://` 由 deep link 接管（**需要 .app 包**，见「装」）：
 
-- `notch-notify://push?title=…&body=…&urgency=critical&timeout=8&group=ci&tags=ci,prod&click=…&script=…&actions=<JSON数组>`
+- `notch-notify://push?title=…&body=…&urgency=critical&timeout=8&group=ci&tags=ci,prod&click=…&actions=<JSON数组>`
   `actions` 是一段 JSON 文本（≤ 1000 字符，解析失败按空处理）；`tags` 逗号分隔。
 - `notch-notify://clear` —— 清全部；`notch-notify://clear?group=ci` —— 只清某组。
 - `notch-notify://ack?token=…&label=…&input=1` —— **不是推送入口**，是动作按钮的 URL 形式：点了就写回执文件，不开浏览器。`input=1` 表示该按钮要一行批注。
@@ -236,7 +234,7 @@ curl -s -X PATCH localhost:4770/v1/live/ci -d '{"island":{"text":"60%","icon":"r
 
 | 字段 | 规则 |
 |---|---|
-| `title` | 必填（除非带 `script`），trim 后 ≤ **200** 字（按字素簇，不切碎 emoji） |
+| `title` | 必填，trim 后 ≤ **200** 字（按字素簇，不切碎 emoji） |
 | `body` | ≤ **5000** 字 |
 | `urgency` | `low` / `normal` / `critical`；关键通知在横幅底部标注「需处理」 |
 | `timeout` | 秒，**1…60**；NaN/Inf 视为未提供 |
@@ -246,12 +244,11 @@ curl -s -X PATCH localhost:4770/v1/live/ci -d '{"island":{"text":"60%","icon":"r
 | `island` | `{text?, icon?, progress?}`；`progress` 钳到 0…1；全空则整体缺席。横幅只展示状态文字与进度，正文可直接写 emoji。历史视图的 `icon` 认一组语义名（`rocket`、`check`、`error`、`warning`、`clock`、`git`…），认不出的原样当文字显示 |
 | `native` | `true`/`false` 或整数（≠0 算真）；缺省跟随应用设置 |
 | `clickUrl` | `http`/`https`/`mailto`，以及放行的 scheme（见下） |
-| `script` | 脚本名（规则见下）；带 `script` 时 `title` 可缺省（占位标题） |
 | `blocks` | 入口糖：`text` / `code` / `heading`（`level` 1…6）/ `list`（`items`, `ordered`）；脱糖成 Markdown 正文 |
 
-**超长截断而非拒绝**；一个动作不合法只丢自己，推送永不因动作失败。
+**超长内容会截断。** 一般无效动作会被忽略。旧脚本动作会导致整条请求被拒绝，以免意外执行其他操作。
 
-**动作的 url / script / callback / focus / reply**：本实现按**优先级**取第一个有效值（script > callback > url > focus > reply），而不是要求严格三选一。callback 只认 `http`/`https`。`url` 按钮只认 `http`/`https`/`mailto`、`notch-notify://ack`，以及**用户在设置里放行的 scheme**（见下）。`focus` 是 bundle id（字母数字与 `.-_`，≤ 128 字），点了把那个应用切到前台——不是决策：不记 `resolution`，没有回传通道，所以选项和批注都会被丢掉。`reply` 要显式写 `"reply": true`（或 `1`）才生效：只有 `label` 的动作照旧丢掉。`callback` 与 `reply` 的批注意图来自 `input` 标志；`url` 按钮的批注意图来自 ack URL 里的 `input=1`。
+**动作的 url / callback / focus / reply**：本实现按**优先级**取第一个有效值（callback > url > focus > reply），而不是要求严格三选一。callback 只认 `http`/`https`。`url` 按钮只认 `http`/`https`/`mailto`、`notch-notify://ack`，以及**用户在设置里放行的 scheme**（见下）。`focus` 是 bundle id（字母数字与 `.-_`，≤ 128 字），点了把那个应用切到前台——不是决策：不记 `resolution`，没有回传通道，所以选项和批注都会被丢掉。`reply` 要显式写 `"reply": true`（或 `1`）才生效：只有 `label` 的动作照旧丢掉。`callback` 与 `reply` 的批注意图来自 `input` 标志；`url` 按钮的批注意图来自 ack URL 里的 `input=1`。
 
 **放行的 URL scheme**：默认只有 `http` / `https` / `mailto` 与回执按钮能点开——`file://` 点下去等于把本地应用启动起来，通知不该有这份权力。要让 `vscode://`、`slack://` 这类 scheme 能用：`settings.json` 的 `allowedUrlSchemes`，或 `NC_ALLOWED_URL_SCHEMES=vscode,slack`。**`file`、`javascript`、`data`、`vbscript`、`about` 永远放行不了**，写了也会被过滤掉。这份白名单是进程级策略：校验闸与历史解码共用同一份，改了当场生效。
 
@@ -275,50 +272,16 @@ curl -s -X PATCH localhost:4770/v1/live/ci -d '{"island":{"text":"60%","icon":"r
 
 ---
 
-## 脚本
+## 从支持内置脚本的版本升级
 
-### 放哪、叫什么
+**升级前请检查通知过滤。** 入口脚本不再运行，原先隐藏或脱敏的正文可能直接显示、写入历史或转发。请先在发送端处理敏感内容，或把过滤条件迁到 `ingress.rules`。定时探针已停用，可用外部调度器调用 `mdn push`。
 
-脚本放在 `~/Library/Application Support/MacDesktopNotify/scripts/<name>.js`。`<name>` 只接受 `[A-Za-z0-9_-]{1,64}`——这条规则同时是路径穿越防线。
+- HTTP `/v1/exec` 返回 404，WebSocket `exec` 返回失败。推送、审批和更新中的 `script` 参数及脚本动作会被拒绝。请改用回调或 `mdn ask` 获取决定。历史脚本动作不能执行或重试。
+- 原来的 JavaScript 文件和 `kv.json` 保留在原处。首次保存含旧脚本配置的设置时，应用先在同目录备份原文件为 `settings.json.before-<UUID>.bak`，再移除旧字段。备份可能包含令牌，请妥善保管。
 
-### 怎么写
+## 入口规则
 
-脚本正文被包成 `return function (input) { … }` 调用，因此顶层 `return` 可用。脚本只看得见三个桥和一个入参：
-
-| 全局 | 说明 |
-|---|---|
-| `console.log(…)` | 日志；最多保留最近 200 行、每行 2000 字符 |
-| `notify.push(fields)` | 推一条新通知，返回 `"displayed"` / `"withheld"` / `"rejected: …"`。**不允许再带 `script`**（防递归），`actions` 只认 `{label, url}` |
-| `notify.clear(group?)` | 清全部或某组 |
-| `notify.update(id, fields)` | 原地改**指定 id** 的那张卡（屏上与历史一起），返回 `"updated"` / `"rejected: …"`。字段规则同 `/v1/live`：`title` / `body` / `island` / `actions`，寿命不动 |
-| `kv.get(key)` / `kv.set(key, value)` / `kv.del(key)` / `kv.keys()` | 键值存储：键 ≤ 128 字、值 ≤ 64 KiB、总数 ≤ 1000。原子落盘在 `MacDesktopNotify/kv.json`（0600）。写入被拒时返回 `{ok:false, error:…}` |
-| `fetch(url, options?)` | **同步**返回响应（10 秒超时，只允许 http/https）。这就是为什么脚本能写 `const r = fetch(...)` |
-
-`input` 的字段：`{id, title, body, urgency, timeout?, group?, actions?[]}`。动作钩子的 `input` 是 `{label, comment?, option?, args?, notification}`——`comment` 和 `option` 是用户点按钮时写的那句批注、挑的那一项，没有就不出这两个键。
-
-### 三条触发路径
-
-1. **回填**：推送带 `script` 字段 → 推送先落地（标题是 `⏳ 脚本生成中：<name>`），脚本返回的**对象**里出现的字段覆盖原消息（缺席的键保持原值；唯一例外 `clickUrl`，缺席即清除）。覆盖后的字段全部重新走一遍入口归一化。脚本失败也是回填：正文变成 `⚠️ 脚本失败：…` 并附日志尾部 3 行。
-2. **按钮钩子**：点了 `script` 类动作 → 卡片随点击退役，钩子在后台跑，失败推一条诊断通知。
-3. **手动执行**：`POST /v1/exec` 或 WS `{"op":"exec"}` → 同步等结果。
-4. **定时探针**（`schedules`，见「定时探针」）：到点在后台跑脚本，脚本自己决定推不推。
-5. **入口钩子**（`on_ingress.js`，见「入口规则与钩子」）：每条外部推送先过它。
-
-并发上限 **4**，超出的执行立即失败（`error: "busy"`，不排队）。回填与钩子的预算是 **15 秒**，exec 缺省 10 秒（钳到 100 ms…10 s）。
-
-**引擎是进程内 QuickJS**：超时由中断打断，不起子进程，也不留僵尸线程。
-
-### 脚本工作台
-
-从菜单栏打开「脚本工作台」。可以载入示例、编辑、保存或删除脚本。输入 JSON 后点击「运行已保存脚本」。试跑使用独立 KV 和空通知宿主，仍可联网。只运行可信代码。
-
----
-
-## 入口规则与钩子
-
-通知从外面进中心之前有**两道闸**：先规则，后钩子。都作用于外部推送（HTTP / WS / `notify.push` / 深链）；通知中心自己产生的卡片（诊断卡、测试卡）不受影响。闸门跑在**投递线程**上——钩子是脚本，可能跑十几秒，不能占着主线程把界面冻住。
-
-### 规则（`settings.json` 的 `ingress.rules`）
+在 `settings.json` 的 `ingress.rules` 中为外部推送设置静态规则。通知中心产生的诊断卡和测试卡不经过这些规则。
 
 ```json
 [{
@@ -340,35 +303,6 @@ curl -s -X PATCH localhost:4770/v1/live/ci -d '{"island":{"text":"60%","icon":"r
 - 匹配字段之间是**与**，`tags` 之内是**或**（命中一个就行）。`group` 精确匹配（trim 后比），`titleContains` / `bodyContains` 不区分大小写。
 - 动作三种：`drop`（整条丢掉，**连历史都不进**）、`rewrite`（改 `title` / `body` / `urgency` / `group` / `tags`，缺席的键不动）、`route`（只改分组）。规则改过的字段照常走归一化闸。
 - 被丢掉的推送：`/v1/push` 返回 `{"outcome":"dropped","id":…}`，`/v1/ask` 立刻回 `{"status":"dropped"}`。
-
-### 钩子（`on_ingress.js`）
-
-把 `on_ingress.js` 放进脚本目录就生效（配置里的 `ingress.hook` 是脚本名，默认 `on_ingress`；文件不在就安静跳过，不报错）。脚本拿到推送的字段 `{title, body, urgency, group?, tags?, actions?, clickUrl?, timeout?}`，返回：
-
-- `{"drop": true}` → 丢掉这条推送；
-- 带字段的对象（`title` / `body` / `urgency` / `group` / `tags` / `timeout` / `actions` / `clickUrl` / `island`）→ 改写后再入中心，缺席的键不动；
-- 别的（`null`、字符串…）→ 照旧推送。
-
-钩子写坏了**不会**让通知消失：照旧推送，错误打一行日志。钩子里 `notify.push` 不会递归再进钩子（规则照跑）。
-
----
-
-## 定时探针
-
-`settings.json` 的 `schedules` 让脚本按计划自动跑——「探针」就是定时去问一句「现在怎么样了」，脚本自己决定推不推通知：
-
-```json
-[{
-  "name": "ci", "script": "ci-status", "everyMinutes": 5, "args": {"repo": "app"},
-  "notifyOnFailure": true
-}, {
-  "name": "日报", "script": "daily-report", "at": "09:30"
-}]
-```
-
-- 两种节奏：`everyMinutes`（钳到 1…1440）与 `at`（每天的 `HH:MM`）。上限 16 条；脚本名不合法或两种节奏都没写的计划不排。
-- 到点在**后台线程**跑脚本（预算 15 秒），成功时安静——通知由脚本自己 `notify.push`。失败推一张诊断卡（`notifyOnFailure: false` 可以关掉），WS 同步发一帧 `{"type":"scheduleRan","name":…,"ok":…}`。
-- 改配置重排计划时，同名的**沿用原来的下次触发时刻**——改设置不该让所有探针立刻重跑一遍。
 
 ---
 
@@ -450,7 +384,6 @@ critical 的通知挂了太久没人理，就转发到别处（值班、短信�
 |---|---|
 | `NC_SETTINGS_PATH` | 改道 `settings.json` |
 | `NC_HISTORY_PATH` | 改道 `history.json` |
-| `NC_SCRIPTS_DIR` | 改道脚本目录 |
 | `NC_ACKS_DIR` | 改道回执目录 |
 
 ---
@@ -461,13 +394,12 @@ critical 的通知挂了太久没人理，就转发到别处（值班、短信�
 |---|---|
 | `~/Library/Application Support/GpuiNc/settings.json` | 设置 |
 | `~/Library/Application Support/GpuiNc/history.json` | 历史快照（`schemaVersion` / `items` / `readIds`） |
-| `~/Library/Application Support/MacDesktopNotify/scripts/` | 用户脚本 `<name>.js` |
 | `~/Library/Application Support/MacDesktopNotify/acks/` | 动作回执 `<token>.json` |
 | `~/Library/Application Support/MacDesktopNotify/api.sock` | Unix socket |
 
 写入一律「临时文件 + rename」原子落盘，权限 `0600`。历史快照读不动时**归档**而不是覆盖（`history-unreadable-<ts>.json`），绝不把坏档静默写成空历史。
 
-`MacDesktopNotify/` 下的三处（脚本目录、回执目录、socket 路径）是**客户端契约**：别的工具（CI 脚本、编辑器插件）按这几个路径读写，改动会让既有客户端失效。设置与历史在本版自己的目录里，不与别的实现互相覆盖。
+`MacDesktopNotify/` 下的两处（回执目录、socket 路径）是**客户端契约**：别的工具（CI 脚本、编辑器插件）按这几个路径读写，改动会让既有客户端失效。设置与历史在本版自己的目录里，不与别的实现互相覆盖。
 
 ### 回执文件格式
 
@@ -515,7 +447,7 @@ clang -fobjc-arc -framework AppKit -framework QuartzCore -framework ServiceManag
 | 文件 | 职责 |
 |---|---|
 | `src/app.rs` | 启动业务线程、监听器和 AppKit 事件循环 |
-| `src/center.rs` | 通知、审批期限、静默、历史、脚本调度和回执 |
+| `src/center.rs` | 通知、审批期限、静默、历史和回执 |
 | `src/native.rs` | NativeUi、展示命令和交互事件 |
 | `native/macos/App.m` | 菜单栏、通知面板、原生窗口和系统集成 |
 | `src/appkit_toast.m` | NSPanel、灵动岛和动画 |
@@ -526,11 +458,9 @@ clang -fobjc-arc -framework AppKit -framework QuartzCore -framework ServiceManag
 
 ## 已知边界
 
-- **本机接口默认开放**。按需设置令牌、关闭 HTTP 或将 `ingress.allowScriptRequests` 设为 `false`。
+- **本机接口默认开放**。按需设置令牌或关闭 HTTP。
 - **`/v1/ask` 占一条连接线程**：提问期间那条连接不干别的，同时最多 16 条（超出 `429`）。等待者由 actor 的寿命时钟叫醒，时钟步长 250ms——超时报答最多晚一步。
 - **深链要 .app 包**：`cargo run` 出来的二进制收不到 `notch-notify://`。
-- **入口钩子拖慢所有推送**：`on_ingress.js` 跑在投递线程上，跑多久推送就等多久（预算 15 秒）。只放轻逻辑；重的轮询请用定时探针。
-- **定时探针最多 16 条**：每条到点占一个脚本并发名额（上限 4），探针太密会互相挤掉（`busy`）。
 - **全局热键的 FFI 没跑过**：解析与 id→动作的映射有单测，Carbon 的注册与回调只验证到「编译 + 链接」。真机上第一次用之前，建议先用 `cmd+shift+alt+s` 这类不常用的组合试一下。
 - **多屏跟随**默认关闭，混合缩放和热插拔仍需多台显示器验收。
 - **单实例靠共享 socket**：启动前探测 `MacDesktopNotify/api.sock`，被占了（另一个实例）就退出。`NC_SOCKET=0` 时没有这道保护——两个实例会抢同一个 TCP 端口。

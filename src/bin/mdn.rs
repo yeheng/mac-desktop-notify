@@ -60,7 +60,6 @@ push / ask 的选项：
                       '标签#primary'    纯回答 + 样式（primary / danger / default）
                       '标签=URL'        打开链接
                       '标签@URL'        回调（App POST 决策过去）
-                      '标签!脚本名'      跑脚本
   --option O        给某个动作加下拉项，可重复：'动作标签:选项[=值]'
   --json '<JSON>'   直接给整份推送体（仍可用 --sensitive）
 
@@ -302,7 +301,7 @@ fn channel_of(parsed: &Parsed) -> Channel {
 
 // ── 推送体 ─────────────────────────────────────────────────────────────
 
-/// 动作的小语法：`标签` / `标签#样式` / `标签=URL` / `标签@URL` / `标签!脚本`。
+/// 动作的小语法：`标签` / `标签#样式` / `标签=URL` / `标签@URL`。
 /// 认不出的分隔符当纯回答——`ask` 才是它真正有用的地方。
 fn parse_action(raw: &str) -> Result<Value, String> {
     let (head, style) = match raw.rsplit_once('#') {
@@ -318,8 +317,8 @@ fn parse_action(raw: &str) -> Result<Value, String> {
         action = json!({ "label": label, "url": target });
     } else if let Some((label, target)) = head.split_once('@') {
         action = json!({ "label": label, "callback": target });
-    } else if let Some((label, target)) = head.split_once('!') {
-        action = json!({ "label": label, "script": target });
+    } else if head.contains('!') {
+        return Err("已移除脚本动作，请使用回调或纯回答".into());
     } else {
         action = json!({ "label": head, "reply": true });
     }

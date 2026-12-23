@@ -2,7 +2,7 @@
 //!
 //! 移植 Swift `PushValidator.swift`：「截断而非拒绝」的哲学——超长标题、
 //! 正文、标签都截断；NaN/Inf timeout 视为未提供（它会毒化后面的每一个
-//! JSONEncoder）；一个动作不合法只丢自己，推送永不因动作失败。
+//! JSONEncoder）；旧版脚本动作必须显式拒绝，避免误用其他出口。
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::model::{
     ActionKind, ActionOption, ActionStyle, CardPayload, LivePatch, NotificationAction, StatusLine,
-    Urgency, now_secs, truncate, valid_action_url, valid_bundle_id, valid_open_url, valid_script,
+    Urgency, now_secs, truncate, valid_action_url, valid_bundle_id, valid_open_url,
 };
 use crate::url_ingress::parse_ack;
 
@@ -29,12 +29,18 @@ pub const MAX_GROUP_LENGTH: usize = 64;
 pub const MAX_TAGS: usize = 8;
 pub const MAX_TAG_LENGTH: usize = 24;
 
-/// 脚本推送在回填落地前的占位标题（Swift `⏳ 脚本生成中：<name>`）。
-/// 发送方没给 title 时先用它上屏，脚本返回的 title 再盖掉。
-pub const PENDING_PREFIX: &str = "⏳ 脚本生成中";
+pub(crate) const SCRIPT_REMOVED: &str = "已移除内置脚本，请使用普通通知或回调";
 
-pub fn pending_title(script: &str) -> String {
-    format!("{PENDING_PREFIX}：{script}")
+fn reject_scripts(script: Option<&str>, actions: Option<&[Value]>) -> Result<(), (u16, Value)> {
+    if script.is_some()
+        || actions
+            .unwrap_or_default()
+            .iter()
+            .any(|a| !a["script"].is_null())
+    {
+        return Err(error(400, SCRIPT_REMOVED, Some("script")));
+    }
+    Ok(())
 }
 
 pub fn norm_title(raw: &str) -> String {
@@ -69,31 +75,22 @@ pub fn norm_native(raw: Option<&Value>) -> Option<bool> {
 }
 
 /// 原始 JSON 动作 → model。label trim/截断且非空；kind 按
-/// script → callback → url → reply 优先级取第一个有效值；Url 按钮的批注意图来自
+/// callback → url → reply 优先级取第一个有效值；Url 按钮的批注意图来自
 /// ack URL，其余来自 `input` 标志；最多 3 个存活。推送永不因动作失败。
-pub fn norm_actions(raw: &[Value]) -> Vec<NotificationAction> {
+fn norm_actions(raw: &[Value]) -> Vec<NotificationAction> {
     raw.iter()
         .filter_map(|a| {
             let label = truncate(a["label"].as_str()?.trim(), MAX_ACTION_LABEL_LENGTH);
             if label.is_empty() {
                 return None;
             }
-            let kind = a["script"]
+            let kind = a["callback"]
                 .as_str()
-                .filter(|s| valid_script(s))
-                .map(|name| ActionKind::Script {
-                    name: name.to_owned(),
-                    args: (!a["args"].is_null()).then(|| a["args"].clone()),
+                .filter(|s| {
+                    url::Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
                 })
-                .or_else(|| {
-                    a["callback"]
-                        .as_str()
-                        .filter(|s| {
-                            url::Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
-                        })
-                        .map(|url| ActionKind::Callback {
-                            url: url.to_owned(),
-                        })
+                .map(|url| ActionKind::Callback {
+                    url: url.to_owned(),
                 })
                 .or_else(|| {
                     a["url"]
@@ -119,7 +116,7 @@ pub fn norm_actions(raw: &[Value]) -> Vec<NotificationAction> {
                 ActionKind::FocusApp { .. } => false,
                 _ => truthy(&a["input"]),
             };
-            // 选项只挂在决策上（callback / script / ack URL / 纯回答）；
+            // 选项只挂在决策上（callback / ack URL / 纯回答）；
             // 普通网页链接带不回去，丢掉。
             let options = if kind.is_decision() {
                 norm_options(a.get("options"))
@@ -256,21 +253,10 @@ pub fn validate(body: &[u8]) -> Result<CardPayload, (u16, Value)> {
     {
         return Err(error(400, "请求体不是合法 JSON", None));
     }
-    if push.script.as_deref().is_some_and(|s| !valid_script(s)) {
-        return Err(error(
-            400,
-            "script 名非法（仅字母数字与 -_，最长 64）",
-            Some("script"),
-        ));
-    }
-    let mut title = norm_title(&push.title.unwrap_or_default());
+    reject_scripts(push.script.as_deref(), push.actions.as_deref())?;
+    let title = norm_title(&push.title.unwrap_or_default());
     if title.is_empty() {
-        match &push.script {
-            // §2.1：脚本推送的 title 可以为空——脚本会回填；占位标题让消息
-            // 立即落地。
-            Some(script) => title = pending_title(script),
-            None => return Err(error(400, "title 参数缺失或为空", Some("title"))),
-        }
+        return Err(error(400, "title 参数缺失或为空", Some("title")));
     }
     // blocks 只是入口糖：脱糖成规范 Markdown 正文，模型只保留一种正文表示
     // （Swift BlockDTO）。类型 trim 后小写匹配，code 变围栏且去掉尾部换行，
@@ -341,7 +327,6 @@ pub fn validate(body: &[u8]) -> Result<CardPayload, (u16, Value)> {
         read: false,
         click_url: push.click_url.filter(|s| valid_open_url(s)),
         island: norm_island(push.island),
-        script: push.script,
         occurrences: 1,
         native: norm_native(push.native.as_ref()),
         withheld: false,
@@ -360,6 +345,7 @@ struct LivePatchDto {
     body: Option<String>,
     island: Option<Value>,
     actions: Option<Vec<Value>>,
+    script: Option<String>,
 }
 
 /// 补丁入口。认不出的字段忽略（与推送同款宽容），但一个可更新字段都没有
@@ -373,6 +359,7 @@ pub fn validate_patch(body: &[u8]) -> Result<LivePatch, (u16, Value)> {
 fn validate_patch_inner(body: &[u8]) -> Result<(LivePatch, Vec<String>), (u16, Value)> {
     let dto: LivePatchDto =
         serde_json::from_slice(body).map_err(|_| error(400, "请求体不是合法 JSON", None))?;
+    reject_scripts(dto.script.as_deref(), dto.actions.as_deref())?;
     if dto
         .actions
         .as_deref()
@@ -503,9 +490,15 @@ mod tests {
     }
 
     #[test]
-    fn script_push_without_title_gets_the_placeholder() {
-        let item = validate_json(json!({"script": "ci"})).unwrap();
-        assert_eq!(item.title, pending_title("ci"));
+    fn reject_legacy_scripts_before_action_fallback() {
+        for body in [
+            json!({"script":"ci"}),
+            json!({"title":"t","script":"ci"}),
+            json!({"title":"t","actions":[{"label":"a","script":"ci","reply":true,"callback":"https://c.example"}]}),
+        ] {
+            assert_eq!(validate_json(body.clone()).unwrap_err().0, 400);
+            assert_eq!(patch_json(body).unwrap_err().0, 400);
+        }
     }
 
     fn patch_json(value: Value) -> Result<LivePatch, (u16, Value)> {
@@ -555,15 +548,15 @@ mod tests {
     #[test]
     fn action_xor_is_structural_and_resolves_by_precedence() {
         let item = validate_json(json!({"title":"x","actions":[
-            {"label":"a","script":"ok","callback":"https://c.example","url":"https://u.example"},
+            {"label":"a","callback":"https://c.example","url":"https://u.example"},
             {"label":"b","callback":"file:///etc/passwd"},
             {"label":"c","url":"https://u.example","input":1}
         ]}))
         .unwrap();
         assert!(matches!(
-            item.actions[0].kind,
-            ActionKind::Script { ref name, .. } if name == "ok"
-        ));
+                    item.actions[0].kind,
+        ActionKind::Callback { ref url } if url == "https://c.example"
+                ));
         assert_eq!(item.actions.len(), 2);
         assert!(matches!(
             item.actions[1].kind,
@@ -615,7 +608,7 @@ mod tests {
                 {"label":"  "},
                 {"value":"no-label"}
             ]},
-            {"label":"run","script":"ci","style":"danger","options":[{"label":"快跑","value":"fast"}]},
+            {"label":"run","reply":true,"style":"danger","options":[{"label":"快跑","value":"fast"}]},
             {"label":"open","url":"https://u.example","options":[{"label":"x"}]}
         ]}))
         .unwrap();

@@ -47,15 +47,6 @@ pub trait ApiBridge: Send + Sync + 'static {
     fn status(&self) -> Option<StatusSnapshot>;
     /// 历史全量 + 已读 id 集（/v1/history 与 unreadCount 的数据源）。
     fn history(&self) -> Option<(Vec<CardPayload>, Vec<uuid::Uuid>)>;
-    /// 同步跑一个用户脚本。失败也是载荷里的 `ok: false`，不是 HTTP 错误。
-    fn exec_script(&self, script: &str, input: Option<Value>, timeout_ms: Option<i64>) -> Value {
-        let _ = (input, timeout_ms);
-        json!({
-            "ok": false,
-            "error": format!("找不到脚本 `{script}`"),
-            "logs": [],
-        })
-    }
     /// `/v1/ask`：上屏并阻塞到用户决策、卡片离屏或 `wait` 到期。
     /// 默认实现没有等待者机制——回 `None`，路由层回 503。
     fn ask(&self, item: CardPayload, wait: Duration) -> Option<AskOutcome> {
@@ -111,14 +102,6 @@ impl ApiBridge for Bridge {
 
     fn history(&self) -> Option<(Vec<CardPayload>, Vec<uuid::Uuid>)> {
         Bridge::history(self).map(|snapshot| (snapshot.items, snapshot.read_ids))
-    }
-
-    fn exec_script(&self, script: &str, input: Option<Value>, timeout_ms: Option<i64>) -> Value {
-        self.run_script(
-            script,
-            input.unwrap_or_else(|| json!({})),
-            crate::script::clamp_exec_timeout(timeout_ms),
-        )
     }
 }
 
@@ -329,8 +312,7 @@ pub fn is_allowed_origin(origin: &str) -> bool {
 /// 浏览器发起的跨站 POST 一定带 Origin；不带 Origin 的是命令行客户端
 /// （curl、脚本），它们不受浏览器同源策略约束，放行。闸门对所有方法
 /// 生效，不只 WS 升级：只有 WS 有 Origin 闸的话，任何网页都能用简单
-/// POST 打 `/v1/push`（往桌面弹通知）、`/v1/clear`（清历史）、
-/// `/v1/exec`（跑脚本）——Host 头挡不住这个，浏览器发的就是 127.0.0.1。
+/// POST 打 `/v1/push` 或 `/v1/clear`。
 pub fn origin_gate(headers: &HashMap<String, String>) -> bool {
     match headers.get("origin") {
         Some(origin) => is_allowed_origin(origin),
@@ -401,14 +383,6 @@ struct ClearDto {
 struct SilenceDto {
     minutes: Option<i64>,
     group: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ExecDto {
-    script: String,
-    input: Option<Value>,
-    timeout_ms: Option<i64>,
 }
 
 pub fn default_silence_minutes() -> i64 {
@@ -565,13 +539,7 @@ pub fn history_item_dto(item: &CardPayload, read: bool) -> HistoryItemDto {
 fn known_path(path: &str) -> bool {
     matches!(
         path,
-        "/v1/push"
-            | "/v1/ask"
-            | "/v1/clear"
-            | "/v1/exec"
-            | "/v1/silence"
-            | "/v1/history"
-            | "/v1/status"
+        "/v1/push" | "/v1/ask" | "/v1/clear" | "/v1/silence" | "/v1/history" | "/v1/status"
     ) || live_group(path).is_some()
         || path.starts_with("/v1/tasks/")
 }
@@ -736,18 +704,6 @@ pub fn route(
                 },
             }
         }
-        ("POST", "/v1/exec") => {
-            let Some(body) = body else {
-                return validator::error(400, "请求体不是合法 JSON", None);
-            };
-            match serde_json::from_slice::<ExecDto>(body) {
-                Ok(dto) => (
-                    200,
-                    bridge.exec_script(&dto.script, dto.input, dto.timeout_ms),
-                ),
-                Err(_) => validator::error(400, "请求体不是合法 JSON", None),
-            }
-        }
         ("POST", "/v1/silence") => {
             // 无体/空体 = 一小时（菜单项同款默认）；有体必须解析。
             let (minutes, group) = match body.filter(|b| !b.is_empty()) {
@@ -858,8 +814,6 @@ struct WsCommand {
     click_url: Option<String>,
     tags: Option<Vec<Value>>,
     native: Option<Value>,
-    input: Option<Value>,
-    timeout_ms: Option<i64>,
     minutes: Option<i64>,
     /// 故意不收窄成 f64：给错类型时要报「waitTimeout 必须是数字」，不是「帧不是合法 JSON」。
     wait_timeout: Option<Value>,
@@ -890,6 +844,9 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
     };
     let ref_id = cmd.ref_.clone();
     let ref_id = ref_id.as_deref();
+    if cmd.script.is_some() || cmd.op == "exec" {
+        return ws_result_error(ref_id, validator::SCRIPT_REMOVED);
+    }
     match cmd.op.as_str() {
         "push" => {
             // 帧 → 同一 push 管线的 JSON 体（HTTP 门同款 validate）。
@@ -903,7 +860,6 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
                 "actions": cmd.actions.unwrap_or_default(),
                 "blocks": cmd.blocks,
                 "island": cmd.island,
-                "script": cmd.script,
                 "clickUrl": cmd.click_url,
                 "tags": cmd.tags.unwrap_or_default(),
                 "native": cmd.native,
@@ -944,21 +900,6 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
             bridge.send(Command::Clear(validator::norm_group(cmd.group.as_deref())));
             ws_result(ref_id, true)
         }
-        "exec" => {
-            let Some(script) = cmd.script.as_deref() else {
-                return ws_result_error(ref_id, "缺少 script");
-            };
-            let outcome = bridge.exec_script(script, cmd.input.clone(), cmd.timeout_ms);
-            let mut v = ws_result(ref_id, outcome["ok"].as_bool().unwrap_or(false));
-            if let Some(error) = outcome.get("error") {
-                v["error"] = error.clone();
-            }
-            if let Some(result) = outcome.get("result") {
-                v["result"] = result.clone();
-            }
-            v["logs"] = outcome.get("logs").cloned().unwrap_or_else(|| json!([]));
-            v
-        }
         "ask" => {
             // WS 不阻塞：结果帧先回「已上屏」，结局稍后走 `askResult` 帧。
             let body = json!({
@@ -971,7 +912,6 @@ pub fn handle_ws_command(bridge: &Arc<dyn ApiBridge>, text: &str) -> Value {
                 "actions": cmd.actions.unwrap_or_default(),
                 "blocks": cmd.blocks,
                 "island": cmd.island,
-                "script": cmd.script,
                 "clickUrl": cmd.click_url,
                 "tags": cmd.tags.unwrap_or_default(),
                 "native": cmd.native,
@@ -1261,7 +1201,7 @@ fn handle_connection<S: RawStream>(
     }
     // 跨站防御（CSRF）：带 Origin 的请求必须来自本机。浏览器发起的跨站
     // POST 一定带 Origin；不带的是命令行客户端，放行。没有这道闸时，
-    // 任意网页都能往桌面推通知、清历史、跑脚本——Host 头挡不住它，
+    // 任意网页都能往桌面推通知、清历史——Host 头挡不住它，
     // 浏览器发的 Host 就是 127.0.0.1。
     if !remote && !origin_gate(&head.headers) {
         let body = r#"{"error":"非本机 Origin，请求被拒绝"}"#.as_bytes();
@@ -2078,56 +2018,18 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn exec_runs_the_script_and_returns_its_value() {
-        let dir = std::env::temp_dir().join(format!("gpui-nc-exec-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("sum.js"),
-            "console.log(input.a); return input.a + input.b;",
-        )
-        .unwrap();
-        let scripts = std::sync::Arc::new(crate::script::ScriptEngine::new(dir));
-        let (bridge, _requests) = crate::center::Bridge::channel(scripts);
-        let d: Arc<dyn ApiBridge> = Arc::new(bridge);
-        let (status, v) = route(
-            &d,
-            "POST",
-            "/v1/exec",
-            &HashMap::new(),
-            Some(r#"{"script":"sum","input":{"a":1,"b":2},"timeoutMs":50}"#.as_bytes()),
-        );
-        assert_eq!(status, 200);
-        assert_eq!(v["ok"], true);
-        assert_eq!(v["result"], 3);
-        assert_eq!(v["logs"], json!(["1"]));
-        // 坏 JSON / 无体是 400。脚本失败仍是 200。
-        let (status, _) = route(&d, "POST", "/v1/exec", &HashMap::new(), Some(b"not json"));
-        assert_eq!(status, 400);
-        let (status, _) = route(&d, "POST", "/v1/exec", &HashMap::new(), None);
-        assert_eq!(status, 400);
-        let (status, missing) = route(
-            &d,
-            "POST",
-            "/v1/exec",
-            &HashMap::new(),
-            Some(br#"{"script":"missing"}"#),
-        );
-        assert_eq!(status, 200);
-        assert_eq!(missing["ok"], false);
-        assert!(missing["error"].as_str().unwrap().contains("missing"));
-
-        let v = handle_ws_command(
-            &d,
-            r#"{"op":"exec","ref":"e1","script":"sum","input":{"a":4,"b":5}}"#,
-        );
-        assert_eq!(v["type"], "result");
-        assert_eq!(v["ref"], "e1");
-        assert_eq!(v["ok"], true);
-        assert_eq!(v["result"], 9);
-        assert!(v["logs"].is_array());
-        let v = handle_ws_command(&d, r#"{"op":"exec","ref":"e2"}"#);
-        assert_eq!(v["ok"], false);
-        assert_eq!(v["error"], "缺少 script");
+    fn retired_script_requests_fail() {
+        let b = bridge();
+        let d = as_dyn(&b);
+        assert_eq!(route(&d, "POST", "/v1/exec", &HashMap::new(), None).0, 404);
+        for op in ["push", "ask", "update", "exec"] {
+            let v = handle_ws_command(
+                &d,
+                &json!({"op":op,"script":"ci","ref":"old","title":"x"}).to_string(),
+            );
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["ref"], "old");
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -2429,15 +2331,11 @@ mod wire_tests {
 
     /// 跨站请求防御：网页发起的简单 POST（Content-Type: text/plain，免预检）
     /// 带着外站 Origin 打本地接口，必须被拒。没有这道闸时，任何网页都能往
-    /// 用户桌面推通知、清历史、跑脚本。
+    /// 用户桌面推通知、清历史。
     #[::core::prelude::v1::test]
     fn http_rejects_cross_origin_requests_on_every_door() {
         let (port, bridge) = tcp_server();
-        for (path, body) in [
-            ("/v1/push", r#"{"title":"csrf"}"#),
-            ("/v1/clear", "{}"),
-            ("/v1/exec", "{}"),
-        ] {
+        for (path, body) in [("/v1/push", r#"{"title":"csrf"}"#), ("/v1/clear", "{}")] {
             let (status, _, response) = http(
                 port,
                 &post_request_with_origin(path, body, "https://evil.example.com"),
@@ -2871,11 +2769,13 @@ mod wire_tests {
 
     #[::core::prelude::v1::test]
     fn ws_ask_obeys_ingress_before_reporting_pending() {
-        let scripts = Arc::new(crate::script::ScriptEngine::new(std::env::temp_dir()));
-        let (bridge, _requests) = Bridge::channel(scripts);
-        bridge.set_ingress(&serde_json::from_value(json!({
-            "hook":null, "rules":[{"name":"quiet","match":{"group":"ci"},"action":{"action":"drop"}}]
-        })).unwrap());
+        let (bridge, _requests) = Bridge::channel();
+        bridge.set_ingress(
+            &serde_json::from_value(json!({
+                "rules":[{"name":"quiet","match":{"group":"ci"},"action":{"action":"drop"}}]
+            }))
+            .unwrap(),
+        );
         let api: Arc<dyn ApiBridge> = Arc::new(bridge);
         let result = handle_ws_command(&api, r#"{"op":"ask","title":"test","group":"ci"}"#);
         assert_eq!(result["pending"], false);

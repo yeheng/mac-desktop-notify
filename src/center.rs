@@ -1,4 +1,4 @@
-//! 串行处理来自 API、脚本和原生客户端的业务请求。
+//! 串行处理来自 API 和原生客户端的业务请求。
 use crate::native::{Runtime, UiCommand};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,9 +15,8 @@ use crate::dwell::{DwellPolicy, DwellTiming};
 use crate::history::NotificationLog;
 use crate::history_store::{HistoryLoadOutcome, NotificationHistoryStore};
 use crate::hub::Hub;
-use crate::ingress::{Gate, GateOutcome, IngressConfig, SharedConfig};
+use crate::ingress::{GateOutcome, IngressConfig, SharedConfig};
 use crate::model::*;
-use crate::script::{self, ScriptEngine, ScriptHost, ScriptOutput};
 use crate::url_ingress::parse_ack;
 
 /// 寿命与调度检查步长。横幅用当前截止时间绘制倒计时。
@@ -66,7 +65,7 @@ impl LiveCard {
 pub enum AskOutcome {
     /// 用户选了动作，决策也已送达（回执落盘 / callback 成功 / 纯回答）。
     Decided(ActionResolution),
-    /// 用户选了动作，但回传没送到：callback 失败、脚本失败、回执写盘失败。
+    /// 用户选了动作，但回传没送到：callback 失败、回执写盘失败。
     /// 决策本身在历史里，卡片上带「重试」。
     Failed(ActionResolution),
     /// 卡片离屏，没人做决策：超时、关闭、被同组顶替、被清掉、被删。
@@ -75,7 +74,7 @@ pub enum AskOutcome {
     Withheld,
     /// 等的人先超时了，决策还没发生。
     TimedOut,
-    /// 入口闸门（规则 / 钩子）把它丢了：这张卡从不存在。
+    /// 入口闸门把它丢了：这张卡从不存在。
     Dropped,
 }
 
@@ -148,7 +147,7 @@ pub enum Command {
         patch: Box<LivePatch>,
         reply: Option<mpsc::Sender<bool>>,
     },
-    /// 原地改**指定 id** 的那一张（脚本的 `notify.update`）。带 reply 时
+    /// 原地改**指定 id** 的那一张。带 reply 时
     /// 同步回「改没改到」。
     UpdateCard {
         id: Uuid,
@@ -167,7 +166,7 @@ pub enum Command {
     },
     /// 立刻结束一张阻塞卡的占屏，改跑稍后倒计时。已经有倒计时的卡不动。
     Snooze(Uuid),
-    /// 按保存的决策原样重发失败的 callback / script（卡片或历史里的「重试」）。
+    /// 按保存的决策原样重发失败的 callback（卡片或历史里的「重试」）。
     RetryAction(Uuid),
     /// 点击一条消息（横幅本体 / 历史行）：有 clickUrl 打开，并标已读。
     Tap(Uuid),
@@ -240,48 +239,30 @@ pub enum ConfigSaveState {
 #[derive(Clone)]
 pub struct Bridge {
     pub(crate) tx: mpsc::Sender<Request>,
-    scripts: Arc<ScriptEngine>,
-    /// 入口闸门：规则 + `on_ingress.js` 钩子。跑在**投递线程**上——
-    /// 钩子是脚本，可能跑十几秒，不能占着业务线程。
-    gate: Arc<Gate>,
+    gate: SharedConfig,
 }
 
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Bridge {
-    pub fn channel(scripts: Arc<ScriptEngine>) -> (Self, mpsc::Receiver<Request>) {
+    pub fn channel() -> (Self, mpsc::Receiver<Request>) {
         let (tx, rx) = mpsc::channel();
-        let gate = Arc::new(Gate::new(
-            Arc::new(SharedConfig::default()),
-            scripts.clone(),
-        ));
-        (Self { tx, scripts, gate }, rx)
+        (
+            Self {
+                tx,
+                gate: SharedConfig::default(),
+            },
+            rx,
+        )
     }
 
     /// 换一份入口配置（设置面板改完立即生效）。
     pub fn set_ingress(&self, config: &IngressConfig) {
-        self.gate.set_config(config.clone());
+        self.gate.set(config.clone());
     }
 
-    /// 入口闸门：规则 → 钩子。
     pub(crate) fn gate_pass(&self, item: CardPayload) -> GateOutcome {
-        let mut host = BridgeHost {
-            bridge: Some(self.clone()),
-        };
-        self.gate.run(item, &mut host)
-    }
-
-    /// `/v1/exec` 与 WS exec：在调用线程里同步跑完。`notify.push` 再绕回 actor。
-    pub fn run_script(&self, name: &str, input: Value, timeout: Duration) -> Value {
-        if !self.gate.allows_scripts() {
-            return json!({"ok":false,"error":"接口调用脚本已禁用","logs":[]});
-        }
-        let mut host = BridgeHost {
-            bridge: Some(self.clone()),
-        };
-        self.scripts
-            .execute(name, input, timeout, &mut host)
-            .to_exec_json()
+        self.gate.run(item)
     }
 
     pub fn send(&self, cmd: Command) -> bool {
@@ -298,7 +279,7 @@ impl Bridge {
     /// 正在退出）——与 `Withheld` 分开：后者是静默闸门拦下、确实只入了
     /// 历史。分不清就会把“没送出去”说成“送出去了”。
     ///
-    /// 入口闸门（规则 + 钩子）在这里跑：投递线程，不占业务线程。
+    /// 入口闸门在这里跑：投递线程，不占业务线程。
     pub fn deliver(&self, item: CardPayload) -> Option<PushOutcome> {
         let item = match self.gate_pass(item) {
             GateOutcome::Pass(item) => *item,
@@ -375,8 +356,6 @@ pub struct NotificationCenter {
     group_silence: BTreeMap<String, Instant>,
     timing: DwellTiming,
     hub: Arc<Hub>,
-    scripts: Arc<ScriptEngine>,
-    /// 脚本里的 `notify.push` / `notify.clear` 要绕回这条桥。测试不挂也能回填。
     pub bridge: Option<Bridge>,
     last_unread: Option<usize>,
     pub(crate) ticking: bool,
@@ -388,8 +367,6 @@ pub struct NotificationCenter {
     waiters: HashMap<Uuid, Vec<Waiter>>,
     /// 上一步时钟看到的「是否在定时静默窗口里」。只用来发现边界跨越。
     quiet_now: bool,
-    /// 定时探针的下次触发时刻。
-    scheduler: crate::schedule::Scheduler,
     save_pending: bool,
     save_task: Option<std::thread::JoinHandle<()>>,
     config_save_pending: bool,
@@ -405,7 +382,6 @@ impl NotificationCenter {
         hub: Arc<Hub>,
         store: NotificationHistoryStore,
         settings_path: PathBuf,
-        scripts: Arc<ScriptEngine>,
     ) -> Self {
         let mut log = NotificationLog::with_limit(config.history_limit);
         match store.load() {
@@ -450,14 +426,12 @@ impl NotificationCenter {
             group_silence: BTreeMap::new(),
             timing,
             hub,
-            scripts,
             bridge: None,
             last_unread: Some(unread),
             ticking: false,
             last_removed: Vec::new(),
             waiters: HashMap::new(),
             quiet_now: false,
-            scheduler: crate::schedule::Scheduler::default(),
             save_pending: false,
             save_task: None,
             config_save_pending: false,
@@ -466,6 +440,7 @@ impl NotificationCenter {
             mirrored: 0,
         };
         center.update_next_reminder();
+        center.start_ticker();
         center.broadcast_unread();
         center
     }
@@ -550,15 +525,6 @@ impl NotificationCenter {
         self.mirrored
     }
 
-    /// 把配置里的计划排进调度器。同名的沿用原来的时刻——改配置不该让
-    /// 所有探针立刻重跑一遍。
-    pub fn sync_schedules(&mut self, cx: &mut Runtime) {
-        let now = cx.now();
-        self.scheduler
-            .sync(&self.config.schedules, now, crate::schedule::local_minute());
-        self.start_ticker();
-    }
-
     /// 换一份配置：能立刻生效的当场生效，落盘的防抖后写回设置文件。
     ///
     /// 越界值在这里被 `sanitize` 收回合法区间——设置面板是唯一写入口，
@@ -584,15 +550,11 @@ impl NotificationCenter {
                 enabled: self.config.launch_at_login,
             });
         }
-        // 入口规则与钩子：桥上那份共享配置当场换掉，下一条推送就按新的来。
+        // 入口规则：桥上那份共享配置当场换掉，下一条推送就按新的来。
         if previous.ingress != self.config.ingress
             && let Some(bridge) = &self.bridge
         {
             bridge.set_ingress(&self.config.ingress);
-        }
-        // 定时探针：计划变了就重排。同名的沿用原来的下次触发时刻。
-        if previous.schedules != self.config.schedules {
-            self.sync_schedules(cx);
         }
         cx.configure(&self.config);
         if previous.history_limit != self.config.history_limit
@@ -750,7 +712,6 @@ impl NotificationCenter {
         }
     }
 
-    /// 脚本宿主要能把 `notify.push` 送回 actor。泵起来之后再挂。
     pub fn attach_bridge(&mut self, bridge: Bridge) {
         bridge.set_ingress(&self.config.ingress);
         self.bridge = Some(bridge);
@@ -788,11 +749,6 @@ impl NotificationCenter {
     }
 
     fn deliver(&mut self, mut item: CardPayload, cx: &mut Runtime) -> PushOutcome {
-        // 脚本先落地，回填在后台盖字段。卡片上不留 script，避免重启后再跑一遍。
-        if !self.config.ingress.allow_script_requests && item.script.is_some() {
-            return PushOutcome::Dropped;
-        }
-        let script_name = item.script.take();
         // 发送方带的 withheld 不作数。闸门判定之后才写。
         item.withheld = false;
         // 分组顶替：同组旧消息（屏上与历史）先走，×N 累计继承。
@@ -865,9 +821,6 @@ impl NotificationCenter {
             })
             .to_string(),
         );
-        if let Some(name) = script_name {
-            self.schedule_backfill(name, item, cx);
-        }
         outcome
     }
 
@@ -926,7 +879,7 @@ impl NotificationCenter {
     }
 
     /// 决策有了着落：WS 发一帧 `decision`，等待者按投递状态叫醒。
-    /// callback / 脚本还在跑（Pending）时只发帧——等待者要的是结局，
+    /// callback 还在跑（Pending）时只发帧——等待者要的是结局，
     /// 不是「用户点过了」。
     fn announce_decision(&mut self, id: Uuid, resolution: &ActionResolution) {
         let mut frame = json!({ "type": "decision", "id": id.to_string() });
@@ -940,93 +893,6 @@ impl NotificationCenter {
         self.wake_waiters(id, outcome);
     }
 
-    /// 回填不堵投递：卡片已经在历史里，脚本回来再按 id 改它。
-    /// 这期间被顶替或删掉的卡片不再复活。
-    fn schedule_backfill(&self, name: String, item: CardPayload, cx: &mut Runtime) {
-        let id = item.id;
-        let input = script::backfill_input(&item);
-        let engine = self.scripts.clone();
-        let bridge = self.bridge.clone();
-        cx.work(move || {
-            let mut host = BridgeHost { bridge };
-            let output = engine.execute(&name, input, script::JOB_TIMEOUT, &mut host);
-            move |center, cx| center.finish_backfill(id, output, cx)
-        });
-    }
-
-    fn finish_backfill(&mut self, id: Uuid, output: ScriptOutput, cx: &mut Runtime) {
-        let Some(original) = self.find_item(id) else {
-            return;
-        };
-        if original.task_state.is_some_and(|state| !state.active()) || original.resolution.is_some()
-        {
-            return;
-        }
-        let next = match output.ok {
-            true => match script::apply_backfill(&original, &output.value) {
-                Ok(item) => item,
-                Err(error) => failed_script_card(&original, &error, &output.logs),
-            },
-            false => failed_script_card(
-                &original,
-                output.error.as_deref().unwrap_or("脚本失败"),
-                &output.logs,
-            ),
-        };
-        self.rewrite(next, cx);
-    }
-
-    /// 点了 script 动作：卡片已经退役，钩子在后台跑。结局回到 `finish_hook`。
-    fn schedule_hook(
-        &self,
-        name: String,
-        args: Option<Value>,
-        label: String,
-        decision: &Decision,
-        item: &CardPayload,
-        cx: &mut Runtime,
-    ) {
-        let id = item.id;
-        let input = script::hook_input(
-            &label,
-            decision.comment.as_deref(),
-            decision.option.as_ref(),
-            args.as_ref(),
-            item,
-        );
-        let engine = self.scripts.clone();
-        let bridge = self.bridge.clone();
-        let script_name = name.clone();
-        cx.work(move || {
-            let mut host = BridgeHost { bridge };
-            let output = engine.execute(&name, input, script::JOB_TIMEOUT, &mut host);
-            move |center, cx| center.finish_hook(id, label, script_name, output, cx)
-        });
-    }
-
-    /// 按钮钩子的结局：成功只把决策标成已执行；失败记下原因，并另推一张带
-    /// 「重试」的诊断卡。
-    fn finish_hook(
-        &mut self,
-        id: Uuid,
-        label: String,
-        script_name: String,
-        output: ScriptOutput,
-        cx: &mut Runtime,
-    ) {
-        if output.ok {
-            self.set_delivery(id, DeliveryState::Done, cx);
-            return;
-        }
-        let reason = output.error.unwrap_or_else(|| "脚本失败".into());
-        let body = script::failure_markdown(
-            &format!("动作「{label}」的脚本 `{script_name}` 失败：{reason}"),
-            &output.logs,
-        );
-        self.delivery_failed(id, reason, "脚本未执行", body, cx);
-    }
-
-    /// 一次决策的投递状态变了（callback / 脚本钩子的结局回来）。
     fn set_delivery(&mut self, id: Uuid, delivery: DeliveryState, cx: &mut Runtime) {
         let updated = self.log.get_mut(id).and_then(|item| {
             let resolution = item.resolution.as_mut()?;
@@ -1045,7 +911,7 @@ impl NotificationCenter {
 
     /// 决策没送出去：历史里记下原因，并推一张指向这次决策的诊断卡——
     /// 卡上的「重试」会带着原选项和原批注再发一次。
-    /// 历史里只记原因的第一行（脚本错误带多行堆栈）；完整内容在诊断卡正文里。
+    /// 历史里只记原因的第一行；完整内容在诊断卡正文里。
     fn delivery_failed(
         &mut self,
         id: Uuid,
@@ -1073,8 +939,8 @@ impl NotificationCenter {
         let item = self.log.get(id)?;
         let resolution = item.resolution.as_ref()?;
         let action = item.actions.get(resolution.action_index)?;
-        if !self.config.ingress.allow_script_requests
-            && matches!(action.kind, ActionKind::Script { .. })
+        if resolution.label != action.label
+            || matches!(action.kind, ActionKind::LegacyScript { .. })
         {
             return None;
         }
@@ -1122,8 +988,7 @@ impl NotificationCenter {
 
     /// 原地改**某一张**卡（按 id），屏上和历史一起改。
     ///
-    /// `notify.update` 走这里：脚本知道卡的 id，要改的是那一张，不是同组的
-    /// 最新一张。卡不在屏上（已经走了）就只改历史——脚本可能晚了几秒才回来。
+    /// 按 id 更新指定通知，已离屏时只改历史。
     fn update_card(&mut self, id: Uuid, patch: LivePatch, cx: &mut Runtime) -> bool {
         let index = self.live.iter().position(|card| card.item.id == id);
         let current = self
@@ -1361,9 +1226,7 @@ impl NotificationCenter {
     }
 
     pub(crate) fn action_available(&self, item: &CardPayload, action: &NotificationAction) -> bool {
-        if !self.config.ingress.allow_script_requests
-            && matches!(action.kind, ActionKind::Script { .. })
-        {
+        if matches!(action.kind, ActionKind::LegacyScript { .. }) {
             return false;
         }
         !action.kind.is_decision()
@@ -1640,11 +1503,6 @@ impl NotificationCenter {
         }) else {
             return;
         };
-        if !self.config.ingress.allow_script_requests
-            && matches!(action.kind, ActionKind::Script { .. })
-        {
-            return;
-        }
         if matches!(action.kind, ActionKind::Reply)
             && (self.ask_has_ended(card)
                 || self
@@ -1668,7 +1526,7 @@ impl NotificationCenter {
             comment: ack_store::normalize_comment(decision.comment),
             ..decision
         };
-        // URL / 回执是同步动作，落盘即有结果；callback 与脚本在后台完成，
+        // URL / 回执是同步动作，落盘即有结果；callback 在后台完成，
         // 结局由 `set_delivery` 写回。
         let delivery = match &action.kind {
             ActionKind::Url { url } => match parse_ack(url) {
@@ -1684,17 +1542,7 @@ impl NotificationCenter {
                 self.send_callback(url.clone(), &action, item.id, &decision, cx);
                 DeliveryState::Pending
             }
-            ActionKind::Script { name, args } => {
-                self.schedule_hook(
-                    name.clone(),
-                    args.clone(),
-                    action.label.clone(),
-                    &decision,
-                    &item,
-                    cx,
-                );
-                DeliveryState::Pending
-            }
+            ActionKind::LegacyScript { .. } => return,
             // 纯回答：没有出口可失败，决策即送达。
             ActionKind::Reply => DeliveryState::Done,
             // 切应用：不是决策，没有东西要回传；点一次切一次。
@@ -1705,7 +1553,7 @@ impl NotificationCenter {
                 DeliveryState::Done
             }
         };
-        // 只有决策（callback / 脚本 / ack / 纯回答）写进历史：普通链接点几次都行，
+        // 只有决策（callback / ack / 纯回答）写进历史：普通链接点几次都行，
         // 记下来只会让按钮在点过一次之后被禁用。
         if action.kind.is_decision()
             && let Some(stored) = self.log.get_mut(card)
@@ -1903,8 +1751,6 @@ impl NotificationCenter {
             || !self.waiters.is_empty()
             // 定时静默的边界要有人盯着：到点得告诉订阅者状态变了。
             || self.config.quiet_hours.enabled
-            || self.scheduler.is_active()
-
             || self.live.iter().any(|card| {
                 card.remaining.is_some() || card.age_out_at.is_some() || card.hold_until.is_some()
             })
@@ -1973,7 +1819,6 @@ impl NotificationCenter {
         for id in expired {
             self.retire(id, DismissReason::TimedOut, cx);
         }
-        self.run_due_schedules(now, cx);
         self.check_escalations(now);
         // 等待者到期：一张卡上可以有好几个等的人，各自的截止不同。
         let mut timed_out: Vec<(Uuid, Vec<Waiter>)> = Vec::new();
@@ -2071,88 +1916,6 @@ impl NotificationCenter {
         });
     }
 
-    /// 到点的定时探针：在后台跑脚本，脚本自己决定推不推通知。
-    ///
-    /// 脚本失败时推一张诊断卡——静默失败等于没跑，用户以为探针还在工作。
-    fn run_due_schedules(&mut self, now: Instant, cx: &mut Runtime) {
-        for name in self.scheduler.due(now) {
-            let Some(schedule) = self
-                .config
-                .schedules
-                .iter()
-                .find(|schedule| schedule.name == name)
-                .cloned()
-            else {
-                continue;
-            };
-            // 排下一次（在跑之前排）：脚本跑很久也不会连着触发。
-            self.scheduler
-                .schedule_next(&name, &schedule, now, crate::schedule::local_minute());
-            self.run_schedule(&schedule, cx);
-        }
-    }
-
-    /// 跑一个定时探针。脚本在后台线程跑，结果回来再处理。
-    fn run_schedule(&self, schedule: &crate::schedule::Schedule, cx: &mut Runtime) {
-        let script_name = schedule.script.clone();
-        let input = schedule.input();
-        let notify_on_failure = schedule.notify_on_failure;
-        // 闭包要 'static：计划自己带一份。
-        let schedule = schedule.clone();
-        let engine = self.scripts.clone();
-        let bridge = self.bridge.clone();
-        cx.work(move || {
-            let mut host = BridgeHost { bridge };
-            let output = engine.execute(&script_name, input, crate::script::JOB_TIMEOUT, &mut host);
-            move |center, cx| center.finish_schedule(&schedule, output, notify_on_failure, cx)
-        });
-    }
-
-    /// 探针跑完：成功就安静（脚本自己推了通知）；失败推一张诊断卡。
-    fn finish_schedule(
-        &mut self,
-        schedule: &crate::schedule::Schedule,
-        output: ScriptOutput,
-        notify_on_failure: bool,
-        cx: &mut Runtime,
-    ) {
-        if output.ok {
-            self.hub.send(
-                &json!({
-                    "type": "scheduleRan",
-                    "name": schedule.name,
-                    "ok": true,
-                })
-                .to_string(),
-            );
-            return;
-        }
-        let reason = output.error.clone().unwrap_or_else(|| "脚本失败".into());
-        eprintln!("[schedule] 探针 `{}` 失败：{reason}", schedule.name);
-        self.hub.send(
-            &json!({
-                "type": "scheduleRan",
-                "name": schedule.name,
-                "ok": false,
-                "error": reason,
-            })
-            .to_string(),
-        );
-        if !notify_on_failure {
-            return;
-        }
-        let body = script::failure_markdown(
-            &format!("探针「{}」的脚本 `{}` 失败", schedule.name, schedule.script),
-            &output.logs,
-        );
-        let card = CardPayload {
-            body_markdown: body,
-            tags: vec!["schedule".into()],
-            ..CardPayload::minimal(format!("定时探针失败：{}", schedule.name))
-        };
-        self.deliver(card, cx);
-    }
-
     // ── 出口 ────────────────────────────────────────────────────────────
 
     /// 一次历史迁移：WS 未读帧（只在变化时）、防抖落盘、通知观察者。
@@ -2216,76 +1979,6 @@ fn demote_live(card: &mut LiveCard, now: Instant, timing: DwellTiming) {
         .hold_release_after
         .map(|duration| now + duration);
     card.age_out_at = None;
-}
-
-/// 脚本宿主。没有桥时（测试还没挂上）push 拒绝、clear 丢掉，回填本身不受影响。
-struct BridgeHost {
-    bridge: Option<Bridge>,
-}
-
-impl ScriptHost for BridgeHost {
-    fn push(&mut self, fields: Value) -> String {
-        let Some(bridge) = &self.bridge else {
-            return "rejected: 通知中心不可用".into();
-        };
-        let bytes = match serde_json::to_vec(&fields) {
-            Ok(bytes) => bytes,
-            Err(_) => return "rejected: 请求体不是合法 JSON".into(),
-        };
-        match crate::validator::validate(&bytes) {
-            Ok(mut item) => {
-                item.script = None;
-                // 没应答时不能说成 withheld：脚本会以为“静默拦下了”。
-                match bridge.deliver(item) {
-                    Some(outcome) => outcome.label().to_owned(),
-                    None => "rejected: 通知中心不可用".into(),
-                }
-            }
-            Err((_, error)) => format!(
-                "rejected: {}",
-                error["error"].as_str().unwrap_or("非法推送")
-            ),
-        }
-    }
-
-    fn update(&mut self, id: &str, fields: Value) -> String {
-        let Some(bridge) = &self.bridge else {
-            return "rejected: 通知中心不可用".into();
-        };
-        let Ok(id) = uuid::Uuid::parse_str(id) else {
-            return "rejected: id 不是 uuid".into();
-        };
-        let patch = match crate::validator::validate_patch(fields.to_string().as_bytes()) {
-            Ok(patch) => patch,
-            Err((_, error)) => {
-                return format!(
-                    "rejected: {}",
-                    error["error"].as_str().unwrap_or("补丁不合法")
-                );
-            }
-        };
-        match bridge.update_card(id, patch) {
-            Some(true) => "updated".into(),
-            Some(false) => "rejected: 没有这张卡".into(),
-            None => "rejected: 通知中心不可用".into(),
-        }
-    }
-
-    fn clear(&mut self, group: Option<String>) {
-        let Some(bridge) = &self.bridge else {
-            return;
-        };
-        bridge.send(Command::Clear(crate::validator::norm_group(
-            group.as_deref(),
-        )));
-    }
-}
-
-fn failed_script_card(original: &CardPayload, error: &str, logs: &[String]) -> CardPayload {
-    let mut item = original.clone();
-    item.script = None;
-    item.body_markdown = script::failure_markdown(error, logs);
-    item
 }
 
 /// callback 的请求体。用户在下拉列表里挑的那一项跟着决策一起送回去——

@@ -1,3 +1,7 @@
+## 升级前
+
+本版移除了内置脚本执行、入口钩子和定时探针。若原先依靠脚本过滤或脱敏，升级前请把规则迁到发送端或 `ingress.rules`，避免敏感内容直接显示或写入历史。原脚本和 KV 文件保留在本机。
+
 ## 安装
 
 1. 下载并解压 `MacDesktopNotify-*.zip`
@@ -8,4 +12,4 @@
 
 > **系统要求**：macOS 14+（Apple Silicon）。Intel Mac 请参照 [README](https://github.com/yeheng/mac-desktop-notify#快速开始) 从源码构建。
 >
-> 完整功能说明与 URL Scheme / 本地 API / 脚本用法见 [README](https://github.com/yeheng/mac-desktop-notify)。
+> 详见 [README 中的升级说明、URL Scheme 和本地 API](https://github.com/yeheng/mac-desktop-notify)。

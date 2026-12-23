@@ -76,12 +76,12 @@ static void trace(const char *event) {
 @property(strong) NSStatusItem *status;
 @property(strong) NSDictionary *settings, *front, *tray;
 @property(strong) NSArray *live, *history, *rows, *recent;
-@property(strong) NSWindow *historyWindow, *settingsWindow, *workshop;
+@property(strong) NSWindow *historyWindow, *settingsWindow;
 @property(strong) NSTableView *table;
 @property(strong) NSSearchField *search;
-@property(strong) NSPopUpButton *filter, *focus, *scripts, *groups;
-@property(strong) NSTextView *detail, *editor;
-@property(strong) NSTextField *dwell, *scriptName, *input;
+@property(strong) NSPopUpButton *filter, *focus, *groups;
+@property(strong) NSTextView *detail;
+@property(strong) NSTextField *dwell;
 @property(strong) NSSlider *islandRadius;
 @property(strong) NSTextField *radiusValue;
 @property(strong) NSSwitch *useIsland, *follow, *login;
@@ -222,15 +222,15 @@ static void clicked(const void *, int, const void *, size_t);
     NSArray *labels = @[
         @"通知中心", [NSString stringWithFormat:@"待处理  %ld", (long)[d[@"pending"] integerValue]],
         [NSString stringWithFormat:@"进行中  %ld", (long)[d[@"running"] integerValue]], @"全部标为已读",
-        [d[@"silenced"] boolValue] ? @"解除手动静默" : @"静默一小时", @"发送测试通知", @"设置…", @"脚本工作台…",
+        [d[@"silenced"] boolValue] ? @"解除手动静默" : @"静默一小时", @"发送测试通知", @"设置…",
         @"退出"
     ];
     for (NSUInteger i = 0; i < labels.count; i++) {
-        if (i == 3 || i == 6 || i == 8)
+        if (i == 3 || i == 6 || i == 7)
             [m addItem:NSMenuItem.separatorItem];
         NSMenuItem *item = [m addItemWithTitle:labels[i]
                                         action:@selector(menuItem:)
-                                 keyEquivalent:i == 8 ? @"q" : @""];
+                                 keyEquivalent:i == 7 ? @"q" : @""];
         item.tag = i;
         item.target = self;
     }
@@ -256,9 +256,6 @@ static void clicked(const void *, int, const void *, size_t);
         [self showSettings];
         break;
     case 7:
-        [self showWorkshop];
-        break;
-    case 8:
         [NSApp terminate:nil];
         break;
     }
@@ -329,8 +326,6 @@ static void clicked(const void *, int, const void *, size_t);
     } else if ([type isEqual:@"window"]) {
         if ([d[@"name"] isEqual:@"settings"])
             [self showSettings];
-        else if ([d[@"name"] isEqual:@"workshop"])
-            [self showWorkshop];
         else
             [self showHistory:0];
     } else if ([type isEqual:@"sound"]) {
@@ -374,14 +369,6 @@ static void clicked(const void *, int, const void *, size_t);
                                                NSLog(@"系统通知 %@", err);
                                        }];
                               }];
-    } else if ([type isEqual:@"scripts"]) {
-        [_scripts removeAllItems];
-        [_scripts addItemWithTitle:@"选择脚本…"];
-        [_scripts addItemsWithTitles:d[@"names"]];
-        [_scripts selectItemWithTitle:_scriptName.stringValue];
-    } else if ([type isEqual:@"source"]) {
-        _scriptName.stringValue = d[@"name"];
-        _editor.string = d[@"text"];
     } else if ([type isEqual:@"saveError"]) {
         if (confirm(@"设置保存失败", d[@"text"], @"重试", nil))
             [self send:@{@"type" : @"retrySave"}];
@@ -695,17 +682,13 @@ static void clicked(const void *, int, const void *, size_t);
     v.autoresizingMask = mask;
     [w.contentView addSubview:v];
 }
-- (NSTextView *)textIn:(NSWindow *)w frame:(NSRect)r edit:(BOOL)edit {
+- (NSTextView *)textIn:(NSWindow *)w frame:(NSRect)r {
     NSScrollView *sc = [NSTextView scrollableTextView];
     NSTextView *view = sc.documentView;
-    view.editable = edit;
+    view.editable = NO;
     view.richText = NO;
     view.textContainerInset = NSMakeSize(14, 16);
-    view.allowsUndo = edit;
-    view.automaticQuoteSubstitutionEnabled = NO;
-    view.automaticDashSubstitutionEnabled = NO;
-    view.font =
-        edit ? [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightRegular] : [NSFont systemFontOfSize:14];
+    view.font = [NSFont systemFontOfSize:14];
     [self place:sc in:w frame:r mask:NSViewWidthSizable | NSViewHeightSizable];
     return view;
 }
@@ -757,7 +740,7 @@ static void clicked(const void *, int, const void *, size_t);
         sc.documentView = _table;
         sc.hasVerticalScroller = YES;
         [self place:sc in:window frame:NSMakeRect(14, 56, 310, h - 112) mask:NSViewHeightSizable];
-        self.detail = [self textIn:window frame:NSMakeRect(332, 100, w - 346, h - 156) edit:NO];
+        self.detail = [self textIn:window frame:NSMakeRect(332, 100, w - 346, h - 156)];
         self.actions = [NSStackView new];
         [self place:_actions in:window frame:NSMakeRect(332, 56, w - 346, 36) mask:NSViewWidthSizable];
         NSArray *names = @[
@@ -1336,9 +1319,6 @@ static void clicked(const void *, int, const void *, size_t);
         [self row:@"命令行工具"
             controls:@[ [self button:@"安装 mdn" action:@selector(installCli)] ]
                 note:@"将 mdn 安装到 ~/.local/bin。"];
-        [self row:@"脚本"
-            controls:@[ [self button:@"脚本工作台…" action:@selector(showWorkshop)] ]
-                note:@"编辑和试运行 JavaScript 脚本。"];
         NSBox *footer = [NSBox new];
         footer.boxType = NSBoxSeparator;
         [self place:footer in:w frame:NSMakeRect(227, 60, 541, 1) mask:NSViewWidthSizable];
@@ -1514,68 +1494,6 @@ static void clicked(const void *, int, const void *, size_t);
             @(MAX(0, _delay.integerValue))
         ]
     }];
-}
-- (void)showWorkshop {
-    if (!_workshop) {
-        NSWindow *w = self.workshop = [self window:@"脚本工作台" width:760 height:530];
-        self.scripts = [NSPopUpButton new];
-        _scripts.target = self;
-        _scripts.action = @selector(readScript:);
-        [self place:_scripts in:w frame:NSMakeRect(18, 480, 205, 28) mask:NSViewMinYMargin];
-        self.scriptName = [NSTextField textFieldWithString:@""];
-        _scriptName.placeholderString = @"脚本名（不含 .js）";
-        [self place:_scriptName in:w frame:NSMakeRect(235, 482, 188, 25) mask:NSViewMinYMargin];
-        self.editor = [self textIn:w frame:NSMakeRect(18, 68, 724, 396) edit:YES];
-        self.input = [NSTextField textFieldWithString:@"{}"];
-        [self place:_input in:w frame:NSMakeRect(18, 22, 530, 26) mask:NSViewWidthSizable];
-        NSInteger j = 0;
-        for (NSString *title in @[ @"新建示例", @"保存", @"删除", @"运行已保存脚本" ]) {
-            NSButton *b = [self button:title action:@selector(script:)];
-            b.tag = j;
-            [self place:b
-                     in:w
-                  frame:j == 3 ? NSMakeRect(560, 20, 180, 30) : NSMakeRect(440 + j * 95, 480, 90, 30)
-                   mask:j == 3 ? NSViewMinXMargin : NSViewMinYMargin];
-            j++;
-        }
-    }
-    [self send:@{@"type" : @"scripts"}];
-    [self show:_workshop];
-}
-- (void)readScript:(id)sender {
-    if (_scripts.indexOfSelectedItem > 0 &&
-        (!_editor.string.length || confirm(@"载入脚本？", @"编辑区未保存的更改将丢失。", @"载入", nil)))
-        [self send:@{@"type" : @"readScript", @"name" : _scripts.titleOfSelectedItem}];
-}
-- (void)script:(NSButton *)b {
-    NSString *name = _scriptName.stringValue;
-    switch (b.tag) {
-    case 0:
-        if (!_editor.string.length || confirm(@"载入示例？", @"编辑区未保存的更改将丢失。", @"载入", nil)) {
-            _input.stringValue = @"{\"total\":12,\"failed\":1}";
-            [self send:@{@"type" : @"template"}];
-        }
-        break;
-    case 1:
-        if (![_scripts.itemTitles containsObject:name] || confirm(@"覆盖脚本？", name, @"保存", nil))
-            [self send:@{@"type" : @"saveScript", @"name" : name, @"text" : _editor.string}];
-        break;
-    case 2:
-        if (confirm(@"删除脚本？", name, @"删除", nil))
-            [self send:@{@"type" : @"deleteScript", @"name" : name}];
-        break;
-    case 3: {
-        id input =
-            [NSJSONSerialization JSONObjectWithData:[_input.stringValue dataUsingEncoding:NSUTF8StringEncoding]
-                                            options:NSJSONReadingFragmentsAllowed
-                                              error:NULL];
-        if (input)
-            [self send:@{@"type" : @"runScript", @"name" : name, @"input" : input}];
-        else
-            NSBeep();
-        break;
-    }
-    }
 }
 @end
 

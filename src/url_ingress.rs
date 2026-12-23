@@ -170,6 +170,7 @@ mod tests {
 
     #[test]
     fn push_round_trip_and_rejection() {
+        assert!(parse_push("notch-notify://push?title=t&script=ci").is_err());
         let item = parse_push(
             "notch-notify://push?title=%E6%9E%84%E5%BB%BA%E5%AE%8C%E6%88%90&body=%E5%85%A8%E9%83%A8%E9%80%9A%E8%BF%87&urgency=critical&timeout=8&group=ci&tags=ci,prod",
         )

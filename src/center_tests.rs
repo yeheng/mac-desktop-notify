@@ -41,7 +41,6 @@ impl Fixture {
             Arc::new(Hub::new()),
             NotificationHistoryStore::new(dir.path().join("history.json")),
             dir.path().join("settings.json"),
-            Arc::new(ScriptEngine::new(dir.path().join("scripts"))),
         );
         Self {
             center,
@@ -120,6 +119,24 @@ fn task_identity_survives_other_projects_and_dismissal() {
         assert!(c.log.get(id).unwrap().island.is_none());
         assert_eq!(c.history().len(), 3);
     });
+}
+
+#[test]
+fn restored_reminder_starts_the_clock_without_new_pushes() {
+    let mut f = Fixture::new();
+    let mut card = item("follow up");
+    let id = card.id;
+    card.remind_at = Some(now_secs() - 1.);
+    f.center.log.restore(vec![card], HashSet::new());
+    f.center.store.save(&f.center.log).unwrap();
+    f.center = NotificationCenter::new(
+        f.center.config.clone(),
+        f.center.hub.clone(),
+        f.center.store,
+        f.center.settings_path,
+    );
+    f.advance(TICK);
+    assert!(f.center.is_live(id));
 }
 
 #[test]
@@ -240,108 +257,6 @@ fn native_field_overrides_the_mirror_setting() {
         never.native = Some(false);
         center.deliver(never, cx);
         assert_eq!(center.mirrored_count(), 2, "native=false 压过 Always 档");
-    });
-}
-
-#[test]
-fn script_push_lands_first_then_the_return_value_overwrites_it() {
-    let mut cx = Fixture::new();
-    let settings_path = cx.center.settings_path.clone();
-    let scripts = settings_path.parent().unwrap().join("scripts");
-    std::fs::create_dir_all(&scripts).unwrap();
-    std::fs::write(
-        scripts.join("fill.js"),
-        r#"console.log("ran"); return { title: "完成", body: input.body + "!" };"#,
-    )
-    .unwrap();
-    std::fs::write(scripts.join("boom.js"), r#"throw new Error("爆炸");"#).unwrap();
-    std::fs::write(scripts.join("hook.js"), r#"return { ok: true };"#).unwrap();
-
-    cx.update(|center, cx| {
-        let mut scripted = item("待定");
-        scripted.script = Some("fill".into());
-        scripted.body_markdown = "原文".into();
-        scripted.group = Some("ci".into());
-        scripted.click_url = Some("https://old.example".into());
-        assert_eq!(center.deliver(scripted, cx), PushOutcome::Displayed);
-        let stored = &center.history()[0];
-        assert_eq!(stored.title, "待定", "回填完成前先落地发送方的标题");
-        assert!(stored.script.is_none());
-        assert_eq!(stored.group.as_deref(), Some("ci"));
-    });
-    cx.drain();
-    cx.update(|center, cx| {
-        let stored = &center.history()[0];
-        assert_eq!(stored.title, "完成");
-        assert_eq!(stored.body_markdown, "原文!");
-        assert!(stored.click_url.is_none(), "返回对象没带 clickUrl 就要清掉");
-        assert_eq!(stored.group.as_deref(), Some("ci"));
-
-        let mut missing = item("等脚本");
-        missing.script = Some("nope".into());
-        missing.body_markdown = "会丢掉".into();
-        center.deliver(missing, cx);
-    });
-    cx.drain();
-    cx.update(|center, cx| {
-        let failed = center
-            .history()
-            .iter()
-            .find(|card| card.title == "等脚本")
-            .unwrap();
-        assert!(failed.body_markdown.starts_with("⚠️ 脚本失败："));
-        assert!(failed.body_markdown.contains("找不到脚本"));
-        assert!(!failed.body_markdown.contains("会丢掉"));
-
-        let mut hooked = item("按钮");
-        hooked.actions.push(crate::model::NotificationAction {
-            label: "跑".into(),
-            kind: crate::model::ActionKind::Script {
-                name: "hook".into(),
-                args: Some(serde_json::json!({"k": 1})),
-            },
-            wants_comment: false,
-            options: Vec::new(),
-            style: ActionStyle::Default,
-        });
-        center.deliver(hooked, cx);
-        let id = center.history().last().unwrap().id;
-        center.perform_action(id, 0, None, None, cx);
-        assert!(!center.is_live(id), "点了脚本动作，卡片先退役");
-    });
-    cx.drain();
-    cx.update(|center, cx| {
-        assert!(
-            !center
-                .history()
-                .iter()
-                .any(|card| card.title == "脚本未执行"),
-            "钩子成功不再推诊断卡"
-        );
-        let mut bad = item("坏按钮");
-        bad.actions.push(crate::model::NotificationAction {
-            label: "炸".into(),
-            kind: crate::model::ActionKind::Script {
-                name: "boom".into(),
-                args: None,
-            },
-            wants_comment: false,
-            options: Vec::new(),
-            style: ActionStyle::Default,
-        });
-        center.deliver(bad, cx);
-        let id = center.history().last().unwrap().id;
-        center.perform_action(id, 0, None, None, cx);
-    });
-    cx.drain();
-    cx.update(|center, _| {
-        let diagnostic = center
-            .history()
-            .iter()
-            .find(|card| card.title == "脚本未执行")
-            .expect("钩子失败要出声");
-        assert!(diagnostic.body_markdown.contains("爆炸"));
-        assert!(diagnostic.body_markdown.contains("`boom`"));
     });
 }
 
@@ -1047,72 +962,42 @@ fn failed_callback_is_recorded_and_retried_with_the_same_decision() {
     }
 }
 
-/// 脚本钩子失败同样留下可重试的决策；脚本修好后重试成功。
 #[test]
-fn failed_hook_is_retryable_once_the_script_is_fixed() {
-    let mut cx = Fixture::new();
-    let settings_path = cx.center.settings_path.clone();
-    let scripts = settings_path.parent().unwrap().join("scripts");
-    std::fs::create_dir_all(&scripts).unwrap();
-    let hook = scripts.join("flaky.js");
-    std::fs::write(&hook, r#"throw new Error("抖了一下");"#).unwrap();
-
-    let id = cx.update(|center, cx| {
-        let mut card = item("跑一下");
-        card.actions = vec![NotificationAction {
-            label: "跑".into(),
-            kind: ActionKind::Script {
-                name: "flaky".into(),
-                args: None,
-            },
-            wants_comment: false,
-            options: Vec::new(),
-            style: ActionStyle::Default,
-        }];
-        center.deliver(card, cx);
-        let id = center.history()[0].id;
-        center.perform_action(id, 0, None, None, cx);
-        assert_eq!(
-            center.history()[0]
-                .resolution
-                .as_ref()
-                .map(|r| r.delivery.clone()),
-            Some(DeliveryState::Pending)
-        );
-        id
+fn retired_action_never_retries_or_shifts_the_next_callback() {
+    let mut f = Fixture::new();
+    let card: CardPayload = serde_json::from_value(json!({"title":"old","actions":[
+        {"label":"run","script":"ci","callback":"https://unused.example"},
+        {"label":"approve","callback":"https://approve.example"}
+    ]}))
+    .unwrap();
+    let mut card: CardPayload =
+        serde_json::from_value(serde_json::to_value(card).unwrap()).unwrap();
+    assert_eq!(card.actions.len(), 2);
+    let id = card.id;
+    card.resolution = Some(ActionResolution {
+        action_index: 0,
+        label: "run".into(),
+        option: None,
+        comment: None,
+        decided_at: 1.,
+        delivery: DeliveryState::Failed {
+            reason: "old".into(),
+        },
     });
-    cx.drain();
-    cx.update(|center, _| {
-        let resolution = center.history()[0].resolution.clone().unwrap();
-        assert_eq!(
-            resolution.delivery,
-            DeliveryState::Failed {
-                reason: "Error: 抖了一下".into()
-            }
-        );
-        let diagnostic = center
-            .history()
-            .iter()
-            .find(|card| card.title == "脚本未执行")
-            .expect("钩子失败要出声");
-        assert_eq!(diagnostic.retry_of, Some(id));
-    });
-
-    std::fs::write(&hook, r#"return { ok: true };"#).unwrap();
-    cx.update(|center, cx| center.retry_action(id, cx));
-    cx.drain();
-    cx.update(|center, _| {
-        assert_eq!(titles(center), ["跑一下"], "诊断卡收掉");
-        assert_eq!(
-            center.history()[0]
-                .resolution
-                .as_ref()
-                .map(|r| r.delivery.clone()),
-            Some(DeliveryState::Done)
-        );
-    });
+    f.center.deliver(card, &mut f.runtime);
+    assert!(f.center.retryable(id).is_none());
+    let r = f
+        .center
+        .log
+        .get_mut(id)
+        .unwrap()
+        .resolution
+        .as_mut()
+        .unwrap();
+    r.action_index = 1;
+    r.label = "approve".into();
+    assert!(f.center.retryable(id).is_some());
 }
-
 /// 打开链接不是要回报给发送方的决策：不记、不禁用，点几次都行。
 #[test]
 fn plain_link_actions_are_not_recorded_as_decisions() {
@@ -1308,7 +1193,7 @@ fn ack_frame_carries_the_chosen_option() {
     assert_eq!(ack["option"], json!({"label": "是", "value": "yes"}));
     assert_eq!(ack["persisted"], true);
 }
-/// `notify.update`：按 id 改那一张卡，屏上和历史一起改。
+/// 按 id 改那一张卡，屏上和历史一起改。
 #[test]
 fn a_card_update_by_id_changes_that_card_and_its_history() {
     let mut cx = Fixture::new();
@@ -1358,10 +1243,7 @@ fn a_card_update_by_id_changes_that_card_and_its_history() {
 /// 闸门本身的行为在 `ingress.rs` 的单测里；这里只证明桥确实走了闸门。
 #[test]
 fn the_bridge_drops_a_push_the_gate_rejects() {
-    let dir = std::env::temp_dir().join(format!("gpui-nc-test-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let scripts = Arc::new(crate::script::ScriptEngine::new(dir.join("scripts")));
-    let (bridge, _requests) = Bridge::channel(scripts);
+    let (bridge, _requests) = Bridge::channel();
     bridge.set_ingress(&crate::ingress::IngressConfig {
         rules: vec![crate::ingress::IngressRule {
             name: "丢 ci".into(),
@@ -1371,16 +1253,7 @@ fn the_bridge_drops_a_push_the_gate_rejects() {
             },
             action: crate::ingress::RuleAction::Drop,
         }],
-        hook: None,
-        allow_script_requests: false,
     });
-    assert_eq!(
-        bridge.run_script("test", Value::Null, Duration::from_secs(1))["error"],
-        "接口调用脚本已禁用"
-    );
-    let mut script = item("脚本");
-    script.script = Some("test".into());
-    assert_eq!(bridge.deliver(script), Some(PushOutcome::Dropped));
     let mut dropped = item("低优先级");
     dropped.group = Some("ci".into());
     // 被丢掉时**不**走 actor 往返：不需要泵，也等不到应答。

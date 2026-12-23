@@ -25,8 +25,7 @@ def exercise(folder):
     history = folder / 'history.json'
     settings = folder / 'settings.json'
     settings.write_text(json.dumps({'toast': {'style': 'macOS'}, 'followPointer': True}))
-    env.update(NC_SETTINGS_PATH=str(settings), NC_HISTORY_PATH=str(history),
-               NC_SCRIPTS_DIR=str(folder / 'scripts'))
+    env.update(NC_SETTINGS_PATH=str(settings), NC_HISTORY_PATH=str(history))
     log = folder / 'app.log'
 
     def cli(*args, expected=0):

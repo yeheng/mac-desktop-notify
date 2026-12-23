@@ -186,6 +186,15 @@ fn missing_title_is_a_usage_error() {
 }
 
 #[test]
+fn old_script_action_cannot_become_a_reply() {
+    let server = server();
+    let output = server.mdn(&["ask", "--title", "deploy", "--action", "deploy!ci#primary"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("已移除脚本动作"));
+    assert!(server.bridge.pushed.lock().unwrap().is_empty());
+}
+
+#[test]
 fn ask_builds_reply_actions_with_styles_and_options() {
     let server = server();
     *server.bridge.outcome.lock().unwrap() = Some(decided());

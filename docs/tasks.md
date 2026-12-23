@@ -33,8 +33,6 @@ mdn ask --title '继续部署？' --action '批准#primary' --action '拒绝#dan
 ~/.local/bin/mdn push --source CI --title '构建失败' --task-state failed --urgency critical
 ```
 
-从菜单栏进入脚本工作台，点击「新建示例」载入模板和输入 JSON。先保存，再运行已保存的脚本。可修改 failed 对比不同结果。试跑允许网络访问，请只运行可信代码。设置文件中的 `ingress.allowScriptRequests` 控制外部接口脚本调用。
-
 ## 按 ID 更新任务
 
 ```sh
@@ -63,7 +61,7 @@ mdn update "$job" --json '{"title":"构建通过","taskState":"succeeded"}'
 | 演示 | 采用专注范围，横幅隐藏内容 |
 | 勿扰 | 只记历史，退出全局静默时汇总本次会话的计数 |
 
-`mdn push --sensitive` 或 JSON 的 `sensitive:true` 让内容留在本机会话，不写历史文件，不出现在历史 API，也不镜像或升级转发。横幅与通知中心仍可显示原文。显式配置的脚本、回执、回调和决策事件仍可能处理内容。敏感提醒和任务无法跨重启恢复。
+`mdn push --sensitive` 或 JSON 的 `sensitive:true` 让内容留在本机会话，不写历史文件，不出现在历史 API，也不镜像或升级转发。横幅与通知中心仍可显示原文。显式配置的回执、回调和决策事件仍可能处理内容。敏感提醒和任务无法跨重启恢复。
 
 本机 HTTP 默认不要求令牌。设置 `NC_HTTP_TOKEN` 后，HTTP 和 WebSocket 客户端需带相同令牌。环境变量提供的监听地址和临时令牌不会随设置保存。远程监听需要非空令牌，HTTP 本身不提供传输加密。Unix socket 依赖本机文件权限。
 
@@ -75,7 +73,7 @@ mdn backup "$HOME/mdn-backup-01"
 mdn restore "$HOME/mdn-backup-01"
 ```
 
-导出读取磁盘上已有的 settings.json 和 history.json。为包含最新记录，建议先正常退出应用。目标需为新目录，父目录需存在。目录权限 0700，文件权限 0600。**备份可能含令牌和历史原文，请勿公开。** 脚本、KV、回执和临时会话需另行处理。
+导出读取磁盘上已有的 settings.json 和 history.json。为包含最新记录，建议先正常退出应用。目标需为新目录，父目录需存在。目录权限 0700，文件权限 0600。**备份可能含令牌和历史原文，请勿公开。** 回执和临时会话需另行处理。
 
 恢复先校验版本和内容，再在备份旁创建 mdn-before-UUID 保存原文件。仅替换备份中存在的文件。每个文件原子写入，两个文件之间没有事务保证。若中途失败，可从自动保存的目录恢复。旧设置没有横幅样式时沿用原主题。
 

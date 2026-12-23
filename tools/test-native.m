@@ -31,6 +31,10 @@ int main(void) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         MDNApp *app = [MDNApp new];
         app.post = receive;
+        app.status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+        [app updateTray:@{}];
+        NSMenuItem *quit = [app.status.menu itemWithTitle:@"退出"];
+        assert(quit.tag == 7 && [quit.keyEquivalent isEqual:@"q"]);
         NSDictionary *card = @{
             @"id" : @"one",
             @"revision" : @"current",
@@ -222,8 +226,6 @@ int main(void) {
         [app.settingsWindow endSheet:app.settingsWindow.attachedSheet];
         [app.settingsWindow close];
         assert([last[@"type"] isEqual:@"configure"] && [last[@"island"] boolValue]);
-        [app showWorkshop];
-        assert([last[@"type"] isEqual:@"scripts"]);
         mdn_panel_destroy(app.panel);
     }
 }

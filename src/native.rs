@@ -7,7 +7,6 @@ use crate::{
     model::{
         ActionKind, ActionOption, ActionStyle, CardPayload, NotificationAction, StatusLine, Urgency,
     },
-    workshop,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -63,13 +62,6 @@ pub enum UiCommand {
     },
     Login {
         enabled: bool,
-    },
-    Scripts {
-        names: Vec<String>,
-    },
-    Source {
-        name: String,
-        text: String,
     },
     Message {
         text: String,
@@ -168,22 +160,6 @@ pub enum UiEvent {
         profile: Option<Box<crate::config::ToastOverrides>>,
     },
     RetrySave,
-    Scripts,
-    Template,
-    ReadScript {
-        name: String,
-    },
-    SaveScript {
-        name: String,
-        text: String,
-    },
-    DeleteScript {
-        name: String,
-    },
-    RunScript {
-        name: String,
-        input: Value,
-    },
     Url {
         url: String,
     },
@@ -340,7 +316,6 @@ impl Runtime {
     }
     fn apply(&mut self, c: &mut NotificationCenter, e: UiEvent) -> Result<(), String> {
         use UiEvent::*;
-        let dir = crate::script::scripts_dir();
         match e {
             Capture { active } => {
                 c.capture_active = active;
@@ -498,42 +473,6 @@ impl Runtime {
                 c.set_config(cfg, self);
             }
             RetrySave => c.retry_config_save(self),
-            Scripts => self.emit(UiCommand::Scripts {
-                names: workshop::list_scripts(&dir)
-                    .into_iter()
-                    .map(|s| s.name)
-                    .collect(),
-            }),
-            Template => self.emit(UiCommand::Source {
-                name: "test_summary".into(),
-                text: workshop::SUMMARY_TEMPLATE.into(),
-            }),
-            ReadScript { name } => self.emit(UiCommand::Source {
-                text: workshop::read_script(&dir, &name)?,
-                name,
-            }),
-            SaveScript { name, text } => {
-                workshop::write_script(&dir, &name, &text)?;
-                self.apply(c, Scripts)?;
-            }
-            DeleteScript { name } => {
-                workshop::delete_script(&dir, &name)?;
-                self.apply(c, Scripts)?;
-            }
-            RunScript { name, input } => {
-                self.work(move || {
-                    let engine = crate::script::ScriptEngine::new(dir);
-                    let report =
-                        workshop::run_script(&engine, &name, &input, crate::script::JOB_TIMEOUT);
-                    let text = format!(
-                        "{}\n{}\n{}",
-                        report.summary(),
-                        report.logs.join("\n"),
-                        report.result
-                    );
-                    move |_, cx| cx.emit(UiCommand::Message { text })
-                });
-            }
             Url { url } => {
                 use crate::url_ingress::{UrlIntent, intent};
                 match intent(&url) {

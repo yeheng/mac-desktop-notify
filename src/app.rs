@@ -8,7 +8,6 @@ use crate::{
     hub::Hub,
     model,
     native::{NativeUi, Runtime, UiCommand, UiEvent},
-    script,
 };
 use std::{
     io::Read,
@@ -56,6 +55,19 @@ extern "C" fn post(context: *const std::ffi::c_void, data: *const u8, len: usize
     }
 }
 
+fn legacy_filter_exists(settings: &std::path::Path, dir: &std::path::Path) -> bool {
+    let raw = std::fs::read(settings)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_default();
+    let name = match raw.pointer("/ingress/hook") {
+        None => "on_ingress",
+        Some(serde_json::Value::String(s)) => s.trim(),
+        _ => return false,
+    };
+    model::valid_script(name) && dir.join(format!("{name}.js")).is_file()
+}
+
 pub fn run() {
     let config = Config::load();
     if config.socket_enabled && api::shared_socket_is_taken() {
@@ -64,12 +76,7 @@ pub fn run() {
     }
     model::set_extra_url_schemes(config.allowed_url_schemes.clone());
     let hub = Arc::new(Hub::new());
-    let dir = script::scripts_dir();
-    let scripts = Arc::new(script::ScriptEngine::with_kv_path(
-        dir.clone(),
-        script::kv_path(&dir),
-    ));
-    let (bridge, requests) = Bridge::channel(scripts.clone());
+    let (bridge, requests) = Bridge::channel();
     let (keys, events) = mpsc::channel();
     for (spec, action) in [
         (config.hotkeys.history.as_deref(), HotkeyAction::History),
@@ -109,17 +116,24 @@ pub fn run() {
             hub.clone(),
             NotificationHistoryStore::new(config::history_path()),
             config::settings_path(),
-            scripts,
         );
         center.capture_active = captured;
         center.attach_bridge(worker.clone());
-        center.sync_schedules(&mut cx);
         cx.configure(&config);
         if config.launch_at_login {
             cx.emit(UiCommand::Login { enabled: true })
         }
         if config.check_updates {
             check_release(worker.clone())
+        }
+        let old_dir = std::env::var_os("NC_SCRIPTS_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                    .join("Library/Application Support/MacDesktopNotify/scripts")
+            });
+        if legacy_filter_exists(&config::settings_path(), &old_dir) {
+            cx.emit(UiCommand::Message {text:"旧版入口脚本已停用，原先过滤或脱敏的通知可能直接显示。请在发送端处理敏感内容，或使用 ingress.rules 过滤。".into()});
         }
         api::start(Arc::new(worker), hub, &config);
         let problems = api::listener_problems();
@@ -201,6 +215,21 @@ fn check_release(bridge: Bridge) {
 #[cfg(test)]
 mod tests {
     #[::core::prelude::v1::test]
+    fn upgrade_detects_existing_filters_without_executing_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("settings.json");
+        std::fs::write(dir.join("on_ingress.js"), "").unwrap();
+        assert!(super::legacy_filter_exists(&path, dir));
+        std::fs::write(&path, br#"{"ingress":{"hook":null}}"#).unwrap();
+        assert!(!super::legacy_filter_exists(&path, dir));
+        std::fs::write(&path, br#"{"ingress":{"hook":"custom"}}"#).unwrap();
+        assert!(!super::legacy_filter_exists(&path, dir));
+        std::fs::write(dir.join("custom.js"), "").unwrap();
+        assert!(super::legacy_filter_exists(&path, dir));
+    }
+
+    #[test]
     fn compare_stable_versions() {
         use super::release_version;
         assert!(release_version("v0.10.0") > release_version("0.9.5"));

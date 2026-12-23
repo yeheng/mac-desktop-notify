@@ -79,7 +79,7 @@ impl ActionStyle {
     }
 }
 
-/// 动作投递状态。同步动作（URL / ack）落盘即 `Done`；异步动作（callback / script）
+/// 动作投递状态。同步动作（URL / ack）落盘即 `Done`；异步动作（callback）
 /// 先标 `Pending`，成功转 `Done`，失败保留原因供历史展示和一键重试。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "state")]
@@ -144,15 +144,14 @@ impl ActionResolution {
     }
 }
 
-/// url / script / callback / focus / reply——用枚举让互斥不可表示，而不是一条
+/// url / callback / focus / reply——用枚举让互斥不可表示，而不是一条
 /// 每个读者都要记住的运行时规则。
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActionKind {
     /// `open_url` 打开；`notch-notify://ack` URL 还会写回执文件。
     Url { url: String },
-    /// scripts 目录里的用户脚本（`input.args` 随行）。点了就在后台跑
-    /// 脚本钩子（`src/script.rs`）。
-    Script { name: String, args: Option<Value> },
+    /// 旧历史占位，保留动作下标，禁止执行。
+    LegacyScript { name: String, args: Option<Value> },
     /// App 自己 POST 决策到发送方端点。
     Callback { url: String },
     /// 把来源应用切到前台（bundle id）。不是决策：没有东西要回传。
@@ -163,7 +162,7 @@ pub enum ActionKind {
 }
 
 impl ActionKind {
-    /// 这个动作是不是一次要回报给发送方的**决策**：callback、脚本钩子、
+    /// 这个动作是不是一次要回报给发送方的**决策**：callback、
     /// ack 回执、纯回答都有回传通道；普通 http/mailto 链接与切应用只是
     /// 「去做一件事」。
     ///
@@ -171,7 +170,7 @@ impl ActionKind {
     /// 只有决策写进历史的 `resolution`、决策送达后按钮才不再画（防重放）。
     pub fn is_decision(&self) -> bool {
         match self {
-            Self::Callback { .. } | Self::Script { .. } | Self::Reply => true,
+            Self::Callback { .. } | Self::LegacyScript { .. } | Self::Reply => true,
             Self::Url { url } => crate::url_ingress::parse_ack(url).is_some(),
             Self::FocusApp { .. } => false,
         }
@@ -226,7 +225,7 @@ impl DismissReason {
 }
 
 /// 推送去向：displayed = 上屏展示；withheld = 静默闸门拦下只入历史
-/// （Swift PushOutcome）；dropped = 入口规则或钩子把它丢了，连历史都没进。
+/// （Swift PushOutcome）；dropped = 入口规则把它丢了，连历史都没进。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushOutcome {
     Displayed,
@@ -352,7 +351,7 @@ impl From<&NotificationAction> for ActionWire {
         };
         match &action.kind {
             ActionKind::Url { url } => wire.url = Some(url.clone()),
-            ActionKind::Script { name, args } => {
+            ActionKind::LegacyScript { name, args } => {
                 wire.script = Some(name.clone());
                 wire.args = args.clone();
             }
@@ -380,8 +379,8 @@ impl TryFrom<ActionWire> for NotificationAction {
     type Error = ();
 
     fn try_from(wire: ActionWire) -> Result<Self, ()> {
-        let kind = if let Some(name) = wire.script.filter(|s| valid_script(s)) {
-            ActionKind::Script {
+        let kind = if let Some(name) = wire.script {
+            ActionKind::LegacyScript {
                 name,
                 args: wire.args.filter(|v| !v.is_null()),
             }
@@ -399,7 +398,7 @@ impl TryFrom<ActionWire> for NotificationAction {
         } else {
             return Err(());
         };
-        // 选项只挂在决策上（callback / script / ack URL / 纯回答）：普通网页
+        // 选项只挂在决策上（callback / ack URL / 纯回答）：普通网页
         // 链接带不回去，留着只会让用户以为挑了有用。
         let options = if kind.is_decision() {
             wire.options
@@ -495,8 +494,6 @@ pub struct CardPayload {
     pub click_url: Option<String>,
     #[serde(default)]
     pub island: Option<StatusLine>,
-    #[serde(default)]
-    pub script: Option<String>,
     #[serde(default = "one")]
     pub occurrences: usize,
     #[serde(default)]
@@ -618,7 +615,6 @@ impl CardPayload {
             read: false,
             click_url: None,
             island: None,
-            script: None,
             occurrences: 1,
             native: None,
             withheld: false,
@@ -633,7 +629,7 @@ pub fn truncate(text: &str, limit: usize) -> String {
     text.graphemes(true).take(limit).collect()
 }
 
-pub fn valid_script(name: &str) -> bool {
+pub(crate) fn valid_script(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
@@ -708,7 +704,7 @@ mod tests {
             actions: vec![
                 NotificationAction {
                     label: "run".into(),
-                    kind: ActionKind::Script {
+                    kind: ActionKind::LegacyScript {
                         name: "ci".into(),
                         args: Some(serde_json::json!({"env": "prod"})),
                     },
@@ -751,7 +747,6 @@ mod tests {
                 icon: None,
                 progress: Some(0.5),
             }),
-            script: None,
             occurrences: 2,
             native: None,
             withheld: true,
@@ -831,7 +826,7 @@ mod tests {
 
     #[test]
     fn options_survive_only_on_returnable_actions() {
-        // callback / script / ack URL 都带得动选项：选择能送回去。
+        // callback / ack URL 都带得动选项：选择能送回去。
         let loaded: Vec<CardPayload> = serde_json::from_slice(
             r#"[{"title":"t","actions":[
                 {"label":"deploy","callback":"https://c.example","options":[

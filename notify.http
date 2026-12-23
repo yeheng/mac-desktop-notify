@@ -109,7 +109,6 @@ notch_notify "CI 失败" "测试用例 userService ❌" "critical" 30
 ###   - Host 必须是 127.0.0.1 / localhost，其余一律 403
 ###   - 响应带 Connection: close，每次请求都是新连接（正常现象）
 ###   - 请求体上限 32768 字节；title ≤200、body ≤5000，超出是截断不是报错
-###   - exec 的脚本失败仍然是 HTTP 200，失败信息在 body 的 "ok": false 里
 
 @host = 127.0.0.1
 @port = 4770
@@ -158,12 +157,6 @@ Content-Type: application/json
     {"label": "驳回", "url": "notch-notify://ack?token=http-42&label=deny&input=1"}
   ]
 }
-
-### 手动执行脚本（同步等结果；失败也是 200，看 body 的 ok）
-POST http://{{host}}:{{port}}/v1/exec
-Content-Type: application/json
-
-{"script": "ci-status", "input": {"run": 42}, "timeoutMs": 1000}
 
 ### 最近历史（默认 20 条、上限 50，含已读标记与未读数）
 GET http://{{host}}:{{port}}/v1/history?limit=5

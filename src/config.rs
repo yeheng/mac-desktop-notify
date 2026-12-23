@@ -8,7 +8,7 @@
 //! 第一次改设置就失效。
 //!
 //! 落盘目录 `~/Library/Application Support/GpuiNc/`——设置与历史都是本版
-//! 私有的；只有脚本目录、回执目录与 Unix socket 路径在
+//! 私有的；只有回执目录与 Unix socket 路径在
 //! `MacDesktopNotify/` 下，那是客户端契约（见 README），不能改。
 
 use std::path::PathBuf;
@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::dwell::DwellTiming;
 use crate::ingress::IngressConfig;
-use crate::schedule::Schedule;
 use crate::validator::norm_timeout;
 
 /// 卡片锚点（Swift toastPosition）。wire 名与 Tauri 版一致。
@@ -659,11 +658,8 @@ pub struct Config {
     pub hotkeys: HotkeySettings,
     /// 升级转发（critical 挂太久没人理就转发出去）。
     pub escalation: EscalationSettings,
-    /// 入口规则与 `on_ingress.js` 钩子。
+    /// 静态入口规则。
     pub ingress: IngressConfig,
-    /// 定时探针：按计划跑用户脚本。
-    #[serde(default)]
-    pub schedules: Vec<Schedule>,
     /// 额外放行的 URL scheme（`vscode`、`slack`…）。空 = 只有
     /// http/https/mailto 与 `notch-notify://ack` 能点开。`file` /
     /// `javascript` / `data` 之类永远放行不了（见 `model.rs`）。
@@ -702,7 +698,6 @@ impl Default for Config {
             hotkeys: HotkeySettings::default(),
             escalation: EscalationSettings::default(),
             ingress: IngressConfig::default(),
-            schedules: Vec::new(),
             allowed_url_schemes: Vec::new(),
         }
     }
@@ -867,6 +862,19 @@ impl Config {
             serde_json::to_vec_pretty(self)
         }
         .map_err(std::io::Error::other)?;
+        if path.try_exists()? {
+            let old = std::fs::read(path)?;
+            if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&old)
+                && (raw.get("schedules").is_some()
+                    || raw.pointer("/ingress/hook").is_some()
+                    || raw.pointer("/ingress/allowScriptRequests").is_some())
+            {
+                let backup =
+                    path.with_added_extension(format!("before-{}.bak", uuid::Uuid::new_v4()));
+                crate::atomic_file::write_atomic(&backup, &old)?;
+                eprintln!("[config] 升级前设置已备份到 {}", backup.display());
+            }
+        }
         crate::atomic_file::write_atomic(path, &bytes)
     }
 
@@ -941,8 +949,6 @@ impl Config {
             history_window,
             theme,
             quiet_hours: self.quiet_hours.sanitized(),
-            // 钩子名要像个脚本名；不像就不跑（规则照跑）。
-            ingress: self.ingress.sanitized(),
             // 真正的过滤（黑名单、上限）在 `model::set_extra_url_schemes`：
             // 那里是唯一的闸，配置只负责把人写的原样带过去。
             allowed_url_schemes: self
@@ -1355,6 +1361,28 @@ mod tests {
         assert!(config.silenced, "NC_SILENCED 永不被文件覆盖");
         assert_eq!(config.dwell_seconds, 9.0);
         assert!(!config.http_enabled);
+    }
+
+    #[test]
+    fn retired_settings_are_backed_up_once_before_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = br#"{"schedules":[{"script":"ci"}],"ingress":{"hook":"filter","allowScriptRequests":false,"rules":[{"name":"quiet","match":{},"action":{"action":"drop"}}]}}"#;
+        std::fs::write(&path, old).unwrap();
+        let config = Config::load_with(&path, &|_| None);
+        assert_eq!(config.ingress.rules.len(), 1);
+        config.save_to(&path).unwrap();
+        config.save_to(&path).unwrap();
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p != &path)
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), old);
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(raw.get("schedules").is_none() && raw.pointer("/ingress/hook").is_none());
+        assert_eq!(raw["ingress"]["rules"][0]["name"], "quiet");
     }
 
     /// 优先级：默认值 → 文件 → 环境变量。
