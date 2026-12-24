@@ -251,7 +251,10 @@ impl Runtime {
                         "body":"","detail":"","hidden":true,"actions":[],
                         "wait":c.wait_seconds(card.item.id,self)});
                     }
-                    let mut row = projection(c, &card.item, self);
+                    let mut row = projection(c, &card.item, self, c.saved_item(card.item.id));
+                    row["body"] = crate::card::plain_text(&card.item.body_markdown).into();
+                    row["time"] = crate::timefmt::format_clock(card.item.timestamp).into();
+                    row["wait"] = json!(c.wait_seconds(card.item.id, self));
                     if card.hold_until.is_none()
                         && let Some(budget) = card.policy.budget
                         && !budget.is_zero()
@@ -282,11 +285,7 @@ impl Runtime {
                 pending: c
                     .history()
                     .iter()
-                    .filter(|i| {
-                        i.actions
-                            .iter()
-                            .any(|a| a.kind.is_decision() && c.action_available(i, a))
-                    })
+                    .filter(|i| pending_decision(c, i))
                     .count(),
                 running: c
                     .history()
@@ -299,9 +298,19 @@ impl Runtime {
                     .history()
                     .iter()
                     .rev()
-                    .map(|item| projection(c, item, self))
+                    .map(|item| history_row(c, item, self))
                     .collect();
-                items.sort_by_key(|row| row["pinned"] != true);
+                items.sort_by_key(|row| {
+                    if row["pinned"] == true {
+                        0
+                    } else if row["pending"] == true {
+                        1
+                    } else if row["state"] == "running" {
+                        2
+                    } else {
+                        3
+                    }
+                });
                 self.emit(UiCommand::History {
                     items,
                     undo: c.undo_available(),
@@ -339,7 +348,8 @@ impl Runtime {
                         .take(3)
                         .map(|item| {
                             let copy = crate::card::toast_copy(item);
-                            json!({"id":item.id,"title":copy.title,"body":copy.body,
+                            let status = display_status(c, item);
+                            json!({"id":item.id,"status":status,"title":copy.title,"body":copy.body,
                                 "time":crate::timefmt::format_clock(item.timestamp),"state":item.task_state})
                         })
                         .collect()
@@ -360,7 +370,7 @@ impl Runtime {
             History { visible, stack } => {
                 self.stack = visible && stack;
                 self.present();
-                self.history_open = visible;
+                self.history_open = visible && !stack;
                 self.notify()
             }
             Window { name } => self.emit(UiCommand::Window { name }),
@@ -496,8 +506,58 @@ fn revision(item: &CardPayload) -> String {
         .hash(&mut hash);
     format!("{:016x}", hash.finish())
 }
-fn projection(c: &NotificationCenter, i: &CardPayload, cx: &Runtime) -> Value {
-    let copy = crate::card::toast_copy(i);
+
+fn history_row(c: &NotificationCenter, item: &CardPayload, cx: &Runtime) -> Value {
+    use crate::card::BodyBlock;
+    let mut row = projection(c, item, cx, Some(item));
+    row["time"] =
+        crate::timefmt::format_timestamp(item.timestamp, crate::timefmt::now_epoch()).into();
+    // Keep the original Markdown for copying. Preview text can truncate long lines.
+    row["blocks"] = crate::card::body_blocks(&item.body_markdown)
+        .into_iter()
+        .map(|block| match block {
+            BodyBlock::Text(lines) => json!({"text":lines.join("\n")}),
+            BodyBlock::Code(lines) => json!({"text":lines.join("\n"),"code":true}),
+        })
+        .collect();
+    row
+}
+fn pending_decision(c: &NotificationCenter, item: &CardPayload) -> bool {
+    item.actions
+        .iter()
+        .any(|a| a.kind.is_decision() && c.action_available(item, a))
+}
+
+fn display_status(c: &NotificationCenter, item: &CardPayload) -> String {
+    use crate::model::DeliveryState;
+    match item.resolution.as_ref().map(|r| &r.delivery) {
+        Some(DeliveryState::Failed { .. }) => "未送达".into(),
+        Some(DeliveryState::Pending) => "发送中".into(),
+        Some(DeliveryState::Done) => "已处理".into(),
+        None if pending_decision(c, item) => "待处理".into(),
+        None if c.ask_has_ended(item.id) => "等待已结束".into(),
+        None if let Some(at) = item.remind_at => {
+            format!("{} 提醒", crate::timefmt::format_clock(at))
+        }
+        None => item.task_state.map_or("", |s| s.label()).into(),
+    }
+}
+
+fn projection(
+    c: &NotificationCenter,
+    i: &CardPayload,
+    cx: &Runtime,
+    saved: Option<&CardPayload>,
+) -> Value {
+    let (title, mut context) = crate::card::heading(i);
+    let status = display_status(c, i);
+    if !status.is_empty() && Some(status.as_str()) != i.task_state.map(|s| s.label()) {
+        context = if context.is_empty() {
+            status.clone()
+        } else {
+            format!("{status} · {context}")
+        };
+    }
     let actions: Vec<_> = i
         .actions
         .iter()
@@ -512,17 +572,19 @@ fn projection(c: &NotificationCenter, i: &CardPayload, cx: &Runtime) -> Value {
         })
         .collect();
     json!({
-        "id":i.id,"revision":revision(i),"title":copy.title,"body":copy.body,"detail":copy.context,
+        "id":i.id,"revision":revision(i),"title":title,"detail":context,
         "result":i.resolution.as_ref().map(crate::card::resolution_summary).unwrap_or_default(),
         "markdown":i.body_markdown,"group":i.grouping_key().unwrap_or(""),
-        "source":i.source.as_deref().unwrap_or("通知"),"time":crate::timefmt::format_clock(i.timestamp),
+        "source":i.source.as_deref().or_else(||i.grouping_key()).unwrap_or("通知"),
         "timestamp":i.timestamp,"reminder":i.remind_at.is_some(),"read":c.read_ids().contains(&i.id),"pinned":i.pinned,
         "withheld":i.withheld,"state":i.task_state,"link":i.click_url.is_some(),
         "progress":i.island.as_ref().and_then(|s|s.progress),"critical":i.urgency==Urgency::Critical,
-        "actions":actions,"wait":c.wait_seconds(i.id,cx),"ended":c.ask_has_ended(i.id),
-        "retry":c.retryable(i.id).is_some(),"canRemind":c.can_remind(i.id),
+        "actions":actions,"ended":c.ask_has_ended(i.id),
+        "retry":saved.and_then(NotificationCenter::retryable_item).is_some(),
+        "canRemind":saved.is_some_and(|item|c.can_remind(item)),
         "muted":i.grouping_key().is_some_and(|g|c.is_group_silenced(g,cx.now())),
-        "pending":i.actions.iter().any(|a|a.kind.is_decision()&&c.action_available(i,a))
+        "pending":pending_decision(c,i),"status":status,
+        "undelivered":i.resolution.as_ref().is_some_and(|r|matches!(r.delivery,crate::model::DeliveryState::Failed{..}))
     })
 }
 

@@ -936,7 +936,10 @@ impl NotificationCenter {
     }
 
     pub(crate) fn retryable(&self, id: Uuid) -> Option<&ActionResolution> {
-        let item = self.log.get(id)?;
+        Self::retryable_item(self.log.get(id)?)
+    }
+
+    pub(crate) fn retryable_item(item: &CardPayload) -> Option<&ActionResolution> {
         let resolution = item.resolution.as_ref()?;
         let action = item.actions.get(resolution.action_index)?;
         if resolution.label != action.label
@@ -1697,19 +1700,21 @@ impl NotificationCenter {
             .min_by(f64::total_cmp);
     }
 
-    pub(crate) fn can_remind(&self, id: Uuid) -> bool {
-        !self.has_waiters(id)
-            && self.log.get(id).is_some_and(|item| {
-                item.resolution.is_none()
-                    && !item
-                        .actions
-                        .iter()
-                        .any(|a| matches!(a.kind, ActionKind::Reply))
-            })
+    pub(crate) fn saved_item(&self, id: Uuid) -> Option<&CardPayload> {
+        self.log.get(id)
+    }
+
+    pub(crate) fn can_remind(&self, item: &CardPayload) -> bool {
+        !self.has_waiters(item.id)
+            && item.resolution.is_none()
+            && !item
+                .actions
+                .iter()
+                .any(|a| matches!(a.kind, ActionKind::Reply))
     }
 
     pub(crate) fn remind(&mut self, id: Uuid, minutes: Option<u32>, cx: &mut Runtime) {
-        if !self.can_remind(id) {
+        if !self.log.get(id).is_some_and(|item| self.can_remind(item)) {
             return;
         }
         let Some(item) = self.log.get_mut(id) else {
@@ -1837,8 +1842,8 @@ impl NotificationCenter {
                 w.deadline.saturating_duration_since(now).subsec_millis() < TICK.as_millis() as u32
             })
         {
+            // Only the live banner displays the per-second countdown.
             cx.present();
-            cx.notify();
         }
         if !timed_out.is_empty() {
             cx.present();

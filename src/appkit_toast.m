@@ -57,7 +57,7 @@ enum { MDNOpen = 1, MDNClose, MDNExpand, MDNEnter, MDNLeave, MDNMore, MDNHistory
 - (BOOL)canBecomeKeyWindow { return YES; }
 @end
 
-static NSColor *mdn_color(id value) {
+NSColor *mdn_color(id value) {
     if (![value isKindOfClass:NSString.class]) return nil;
     NSString *hex = [value hasPrefix:@"#"] ? [value substringFromIndex:1] : value;
     if (hex.length != 6 && hex.length != 8) return nil;
@@ -526,22 +526,25 @@ static CGFloat mdn_luminance(NSColor *color) {
         MDNHistoryRow *row = (MDNHistoryRow *)_recent[i];
         row.tag = 1000 + i;
         NSArray *status = @{
-            @"running": @[@"clock", @"进行中", NSColor.systemBlueColor],
-            @"succeeded": @[@"checkmark.circle", @"已完成", _meter.accent],
-            @"failed": @[@"exclamationmark.circle", @"失败", NSColor.systemRedColor],
-            @"cancelled": @[@"xmark.circle", @"已取消", NSColor.secondaryLabelColor],
-            @"interrupted": @[@"pause.circle", @"已中断", NSColor.systemOrangeColor]
-        }[item[@"state"] ?: @""] ?: @[@"bell", @"通知", NSColor.secondaryLabelColor];
+            @"running": @[@"clock", NSColor.systemBlueColor],
+            @"succeeded": @[@"checkmark.circle", _meter.accent],
+            @"failed": @[@"exclamationmark.circle", NSColor.systemRedColor],
+            @"cancelled": @[@"xmark.circle", NSColor.secondaryLabelColor],
+            @"interrupted": @[@"pause.circle", NSColor.systemOrangeColor]
+        }[item[@"state"] ?: @""] ?: @[@"bell", NSColor.secondaryLabelColor];
         row.status.image = [NSImage imageWithSystemSymbolName:status[0] accessibilityDescription:nil];
-        row.status.contentTintColor = status[2];
+        row.status.contentTintColor = status[1];
         NSString *summary = item[@"body"] ?: @"";
+        NSString *label = item[@"status"];
+        if (label.length)
+            summary = summary.length ? [NSString stringWithFormat:@"%@ · %@", label, summary] : label;
         row.headline.stringValue = item[@"title"];
         row.time.stringValue = item[@"time"] ?: @"";
         row.summary.stringValue = [summary stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
         row.summary.hidden = YES;
         row.needsLayout = YES;
         [row setAccessibilityLabel:[NSString stringWithFormat:@"查看历史通知，%@，%@，%@，%@",
-            status[1], row.headline.stringValue, row.time.stringValue, summary]];
+            label.length ? label : @"通知", row.headline.stringValue, row.time.stringValue, item[@"body"] ?: @""]];
     }
     while (_recent.count > rows.count) {
         [_recent.lastObject removeFromSuperview];

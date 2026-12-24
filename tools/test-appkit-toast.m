@@ -289,7 +289,7 @@ int main(int argc, const char **argv) {
         data[@"page"] = @YES;
         data[@"latest"] = data[@"manage"] = @YES;
         data[@"buttons"] = @[];
-        data[@"recent"] = @[@{@"title":@"第一条", @"body":@"最近的摘要"},
+        data[@"recent"] = @[@{@"title":@"第一条", @"body":@"最近的摘要", @"status":@"待处理"},
                             @{@"title":@"第二条", @"body":@"上一条摘要"}];
         mdn_panel_hide(handle, false);
         show(handle, data);
@@ -303,7 +303,7 @@ int main(int argc, const char **argv) {
         assert(!first.summary.hidden && NSEqualRects(second.frame, stable));
         [first mouseExited:mouse];
         assert(first.summary.hidden);
-        assert([first.summary.stringValue isEqualToString:@"最近的摘要"]);
+        assert([first.summary.stringValue isEqualToString:@"待处理 · 最近的摘要"]);
         assert([second.summary.stringValue isEqualToString:@"上一条摘要"]);
         assert(!view.manage.hidden && NSMaxY(view.manage.frame) <= NSMinY(second.frame));
         [view.manage performClick:nil]; assert(received == MDNManage);

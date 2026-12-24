@@ -1928,3 +1928,183 @@ fn native_approval_and_expiration_are_independent_of_hover() {
     assert!(fixture.center.is_live(id));
     assert!(fixture.center.history()[0].resolution.is_none());
 }
+
+#[test]
+fn history_prioritizes_pins_decisions_and_running_tasks_without_losing_the_original() {
+    let mut f = Fixture::new();
+    f.update(|c, cx| {
+        let mut pin = item("pinned");
+        let id = pin.id;
+        pin.body_markdown = "**report**\n```sh\n  exit 1\n```".into();
+        c.deliver(pin, cx);
+        c.handle_command(Command::SetPinned(vec![id], true), cx);
+        let mut ask = item("decision");
+        ask.actions.push(NotificationAction {
+            kind: ActionKind::Callback {
+                url: "https://private.example".into(),
+            },
+            ..reply_action("approve", vec![])
+        });
+        c.deliver(ask, cx);
+        let mut running = item("running");
+        running.task_state = Some(TaskState::Running);
+        c.deliver(running, cx);
+        c.deliver(item("old"), cx);
+        c.deliver(item("new"), cx);
+        cx.event(
+            c,
+            crate::native::UiEvent::History {
+                visible: true,
+                stack: false,
+            },
+        );
+        cx.publish(c);
+    });
+    let commands = f.ui.0.lock().unwrap();
+    let Some(UiCommand::History { items, .. }) = commands.last() else {
+        panic!("missing history")
+    };
+    assert_eq!(
+        items
+            .iter()
+            .map(|r| r["title"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["pinned", "decision", "running", "new", "old"]
+    );
+    assert_eq!(
+        items[0]["blocks"][1],
+        json!({"code":true,"text":"  exit 1"})
+    );
+    assert!(
+        items[0]["markdown"]
+            .as_str()
+            .unwrap()
+            .starts_with("**report**")
+    );
+    assert_eq!(items[1]["status"], "待处理");
+    assert!(!items[1].to_string().contains("private.example"));
+    assert_eq!(items[2]["status"], "进行中");
+}
+
+#[test]
+fn countdown_refreshes_only_live_cards_until_the_request_expires() {
+    let mut f = Fixture::new();
+    let (tx, _rx) = mpsc::channel();
+    let mut card = item("approve");
+    card.actions.push(reply_action("ok", vec![]));
+    f.update(|c, cx| {
+        c.handle_command(
+            Command::Ask(Box::new(card), Duration::from_secs(2), WaitSink::Reply(tx)),
+            cx,
+        );
+        cx.event(
+            c,
+            crate::native::UiEvent::History {
+                visible: true,
+                stack: false,
+            },
+        );
+        cx.publish(c);
+    });
+    f.ui.0.lock().unwrap().clear();
+    f.advance(Duration::from_secs(1));
+    f.update(|c, cx| cx.publish(c));
+    {
+        let commands = f.ui.0.lock().unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd,UiCommand::Notifications{items,..} if items[0]["wait"]==1))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, UiCommand::History { .. }))
+        );
+    }
+    f.advance(Duration::from_secs(1));
+    f.update(|c, cx| cx.publish(c));
+    assert!(f.ui.0.lock().unwrap().iter().any(|cmd|matches!(cmd,UiCommand::History{items,..} if items[0]["pending"]==false && items[0]["ended"]==true)));
+}
+
+#[test]
+fn approval_status_matches_across_live_history_and_recent_without_exposing_callback() {
+    let mut f = Fixture::new();
+    f.update(|c, cx| {
+        let mut card = item("approval");
+        card.actions.push(NotificationAction {
+            kind: ActionKind::Callback {
+                url: "https://private.example".into(),
+            },
+            ..reply_action("approve", vec![])
+        });
+        c.deliver(card, cx);
+        cx.event(
+            c,
+            crate::native::UiEvent::History {
+                visible: true,
+                stack: false,
+            },
+        );
+        cx.publish(c);
+        cx.event(c, crate::native::UiEvent::Recent);
+    });
+    let mut seen = [false; 3];
+    for command in f.ui.0.lock().unwrap().iter() {
+        let (index, items) = match command {
+            UiCommand::Notifications { items, .. } => (0, items),
+            UiCommand::History { items, .. } => (1, items),
+            UiCommand::Recent { items } => (2, items),
+            _ => continue,
+        };
+        seen[index] = true;
+        assert_eq!(items[0]["status"], "待处理");
+        assert!(!items[0].to_string().contains("private.example"));
+        if index == 2 {
+            assert!(items[0].get("actions").is_none());
+        }
+    }
+    assert_eq!(seen, [true; 3]);
+}
+
+#[test]
+fn stack_view_skips_full_history_until_switching_back() {
+    let mut f = Fixture::new();
+    f.update(|c, cx| {
+        c.deliver(item("live"), cx);
+        cx.event(
+            c,
+            crate::native::UiEvent::History {
+                visible: true,
+                stack: true,
+            },
+        );
+        cx.publish(c);
+    });
+    {
+        let commands = f.ui.0.lock().unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd,UiCommand::Notifications{items,..} if items.len()==1))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, UiCommand::History { .. }))
+        );
+    }
+    f.update(|c, cx| {
+        cx.event(
+            c,
+            crate::native::UiEvent::History {
+                visible: true,
+                stack: false,
+            },
+        );
+        cx.publish(c);
+    });
+    assert!(
+        matches!(f.ui.0.lock().unwrap().last(),Some(UiCommand::History{items,..}) if items.len()==1)
+    );
+}

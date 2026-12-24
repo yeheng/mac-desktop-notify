@@ -90,7 +90,7 @@ pub struct ToastCopy {
     pub body: String,
 }
 
-pub fn toast_copy(item: &CardPayload) -> ToastCopy {
+pub(crate) fn heading(item: &CardPayload) -> (String, String) {
     let source = item.source.as_deref().or_else(|| item.grouping_key());
     let title = item.title.trim();
     let display_title = if title.is_empty() {
@@ -125,9 +125,14 @@ pub fn toast_copy(item: &CardPayload) -> ToastCopy {
             context.push(text.to_owned());
         }
     }
+    (display_title.to_owned(), context.join(" · "))
+}
+
+pub fn toast_copy(item: &CardPayload) -> ToastCopy {
+    let (title, context) = heading(item);
     ToastCopy {
-        title: display_title.to_owned(),
-        context: context.join(" · "),
+        title,
+        context,
         body: plain_text(&item.body_markdown),
     }
 }

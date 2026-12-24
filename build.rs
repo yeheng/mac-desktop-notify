@@ -10,6 +10,10 @@ fn main() {
     }
     build
         .file("native/macos/App.m")
+        .file("native/macos/Window.m")
+        .file("native/macos/HistoryWindow.m")
+        .file("native/macos/SettingsWindow.m")
+        .file("native/macos/HistoryCell.m")
         .flag("-fobjc-arc")
         .compile("mdn_appkit");
     println!("cargo:rustc-link-lib=framework=AppKit");

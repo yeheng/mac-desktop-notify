@@ -27,8 +27,16 @@ unsafe extern "C" {
 struct AppKit;
 impl NativeUi for AppKit {
     fn dispatch(&self, command: UiCommand) -> Result<(), String> {
-        let bytes = serde_json::to_vec(&serde_json::json!({"version":1,"command":command}))
-            .map_err(|e| e.to_string())?;
+        #[derive(serde::Serialize)]
+        struct Envelope {
+            version: u8,
+            command: UiCommand,
+        }
+        let bytes = serde_json::to_vec(&Envelope {
+            version: 1,
+            command,
+        })
+        .map_err(|e| e.to_string())?;
         // The provider copies the borrowed bytes before returning.
         unsafe { mdn_dispatch(bytes.as_ptr(), bytes.len()) }
         Ok(())
@@ -143,7 +151,11 @@ pub fn run() {
             eprintln!("{}", card.body_markdown);
             center.handle_command(Command::Deliver(Box::new(card), None), &mut cx);
         }
-        if std::env::var_os("NC_OPEN_SETTINGS").is_some()
+        if std::env::var_os("NC_OPEN_HISTORY").is_some() {
+            cx.emit(UiCommand::Window {
+                name: "history".into(),
+            });
+        } else if std::env::var_os("NC_OPEN_SETTINGS").is_some()
             || (std::env::current_exe()
                 .is_ok_and(|p| p.ends_with("MacDesktopNotify.app/Contents/MacOS/MacDesktopNotify"))
                 && !config::settings_path().exists()
