@@ -112,20 +112,26 @@ impl Entry {
     }
 }
 
+/// 平台还没为这个 AUMID 建好条目时 `Setting()` 会失败，此时不能断定通知被关闭，
+/// 照常发送：Windows 在第一次成功展示后补上应用条目。
+fn allowed(notifier: &ToastNotifier) -> bool {
+    !matches!(notifier.Setting(), Ok(setting) if setting != NotificationSetting::Enabled)
+}
+
 #[derive(Default)]
 pub(super) struct Toasts(HashMap<String, Entry>);
 impl Toasts {
-    pub fn sync(&mut self, notifier: &ToastNotifier, rows: Vec<Value>) -> Result<()> {
+    pub fn sync(&mut self, notifier: &ToastNotifier, rows: &[Value]) -> Result<()> {
         let active: HashSet<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
         self.0.retain(|id, _| active.contains(id.as_str()));
-        if notifier.Setting()? != NotificationSetting::Enabled {
+        if rows.is_empty() || !allowed(notifier) {
             return Ok(());
         }
-        for row in rows.into_iter().rev() {
+        for row in rows.iter().rev() {
             let Some(id) = row["id"].as_str() else {
                 continue;
             };
-            let entry = Entry::from(&row);
+            let entry = Entry::from(row);
             let old = self.0.get(id);
             if old == Some(&entry) {
                 continue;
@@ -145,7 +151,7 @@ impl Toasts {
         Ok(())
     }
     pub fn mirror(notifier: &ToastNotifier, title: String, body: String) -> Result<()> {
-        if notifier.Setting()? == NotificationSetting::Enabled {
+        if allowed(notifier) {
             Entry::from(&serde_json::json!({"id":uuid::Uuid::new_v4(),"title":title,"body":body}))
                 .send(notifier, None)?;
         }

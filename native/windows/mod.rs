@@ -7,6 +7,8 @@ use std::{
     os::windows::{ffi::OsStrExt, io::FromRawHandle},
     ptr::{null, null_mut},
     sync::mpsc,
+    thread,
+    time::Duration,
 };
 use windows_sys::{
     Win32::{
@@ -115,6 +117,7 @@ const ACTION: u32 = WM_APP + 2;
 const TRAY: u32 = WM_APP + 3;
 const OPEN: u32 = WM_APP + 4;
 const EXIT: u32 = WM_APP + 5;
+const TRAY_EVENT: u32 = WM_APP + 7;
 
 fn taskbar_created() -> u32 {
     static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -161,6 +164,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
             }
             WM_ENDSESSION if w != 0 => {
                 PostQuitMessage(0);
+            }
+            // 托盘回调由系统直接发给窗口过程，转发到消息循环里处理。
+            TRAY => {
+                PostMessageW(hwnd, TRAY_EVENT, w, l);
             }
             _ => return DefWindowProcW(hwnd, msg, w, l),
         }
@@ -318,11 +325,10 @@ impl Desktop {
             let initialized = RoInitialize(RO_INIT_SINGLETHREADED).is_ok();
             SetCurrentProcessExplicitAppUserModelID(CLASS);
             let notifier = toast::register().ok();
-            let notify_status = || match notifier.as_ref().and_then(|n| n.Setting().ok()) {
-                Some(windows::UI::Notifications::NotificationSetting::Enabled) => {
-                    "右键托盘图标可开启静默、切换模式或退出"
-                }
-                Some(_) => "系统通知已关闭，可从托盘菜单打开系统通知设置",
+            let notify_status = || match notifier.as_ref().map(|n| n.Setting()) {
+                Some(Ok(windows::UI::Notifications::NotificationSetting::Enabled))
+                | Some(Err(_)) => "右键托盘图标可开启静默、切换模式或退出",
+                Some(Ok(_)) => "系统通知已关闭，可从托盘菜单打开系统通知设置",
                 None => "系统通知不可用，仍可在此查看通知和处理审批",
             };
             history.notice(notify_status());
@@ -361,10 +367,17 @@ impl Desktop {
                 while let Ok(command) = self.rx.try_recv() {
                     match command {
                         UiCommand::Notifications { items, .. } => {
-                            if let Some(n) = &notifier
-                                && toasts.sync(n, items).is_err()
-                            {
-                                history.notice("系统通知发送失败，请检查通知设置");
+                            if let Some(n) = &notifier {
+                                // 首次调用偶发失败，稍等重试一次再报错；成功后把提示还原成当前状态。
+                                let sent = toasts.sync(n, &items).or_else(|_| {
+                                    thread::sleep(Duration::from_millis(100));
+                                    toasts.sync(n, &items)
+                                });
+                                if sent.is_ok() {
+                                    history.notice(notify_status())
+                                } else {
+                                    history.notice("系统通知发送失败，请检查通知设置")
+                                }
                             }
                         }
                         UiCommand::History { items, undo } => {
@@ -397,15 +410,19 @@ impl Desktop {
                         }
                         UiCommand::Window { .. } => show(),
                         UiCommand::Login { enabled } => {
-                            if login(enabled).is_err() {
+                            if login(enabled).is_ok() {
+                                history.notice(notify_status())
+                            } else {
                                 history.notice("无法更新登录启动项")
                             }
                         }
                         UiCommand::Mirror { title, body } => {
-                            if let Some(n) = &notifier
-                                && toast::Toasts::mirror(n, title, body).is_err()
-                            {
-                                history.notice("系统通知发送失败")
+                            if let Some(n) = &notifier {
+                                if toast::Toasts::mirror(n, title, body).is_ok() {
+                                    history.notice(notify_status())
+                                } else {
+                                    history.notice("系统通知发送失败")
+                                }
                             }
                         }
                         UiCommand::OpenUrl { url } => {
@@ -450,11 +467,11 @@ impl Desktop {
                         history.update(vec![], false);
                     }
                     ACTION => history.action(bridge, msg.wParam),
-                    TRAY if msg.lParam as u32 == WM_LBUTTONUP => {
+                    TRAY_EVENT if msg.lParam as u32 == WM_LBUTTONUP => {
                         history.notice(notify_status());
                         show()
                     }
-                    TRAY if msg.lParam as u32 == WM_RBUTTONUP => {
+                    TRAY_EVENT if matches!(msg.lParam as u32, WM_RBUTTONUP | WM_CONTEXTMENU) => {
                         match popup(hwnd, silenced, focus, autostart, sound) {
                             1 => show(),
                             2 => post(bridge, UiEvent::Silence),
