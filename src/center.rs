@@ -1129,6 +1129,9 @@ impl NotificationCenter {
         {
             self.mirrored += 1;
         }
+        if cfg!(windows) && !item.withheld {
+            return;
+        }
         let title = if item.title.is_empty() {
             "通知".to_owned()
         } else {

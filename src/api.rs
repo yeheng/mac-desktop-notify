@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -996,6 +997,7 @@ impl RawStream for TcpStream {
     }
 }
 
+#[cfg(unix)]
 impl RawStream for UnixStream {
     fn set_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         self.set_read_timeout(d)
@@ -1305,6 +1307,7 @@ pub fn default_socket_path() -> String {
 }
 
 /// `sockaddr_un.sun_path` 103 可用字节；超长改向短路径（Swift 同款）。
+#[cfg(unix)]
 pub fn resolve_socket_path(preferred: &str) -> (String, Option<String>) {
     if preferred.len() <= 103 {
         return (preferred.to_owned(), None);
@@ -1320,6 +1323,7 @@ pub fn resolve_socket_path(preferred: &str) -> (String, Option<String>) {
 }
 
 /// `/tmp/mdn-<uid>-<hash 后 12 位>.sock`（FNV-1a 64，纯函数映射）。
+#[cfg(unix)]
 pub fn short_socket_path(preferred: &str) -> String {
     unsafe extern "C" {
         fn getuid() -> u32;
@@ -1334,17 +1338,20 @@ pub fn short_socket_path(preferred: &str) -> String {
 }
 
 /// 存活探测：stale 文件拒不拒绝连接一眼可辨（Swift socketIsLive）。
+#[cfg(unix)]
 fn socket_is_live(path: &str) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
 /// 该路径上是否已有活着的监听者：另一个实例，或 Swift/Tauri 版。
 /// 文件不存在、或只是崩溃留下的 stale 文件，都算没人。
+#[cfg(unix)]
 pub fn socket_path_is_taken(path: &str) -> bool {
     std::path::Path::new(path).exists() && socket_is_live(path)
 }
 
 /// 共享 socket（客户端契约路径）是否已被占用。启动前探测用：被占了就别开了。
+#[cfg(unix)]
 pub fn shared_socket_is_taken() -> bool {
     socket_path_is_taken(&resolve_socket_path(&default_socket_path()).0)
 }
@@ -1451,6 +1458,7 @@ pub fn start_tcp_on(
 }
 
 /// 绑定 Unix socket 监听。返回**实际**路径——测试需要它。
+#[cfg(unix)]
 pub fn start_unix(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, preferred: &str) -> Option<String> {
     let (path, notice) = resolve_socket_path(preferred);
     *flags().socket_notice.lock().unwrap() = notice;
@@ -1478,6 +1486,7 @@ pub fn start_unix(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, preferred: &str) ->
         }
     };
     // 收紧刚建好的文件（0600）。
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     SOCKET_OWNED.store(true, Ordering::SeqCst);
@@ -1500,13 +1509,14 @@ pub fn start_unix(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, preferred: &str) ->
 pub fn start(bridge: Arc<dyn ApiBridge>, hub: Arc<Hub>, config: &crate::config::Config) {
     if config.http_enabled {
         let _ = start_tcp_on(
-            bridge.clone(),
-            hub.clone(),
+            Arc::clone(&bridge),
+            Arc::clone(&hub),
             &config.http_bind,
             config.http_port,
             config.http_token.as_deref(),
         );
     }
+    #[cfg(unix)]
     if config.socket_enabled {
         start_unix(bridge, hub, &default_socket_path());
     }
@@ -2033,6 +2043,7 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    #[cfg(unix)]
     fn socket_path_redirect_and_key_validation() {
         let (short, notice) = resolve_socket_path("/tmp/x.sock");
         assert_eq!(short, "/tmp/x.sock");
@@ -2047,6 +2058,7 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    #[cfg(unix)]
     fn socket_path_is_taken_only_by_a_live_listener() {
         // `sun_path` 只有 103 字节：macOS 的 temp_dir 加上 UUID 就超了，用 /tmp 短名。
         let path = format!("/tmp/nc-taken-{}.sock", uuid::Uuid::new_v4().simple());
@@ -2182,6 +2194,7 @@ mod wire_tests {
     }
 
     /// 起一条真实 Unix socket 监听（临时目录下的唯一路径）。
+    #[cfg(unix)]
     fn unix_server() -> (String, Arc<WireBridge>) {
         let bridge = Arc::new(WireBridge::default());
         let path = std::env::temp_dir()
@@ -2219,6 +2232,7 @@ mod wire_tests {
         exchange(stream, request)
     }
 
+    #[cfg(unix)]
     fn unix(path: &str, request: &str) -> (u16, String, String) {
         let stream = UnixStream::connect(path).expect("连接 Unix socket");
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -2478,6 +2492,7 @@ mod wire_tests {
     }
 
     #[::core::prelude::v1::test]
+    #[cfg(unix)]
     fn unix_socket_serves_the_same_routes() {
         let (path, bridge) = unix_server();
         let (status, _, body) = unix(&path, &push_request(r#"{"title":"来自 unix"}"#));
@@ -2497,7 +2512,9 @@ mod wire_tests {
     }
 
     #[::core::prelude::v1::test]
+    #[cfg(unix)]
     fn unix_socket_file_is_owner_only() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let (path, _) = unix_server();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();

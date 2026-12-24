@@ -102,7 +102,7 @@ pub fn parse(spec: &str) -> Option<Hotkey> {
     for part in spec.split('+').map(str::trim).filter(|p| !p.is_empty()) {
         let lower = part.to_lowercase();
         match lower.as_str() {
-            "cmd" | "command" | "meta" | "super" => modifiers |= CMD_KEY,
+            "cmd" | "command" | "meta" | "super" | "win" => modifiers |= CMD_KEY,
             "shift" => modifiers |= SHIFT_KEY,
             "alt" | "option" | "opt" => modifiers |= OPTION_KEY,
             "ctrl" | "control" => modifiers |= CONTROL_KEY,
@@ -158,15 +158,44 @@ pub fn register(action: HotkeyAction, hotkey: Hotkey, events: Sender<HotkeyActio
     {
         macos::register(id, hotkey)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        let _ = (id, hotkey);
-        false
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let Some(&(name, _)) = KEY_CODES.iter().find(|(_, code)| *code == hotkey.key_code) else {
+            return false;
+        };
+        let key = match name {
+            "return" => VK_RETURN,
+            "tab" => VK_TAB,
+            "space" => VK_SPACE,
+            "delete" => VK_BACK,
+            "escape" => VK_ESCAPE,
+            s if s.starts_with('f') && s.len() > 1 => VK_F1 + s[1..].parse::<u16>().unwrap() - 1,
+            s => {
+                let code = unsafe { VkKeyScanW(s.as_bytes()[0].into()) };
+                if code == -1 {
+                    return false;
+                }
+                code as u16 & 255
+            }
+        };
+        let mut modifiers = MOD_NOREPEAT;
+        for (flag, modifier) in [
+            (CMD_KEY, MOD_WIN),
+            (SHIFT_KEY, MOD_SHIFT),
+            (CONTROL_KEY, MOD_CONTROL),
+            (OPTION_KEY, MOD_ALT),
+        ] {
+            if hotkey.modifiers & flag != 0 {
+                modifiers |= modifier
+            }
+        }
+        unsafe { RegisterHotKey(std::ptr::null_mut(), id as i32, modifiers, key.into()) != 0 }
     }
 }
 
 /// 回调里取到热键 id 之后：查表并把动作送出去。抽出来是为了能单测。
-fn dispatch(id: u32) {
+pub(crate) fn dispatch(id: u32) {
     let action = {
         let bindings = BINDINGS.lock().unwrap_or_else(|e| e.into_inner());
         action_for(id, &bindings)

@@ -18,13 +18,14 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 const USAGE: &str = "\
-mdn — macOS 桌面通知中心的命令行
+mdn — 桌面通知中心的命令行
 
 用法：
   mdn [--unix] [--socket PATH] [--port N] <命令> [选项]
@@ -41,7 +42,7 @@ mdn — macOS 桌面通知中心的命令行
   watch    订阅 WebSocket 事件流（每帧一行 JSON）
 
 通用选项：
-  --unix            走 Unix socket（默认走 127.0.0.1:4770）
+  --unix            仅 macOS 可用（默认走 127.0.0.1:4770）
   --socket PATH     指定 socket 路径（隐含 --unix）
   --port N          TCP 端口（也可用 NC_HTTP_PORT）
 
@@ -86,6 +87,7 @@ enum Channel {
 /// 两条门都是「读 + 写 + 超时」，合成一个类型好让 HTTP 与 WS 共用。
 enum Stream {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -93,6 +95,7 @@ impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Stream::Tcp(stream) => stream.read(buf),
+            #[cfg(unix)]
             Stream::Unix(stream) => stream.read(buf),
         }
     }
@@ -102,6 +105,7 @@ impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Stream::Tcp(stream) => stream.write(buf),
+            #[cfg(unix)]
             Stream::Unix(stream) => stream.write(buf),
         }
     }
@@ -109,6 +113,7 @@ impl Write for Stream {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Stream::Tcp(stream) => stream.flush(),
+            #[cfg(unix)]
             Stream::Unix(stream) => stream.flush(),
         }
     }
@@ -123,6 +128,7 @@ impl Stream {
                 let _ = stream.set_read_timeout(Some(read));
                 let _ = stream.set_write_timeout(write);
             }
+            #[cfg(unix)]
             Stream::Unix(stream) => {
                 let _ = stream.set_read_timeout(Some(read));
                 let _ = stream.set_write_timeout(write);
@@ -133,9 +139,14 @@ impl Stream {
 
 fn connect(channel: &Channel) -> Result<Stream, String> {
     match channel {
+        #[cfg(windows)]
+        Channel::Unix(path) => Err(format!(
+            "Windows 不支持 Unix socket（{path}），请使用 --port"
+        )),
         Channel::Tcp(addr) => TcpStream::connect(addr)
             .map(Stream::Tcp)
-            .map_err(|e| format!("连不上 {addr}：{e}（通知中心在跑吗？`--unix` 可以改走 socket）")),
+            .map_err(|e| format!("连不上 {addr}：{e}（通知中心在跑吗？请检查监听端口）")),
+        #[cfg(unix)]
         Channel::Unix(path) => UnixStream::connect(path)
             .map(Stream::Unix)
             .map_err(|e| format!("连不上 {path}：{e}（通知中心在跑吗？）")),
@@ -754,8 +765,12 @@ fn watch(channel: &Channel) -> i32 {
 }
 
 fn backup(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
+    #[cfg(unix)]
     std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+    #[cfg(windows)]
+    std::fs::create_dir(dir)?;
     for (name, file) in [
         ("settings.json", gpui_nc::config::settings_path()),
         ("history.json", gpui_nc::config::history_path()),
@@ -833,7 +848,7 @@ fn main() {
             };
             let result = if parsed.positional[0] == "backup" {
                 backup(std::path::Path::new(dir))
-            } else if gpui_nc::api::shared_socket_is_taken() || connect(&channel).is_ok() {
+            } else if gpui_nc::app::instance_running() || connect(&channel).is_ok() {
                 Err(std::io::Error::other("请先退出通知中心再恢复"))
             } else {
                 restore(std::path::Path::new(dir))

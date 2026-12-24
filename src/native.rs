@@ -79,6 +79,7 @@ pub enum UiEvent {
     BannerTap {
         id: Uuid,
     },
+    #[cfg(unix)]
     InstallCli,
     Recent,
     Pause {
@@ -239,19 +240,27 @@ impl Runtime {
     pub fn publish(&mut self, c: &NotificationCenter) {
         if std::mem::take(&mut self.live_dirty) {
             let hidden = c.redact_for_capture();
-            let limit = if self.stack { usize::MAX } else { 1 };
+            let limit = if self.stack || cfg!(windows) {
+                usize::MAX
+            } else {
+                1
+            };
             let items = c
                 .live()
                 .iter()
                 .rev()
                 .take(limit)
                 .map(|card| {
-                    if hidden {
+                    if hidden || (cfg!(windows) && card.item.sensitive) {
                         return json!({"id":card.item.id,"title":"通知（内容已隐藏）",
                         "body":"","detail":"","hidden":true,"actions":[],
                         "wait":c.wait_seconds(card.item.id,self)});
                     }
                     let mut row = projection(c, &card.item, self, c.saved_item(card.item.id));
+                    #[cfg(windows)]
+                    {
+                        row["replace"] = json!(card.item.replace_key().is_some());
+                    }
                     row["body"] = crate::card::plain_text(&card.item.body_markdown).into();
                     row["time"] = crate::timefmt::format_clock(card.item.timestamp).into();
                     row["wait"] = json!(c.wait_seconds(card.item.id, self));
@@ -356,6 +365,7 @@ impl Runtime {
                 };
                 self.emit(UiCommand::Recent { items });
             }
+            #[cfg(unix)]
             InstallCli => {
                 let home = std::env::var_os("HOME").ok_or("找不到用户目录")?;
                 let binary = std::env::current_exe()
@@ -588,6 +598,7 @@ fn projection(
     })
 }
 
+#[cfg(unix)]
 fn link_cli(binary: &std::path::Path, home: &std::path::Path) -> std::io::Result<()> {
     let dir = home.join(".local/bin");
     if !binary.is_file() {
@@ -704,6 +715,7 @@ fn test_card(kind: TestCard) -> CardPayload {
 mod tests {
     use super::*;
     #[test]
+    #[cfg(unix)]
     fn cli_link_is_idempotent_and_preserves_existing_binary() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();

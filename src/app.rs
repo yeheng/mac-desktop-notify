@@ -1,4 +1,4 @@
-//! AppKit owns the main thread. All producers feed the same serial business actor.
+//! The desktop client owns the main thread. All producers feed the same serial business actor.
 use crate::{
     api,
     center::{Bridge, Command, NotificationCenter, Request},
@@ -7,7 +7,7 @@ use crate::{
     hotkey::{self, HotkeyAction},
     hub::Hub,
     model,
-    native::{NativeUi, Runtime, UiCommand, UiEvent},
+    native::{NativeUi, Runtime, UiCommand},
 };
 use std::{
     io::Read,
@@ -15,51 +15,67 @@ use std::{
     time::{Duration, Instant},
 };
 
-unsafe extern "C" {
-    fn mdn_captured() -> bool;
-    fn mdn_run(
-        context: *const std::ffi::c_void,
-        post: extern "C" fn(*const std::ffi::c_void, *const u8, usize),
-    );
-    fn mdn_dispatch(bytes: *const u8, len: usize);
-}
+#[cfg(unix)]
+mod mac {
+    use super::*;
+    use crate::native::UiEvent;
+    unsafe extern "C" {
+        pub(super) fn mdn_captured() -> bool;
+        pub(super) fn mdn_run(
+            context: *const std::ffi::c_void,
+            post: extern "C" fn(*const std::ffi::c_void, *const u8, usize),
+        );
+        fn mdn_dispatch(bytes: *const u8, len: usize);
+    }
 
-struct AppKit;
-impl NativeUi for AppKit {
-    fn dispatch(&self, command: UiCommand) -> Result<(), String> {
-        #[derive(serde::Serialize)]
-        struct Envelope {
-            version: u8,
-            command: UiCommand,
+    #[derive(Clone)]
+    pub(super) struct AppKit;
+    impl NativeUi for AppKit {
+        fn dispatch(&self, command: UiCommand) -> Result<(), String> {
+            #[derive(serde::Serialize)]
+            struct Envelope {
+                version: u8,
+                command: UiCommand,
+            }
+            let bytes = serde_json::to_vec(&Envelope {
+                version: 1,
+                command,
+            })
+            .map_err(|e| e.to_string())?;
+            // The provider copies the borrowed bytes before returning.
+            unsafe { mdn_dispatch(bytes.as_ptr(), bytes.len()) }
+            Ok(())
         }
-        let bytes = serde_json::to_vec(&Envelope {
-            version: 1,
-            command,
-        })
-        .map_err(|e| e.to_string())?;
-        // The provider copies the borrowed bytes before returning.
-        unsafe { mdn_dispatch(bytes.as_ptr(), bytes.len()) }
-        Ok(())
+    }
+    pub(super) extern "C" fn post(context: *const std::ffi::c_void, data: *const u8, len: usize) {
+        if context.is_null() || data.is_null() {
+            return;
+        }
+        // mdn_run holds the bridge for the entire delegate lifetime.
+        let (bridge, bytes) = unsafe {
+            (
+                &*context.cast::<Bridge>(),
+                std::slice::from_raw_parts(data, len),
+            )
+        };
+        match serde_json::from_slice::<UiEvent>(bytes) {
+            Ok(event) => {
+                let _ = bridge
+                    .tx
+                    .send(Request::Work(Box::new(move |c, cx| cx.event(c, event))));
+            }
+            Err(e) => eprintln!("[native] invalid event: {e}"),
+        }
     }
 }
-extern "C" fn post(context: *const std::ffi::c_void, data: *const u8, len: usize) {
-    if context.is_null() || data.is_null() {
-        return;
+pub fn instance_running() -> bool {
+    #[cfg(unix)]
+    {
+        api::shared_socket_is_taken()
     }
-    // mdn_run holds the bridge for the entire delegate lifetime.
-    let (bridge, bytes) = unsafe {
-        (
-            &*context.cast::<Bridge>(),
-            std::slice::from_raw_parts(data, len),
-        )
-    };
-    match serde_json::from_slice::<UiEvent>(bytes) {
-        Ok(event) => {
-            let _ = bridge
-                .tx
-                .send(Request::Work(Box::new(move |c, cx| cx.event(c, event))));
-        }
-        Err(e) => eprintln!("[native] invalid event: {e}"),
+    #[cfg(windows)]
+    {
+        crate::win::instance_running()
     }
 }
 
@@ -78,13 +94,22 @@ fn legacy_filter_exists(settings: &std::path::Path, dir: &std::path::Path) -> bo
 
 pub fn run() {
     let config = Config::load();
-    if config.socket_enabled && api::shared_socket_is_taken() {
+    #[cfg(unix)]
+    if config.socket_enabled && instance_running() {
         eprintln!("已有通知中心在运行");
         return;
     }
     model::set_extra_url_schemes(config.allowed_url_schemes.clone());
     let hub = Arc::new(Hub::new());
     let (bridge, requests) = Bridge::channel();
+    #[cfg(unix)]
+    let (ui, captured) = (mac::AppKit, unsafe { mac::mdn_captured() });
+    #[cfg(windows)]
+    let Some((ui, desktop)) = crate::win::prepare() else {
+        return;
+    };
+    #[cfg(windows)]
+    let captured = false;
     let (keys, events) = mpsc::channel();
     for (spec, action) in [
         (config.hotkeys.history.as_deref(), HotkeyAction::History),
@@ -101,11 +126,12 @@ pub fn run() {
     }
     drop(keys);
     let keys_bridge = bridge.clone();
+    let keys_ui = ui.clone();
     std::thread::spawn(move || {
         for action in events {
             match action {
                 HotkeyAction::History => {
-                    let _ = AppKit.dispatch(UiCommand::Window {
+                    let _ = keys_ui.dispatch(UiCommand::Window {
                         name: "history".into(),
                     });
                 }
@@ -115,10 +141,10 @@ pub fn run() {
             }
         }
     });
-    let captured = unsafe { mdn_captured() };
+
     let worker = bridge.clone();
     let thread = std::thread::spawn(move || {
-        let mut cx = Runtime::new(Box::new(AppKit), worker.tx.clone());
+        let mut cx = Runtime::new(Box::new(ui), worker.tx.clone());
         let mut center = NotificationCenter::new(
             config.clone(),
             hub.clone(),
@@ -183,7 +209,12 @@ pub fn run() {
         }
         center.flush(&mut cx, true);
     });
-    unsafe { mdn_run(std::ptr::from_ref(&bridge).cast(), post) }
+    #[cfg(unix)]
+    unsafe {
+        mac::mdn_run(std::ptr::from_ref(&bridge).cast(), mac::post)
+    }
+    #[cfg(windows)]
+    desktop.run(&bridge);
     let _ = bridge.tx.send(Request::Quit);
     thread.join().expect("notification actor");
 }

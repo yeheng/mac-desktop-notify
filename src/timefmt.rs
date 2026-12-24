@@ -6,6 +6,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 unsafe extern "C" {
+    #[cfg(windows)]
+    fn _localtime64_s(result: *mut Tm, timep: *const i64) -> i32;
+    #[cfg(unix)]
     fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
@@ -31,7 +34,11 @@ fn civil_local(epoch_secs: i64) -> (i32, i32, i32, i32, i32) {
     unsafe {
         let mut tm = Tm::default();
         let t = epoch_secs;
-        if localtime_r(&t, &mut tm).is_null() {
+        #[cfg(unix)]
+        let failed = localtime_r(&t, &mut tm).is_null();
+        #[cfg(windows)]
+        let failed = t < 0 || _localtime64_s(&mut tm, &t) != 0;
+        if failed {
             return (1970, 1, 1, 0, 0);
         }
         (

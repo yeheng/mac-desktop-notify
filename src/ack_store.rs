@@ -77,8 +77,13 @@ impl AckStore {
         if let Ok(dir) = std::env::var("NC_ACKS_DIR") {
             return PathBuf::from(dir);
         }
-        let home = std::env::var("HOME").unwrap_or_default();
-        PathBuf::from(home).join("Library/Application Support/MacDesktopNotify/acks")
+        #[cfg(windows)]
+        return crate::config::app_support_dir().join("acks");
+        #[cfg(unix)]
+        {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(home).join("Library/Application Support/MacDesktopNotify/acks")
+        }
     }
 
     pub fn new(dir: PathBuf) -> Self {

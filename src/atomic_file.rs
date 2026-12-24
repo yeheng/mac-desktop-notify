@@ -9,23 +9,25 @@ use std::path::Path;
 /// 原子写一个文件。
 ///
 /// - 先写同目录下的临时文件，再 `rename` 过去：崩溃或断电不会留下半档。
-/// - 临时文件与目标文件都是 `0600`：这些文件里有通知正文、回执内容，
-///   同机别的用户不该读到（Unix socket 已经是 0600，这里跟上）。
+/// - Unix 使用 0600，Windows 在创建时仅授权当前用户和 SYSTEM。
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = tmp_path(path);
+    #[cfg(windows)]
+    let mut file = crate::win::private_file(&tmp)?;
+    #[cfg(unix)]
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    let result = file
-        .write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .and_then(|_| std::fs::rename(&tmp, path));
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
     }

@@ -1000,6 +1000,12 @@ pub fn history_path() -> PathBuf {
     app_support_dir().join("history.json")
 }
 
+#[cfg(windows)]
+pub fn app_support_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("MacDesktopNotify")
+}
+
+#[cfg(unix)]
 pub fn app_support_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     PathBuf::from(home).join("Library/Application Support/GpuiNc")

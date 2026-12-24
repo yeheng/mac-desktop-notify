@@ -1,5 +1,4 @@
-//! macOS 桌面通知中心：屏上 toast 卡片栈 + 历史浏览 + HTTP / WebSocket /
-//! Unix socket 三通道 API。
+//! macOS 与 Windows 桌面通知中心，共用 HTTP 和 WebSocket，macOS 另支持 Unix socket。
 //!
 //! 库的形状是给两个可执行文件共用的：
 //! - `gpui-nc`（`src/main.rs` → [`app::run`]）：菜单栏应用本体；
@@ -26,3 +25,6 @@ pub mod timefmt;
 mod trace;
 pub mod url_ingress;
 pub mod validator;
+#[cfg(windows)]
+#[path = "../native/windows/mod.rs"]
+mod win;

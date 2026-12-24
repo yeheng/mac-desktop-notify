@@ -51,6 +51,27 @@ jobs:
       - name: Format
         run: cargo fmt --check
 
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --all-targets
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Package Windows client and CLI
+        run: ./build_windows.ps1
+      - name: Check packaged window, approval and restart
+        run: |
+          Expand-Archive build/MacDesktopNotify-Windows-x64.zip build/desktop
+          $env:MDN_TEST_BIN_DIR = (Resolve-Path build/desktop).Path
+          cargo test --locked --test windows -- --ignored
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacDesktopNotify-Windows-x64
+          path: build/MacDesktopNotify-Windows-x64.zip
+          if-no-files-found: error
+
   # 只在 v* tag 上发布：测试通过 → 打 .app 包 → ditto 压缩 → 上传 Release。
   # 不引第三方 action，发布走 runner 自带的 gh CLI。
   release:

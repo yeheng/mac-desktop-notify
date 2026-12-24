@@ -2,7 +2,7 @@
 name = "gpui-nc"
 version = "0.1.0"
 edition = "2024"
-description = "Rust 通知引擎与 macOS AppKit 客户端"
+description = "Rust 通知引擎与 macOS、Windows 原生客户端"
 license = "MIT"
 
 [dependencies]
@@ -27,3 +27,12 @@ redundant_clone = "deny"
 
 [build-dependencies]
 cc = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Foundation_Collections", "Win32_System_WinRT"] }
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Diagnostics_Debug", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading",
+    "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse"
+] }

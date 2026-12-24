@@ -2108,3 +2108,24 @@ fn stack_view_skips_full_history_until_switching_back() {
         matches!(f.ui.0.lock().unwrap().last(),Some(UiCommand::History{items,..}) if items.len()==1)
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn sensitive_cards_do_not_send_content_to_windows_notification_history() {
+    let mut f = Fixture::new();
+    f.update(|c, cx| {
+        let mut card = item("private title");
+        card.sensitive = true;
+        card.body_markdown = "private body".into();
+        card.native = Some(true);
+        c.deliver(card, cx);
+        cx.publish(c);
+    });
+    let commands = f.ui.0.lock().unwrap();
+    assert!(
+        commands.iter().any(
+            |cmd| matches!(cmd,UiCommand::Notifications{items,..} if items[0]["hidden"]==true)
+        )
+    );
+    assert!(!format!("{commands:?}").contains("private"));
+}

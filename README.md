@@ -1,10 +1,12 @@
 # MacDesktopNotify
 
-macOS 的桌面通知与任务中心。追踪终端任务、处理审批、按来源筛选通知。支持 HTTP、WebSocket 和 Unix socket。
+macOS 和 Windows 10/11 的桌面通知与任务中心。追踪终端任务、处理审批、按来源筛选通知。两端支持 HTTP 和 WebSocket，macOS 另支持 Unix socket。
+
+[Windows x64 安装、命令行与验收](docs/windows.md) · 解压后运行 `gpui-nc.exe`，右键托盘图标调整通知模式。
 
 [快速接入、任务 API、自动化模板与备份](docs/tasks.md) · [可直接运行的请求](notify.http)
 
-Rust 处理通知、审批和持久化。macOS 客户端使用 Objective-C、AppKit 和 Core Animation，常驻菜单栏。见[原生接口与迁移计划](docs/native-api.md)。
+Rust 处理通知、审批和持久化。macOS 客户端使用 Objective-C、AppKit 和 Core Animation，常驻菜单栏。Windows 客户端使用 Win32 托盘、原生控件和 WinRT 系统通知。见[原生接口与迁移计划](docs/native-api.md)。
 
 ```bash
 cargo build          # 产物 target/debug/gpui-nc
@@ -453,6 +455,7 @@ clang -fobjc-arc -framework AppKit -framework QuartzCore -framework ServiceManag
 | `src/app.rs` | 启动业务线程、监听器和 AppKit 事件循环 |
 | `src/center.rs` | 通知、审批期限、静默、历史和回执 |
 | `src/native.rs` | NativeUi、展示命令和交互事件 |
+| `native/windows/` | Win32 事件循环、托盘、历史窗口、WinRT 通知和 Windows 文件权限 |
 | `native/macos/App.m` | 应用生命周期、菜单栏、通知面板和系统集成 |
 | `native/macos/Window.m`、`Windows.h` | 窗口与宿主之间的接口、共用控件和确认框 |
 | `native/macos/HistoryWindow.m`、`SettingsWindow.m` | 各自窗口的内容、选择、搜索和键盘操作 |

@@ -317,10 +317,15 @@ fn task_update_uses_the_id_returned_by_push() {
     );
 }
 
+#[cfg(windows)]
+const SHELL: (&str, &str) = ("cmd", "/C");
+#[cfg(unix)]
+const SHELL: (&str, &str) = ("sh", "-c");
+
 #[test]
 fn wrap_returns_the_command_exit_code_and_reports_failure() {
     let server = server();
-    let output = server.mdn(&["wrap", "--", "sh", "-c", "exit 3"]);
+    let output = server.mdn(&["wrap", "--", SHELL.0, SHELL.1, "exit 3"]);
     assert_eq!(output.status.code(), Some(3), "退出码照抄被包的命令");
 
     let pushed = server.bridge.pushed.lock().unwrap();
@@ -328,7 +333,10 @@ fn wrap_returns_the_command_exit_code_and_reports_failure() {
     assert!(pushed[0].title.contains("失败"), "{}", pushed[0].title);
     assert!(pushed[0].title.contains('3'));
     assert_eq!(pushed[0].urgency, gpui_nc::model::Urgency::Critical);
-    assert_eq!(pushed[0].group.as_deref(), Some("wrap:sh"));
+    assert_eq!(
+        pushed[0].group.as_deref(),
+        Some(format!("wrap:{}", SHELL.0).as_str())
+    );
     assert_eq!(
         pushed[0].task_state,
         Some(gpui_nc::model::TaskState::Failed)
@@ -339,14 +347,14 @@ fn wrap_returns_the_command_exit_code_and_reports_failure() {
 #[test]
 fn wrap_can_stay_quiet_on_success() {
     let server = server();
-    let output = server.mdn(&["wrap", "--only-fail", "--", "sh", "-c", "exit 0"]);
+    let output = server.mdn(&["wrap", "--only-fail", "--", SHELL.0, SHELL.1, "exit 0"]);
     assert_eq!(output.status.code(), Some(0));
     assert!(
         server.bridge.pushed.lock().unwrap().is_empty(),
         "成功就不吵"
     );
 
-    let output = server.mdn(&["wrap", "--", "sh", "-c", "exit 0"]);
+    let output = server.mdn(&["wrap", "--", SHELL.0, SHELL.1, "exit 0"]);
     assert_eq!(output.status.code(), Some(0));
     let pushed = server.bridge.pushed.lock().unwrap();
     assert_eq!(pushed.len(), 1);
@@ -449,6 +457,7 @@ fn a_dead_port_is_a_transport_error_not_a_crash() {
 
 #[test]
 fn backups_are_private_and_invalid_restore_leaves_data_untouched() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -471,6 +480,7 @@ fn backups_are_private_and_invalid_restore_leaves_data_untouched() {
     assert!(run("backup"));
     assert!(!run("backup"));
     let archived = dir.join("archive/settings.json");
+    #[cfg(unix)]
     assert_eq!(
         archived.metadata().unwrap().permissions().mode() & 0o777,
         0o600
