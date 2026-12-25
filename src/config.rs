@@ -174,7 +174,7 @@ pub enum ToastBackend {
     #[default]
     AppKit,
     Island,
-    /// 托盘窗口：新消息从菜单栏图标下方弹出独立窗口。
+    /// 托盘窗口：新消息以带尖角的气泡从菜单栏图标下方弹出。
     Window,
 }
 
@@ -1250,7 +1250,8 @@ mod tests {
 
     #[test]
     fn tray_window_backend_round_trips_and_keeps_banner_layout() {
-        let mut config: Config = serde_json::from_str(r#"{"toast":{"width":343,"margin":17}}"#).unwrap();
+        let mut config: Config =
+            serde_json::from_str(r#"{"toast":{"width":343,"margin":17}}"#).unwrap();
         config.apply_env_with(&|key| (key == "NC_TOAST_BACKEND").then(|| "window".into()));
         assert_eq!(config.toast.backend, ToastBackend::Window);
         assert!(config.toast.backend.uses_appkit());

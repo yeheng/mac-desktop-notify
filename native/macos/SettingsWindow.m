@@ -243,7 +243,7 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
 - (void)drawTrayWindow:(NSRect)area dark:(BOOL)dark {
     NSArray<NSArray<NSString *> *> *samples = self.samples;
     NSArray<NSString *> *sample = samples[MIN(MAX(_sample, 0), 3)];
-    [self drawText:@"托盘窗口预览 · 从菜单栏图标下方弹出" 
+    [self drawText:@"托盘气泡预览 · 从菜单栏图标下方弹出" 
                 in:NSMakeRect(NSMinX(area), 0, NSWidth(area), 16)
               font:[NSFont systemFontOfSize:11]
              color:NSColor.secondaryLabelColor];
@@ -263,8 +263,8 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
               text:@"‣"
              color:NSColor.labelColor];
     CGFloat cardW = MIN(300, NSWidth(area) - 56);
-    CGFloat cardX = MAX(NSMinX(area) + 20, NSMinX(trayIcon) + 8 - cardW);
-    NSRect card = NSMakeRect(cardX, NSMinY(bar) + 30, cardW, 122);
+    CGFloat cardX = MAX(NSMinX(area) + 20, MIN(NSMidX(trayIcon) - cardW / 2, NSMaxX(area) - 20 - cardW));
+    NSRect card = NSMakeRect(round(cardX), NSMinY(bar) + 30, cardW, 122);
     NSBezierPath *shadow = [NSBezierPath bezierPathWithRoundedRect:NSOffsetRect(card, 0, 3)
                                                            xRadius:12
                                                            yRadius:12];
@@ -276,6 +276,14 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
     [[NSColor.labelColor colorWithAlphaComponent:0.12] setStroke];
     box.lineWidth = 1;
     [box stroke];
+    CGFloat tipX = MIN(MAX(NSMidX(trayIcon), NSMinX(card) + 20), NSMaxX(card) - 20);
+    NSBezierPath *tail = [NSBezierPath bezierPath];
+    [tail moveToPoint:NSMakePoint(tipX - 8, NSMinY(card))];
+    [tail lineToPoint:NSMakePoint(tipX, NSMinY(card) - 8)];
+    [tail lineToPoint:NSMakePoint(tipX + 8, NSMinY(card))];
+    [tail closePath];
+    [[self colorAt:0 dark:dark] setFill];
+    [tail fill];
     CGFloat x = NSMinX(card) + 16, width = NSWidth(card) - 32;
     [self drawText:([sample[2] length] ? sample[2] : @"通知中心")
                 in:NSMakeRect(x, NSMinY(card) + 12, width * 0.6, 16)
@@ -861,7 +869,7 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
         [self section:@"显示方式" page:3];
         [self row:@"显示方式"
             controls:@[ self.displayMode = [self popup:@[ @"横幅", @"灵动岛", @"托盘窗口" ]] ]
-                note:@"横幅出现在所选位置；灵动岛固定在屏幕顶部中央；托盘窗口从菜单栏图标下方弹出。"];
+                note:@"横幅出现在所选位置；灵动岛固定在屏幕顶部中央；托盘窗口以气泡从菜单栏图标下方弹出。"];
         self.islandRadius = [NSSlider sliderWithValue:32 minValue:0 maxValue:48 target:self
                                                action:@selector(changeIslandRadius)];
         _islandRadius.continuous = YES;

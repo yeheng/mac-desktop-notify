@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ack_store::{self, AckStore, NotificationAck};
-use crate::config::{Config, FocusMode, SourcePolicy, SystemNotificationMode};
+use crate::config::{Config, FocusMode, SourcePolicy, SystemNotificationMode, ToastBackend};
 use crate::dwell::{DwellPolicy, DwellTiming};
 use crate::history::NotificationLog;
 use crate::history_store::{HistoryLoadOutcome, NotificationHistoryStore};
@@ -1129,7 +1129,8 @@ impl NotificationCenter {
         {
             self.mirrored += 1;
         }
-        if cfg!(windows) && !item.withheld {
+        // Windows 用系统气泡承载横幅与灵动岛；托盘窗口模式下才由 Mirror 补发系统通知。
+        if cfg!(windows) && !item.withheld && self.config.toast.backend != ToastBackend::Window {
             return;
         }
         let title = if item.title.is_empty() {

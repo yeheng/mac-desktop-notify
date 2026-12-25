@@ -94,39 +94,39 @@ int main(void) {
             int beforeClick = actionCount;
             [toast.controls[0] performClick:nil];
             assert(actionCount == beforeClick + 1);
-            [app press:MDNEnter];
+            [app press:MDNEnter text:nil];
             assert([last[@"type"] isEqual:@"pause"] && [last[@"active"] boolValue]);
             assert(!recentRequests && NSEqualRects(button, toast.controls[0].frame));
-            [app press:MDNLeave];
+            [app press:MDNLeave text:nil];
             assert([last[@"type"] isEqual:@"pause"] && ![last[@"active"] boolValue]);
-            [app press:app.island ? MDNWake : MDNEnter];
+            [app press:app.island ? MDNWake : MDNEnter text:nil];
             [app dispatch:@{@"type" : @"recent", @"items" : @[ card ]}];
             assert(!recentRequests && !toast.recent.count && toast.controls.count == 1);
-            [app press:MDNMore];
+            [app press:MDNMore text:nil];
             assert(toast.controls[0].tag == 7);
-            [app press:MDNMore];
+            [app press:MDNMore text:nil];
             assert(toast.controls[0].tag == 30);
-            [app press:30];
+            [app press:30 text:nil];
             NSMutableDictionary *hidden = [card mutableCopy];
             hidden[@"hidden"] = @YES;
             [app dispatch:@{@"type" : @"notifications", @"items" : @[ hidden ]}];
             assert(!toast.controls.count && toast.history.hidden && toast.more.hidden && toast.expand.hidden);
-            [app press:MDNClose];
+            [app press:MDNClose text:nil];
             assert([last[@"type"] isEqual:@"close"] && [last[@"id"] isEqual:@"one"]);
             [app dispatch:@{@"type" : @"notifications", @"items" : @[]}];
         }
-        [app press:MDNWake];
+        [app press:MDNWake text:nil];
         assert(recentRequests == 1);
         [app dispatch:@{@"type" : @"recent", @"items" : @[]}];
         assert(!app.latest && !app.hover);
-        [app press:MDNWake];
+        [app press:MDNWake text:nil];
         [app dispatch:@{@"type" : @"recent", @"items" : @[ card ]}];
         MDNToastView *idle = (MDNToastView *)((__bridge NSPanel *)app.panel).contentView;
         assert(idle.latest && idle.recent.count == 1 && !idle.controls.count);
         [idle.close performClick:nil];
         assert(!idle.window.visible && !app.latest && !app.hover && !app.recent);
         assert([last[@"type"] isEqual:@"pause"] && ![last[@"active"] boolValue]);
-        [app press:MDNWake];
+        [app press:MDNWake text:nil];
         [app dispatch:@{@"type" : @"recent", @"items" : @[ card ]}];
         // A tall trigger can overlap the close button. Moving there must not reopen the list.
         mdn_panel_watch(app.panel, false, 600, 80, 0);
@@ -149,7 +149,7 @@ int main(void) {
         [inbox showHistory:2];
         [app dispatch:@{@"type" : @"history", @"items" : @[ card ], @"undo" : @YES}];
         assert(inbox.table.numberOfRows == 1 && [inbox.detail.string containsString:@"检查通过"]);
-        NSButton *oldAction = inbox.actions.arrangedSubviews.firstObject;
+        NSButton *oldAction = inbox.actions.subviews.firstObject;
         [oldAction performClick:nil];
         assert([last[@"type"] isEqual:@"action"] && [last[@"revision"] isEqual:@"current"]);
         NSButton *operation = [NSButton new];
@@ -175,7 +175,7 @@ int main(void) {
         assert(!inbox.taskProgress.hidden && inbox.taskProgress.doubleValue == 0.72);
         assert(![inbox.detail.string containsString:@"**"] && [inbox.detail.string containsString:@"72%"]);
         [inbox.table selectRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 2)] byExtendingSelection:NO];
-        assert(inbox.tools.hidden && !inbox.actions.arrangedSubviews.count && !inbox.detail.string.length);
+        assert(inbox.tools.hidden && !inbox.actions.subviews.count && !inbox.detail.string.length);
         assert([inbox.placeholder.stringValue containsString:@"2 条"]);
         NSDictionary *beforeClick = last;
         [inbox historyAction:oldAction];
@@ -183,7 +183,7 @@ int main(void) {
         [inbox operation:inbox.readButton];
         assert([last[@"ids"] count] == 2 && [last[@"read"] boolValue]);
         for (NSInteger filter = 4; filter <= 6; filter++) {
-            [inbox.filter selectItemAtIndex:filter-2];
+            [inbox selectFilterTag:filter];
             [inbox filterChanged:inbox.filter];
             assert(inbox.rows.count == 1 && inbox.historyFilter == filter);
             assert([inbox.rows.firstObject[@"id"] isEqual:filter == 5 ? @"three" : @"two"]);
@@ -208,7 +208,7 @@ int main(void) {
         assert(!preferences.sound.hiddenOrHasHiddenAncestor && preferences.login.hiddenOrHasHiddenAncestor);
         assert(preferences.start.superview == preferences.end.superview);
         [preferences.sidebar selectRowIndexes:[NSIndexSet indexSetWithIndex:3] byExtendingSelection:NO];
-        assert(!preferences.useIsland.hiddenOrHasHiddenAncestor && preferences.width.hiddenOrHasHiddenAncestor);
+        assert(!preferences.displayMode.hiddenOrHasHiddenAncestor && preferences.width.hiddenOrHasHiddenAncestor);
         [preferences.sidebar selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
         preferences.settingsSearch.stringValue = @"圆角";
         [preferences controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification
@@ -263,11 +263,13 @@ int main(void) {
         preferences.width.stringValue = @"abc";
         NSDictionary *saved = last;
         [preferences save];
-        assert(last == saved && preferences.window.attachedSheet);
+        assert(last == saved && !preferences.window.attachedSheet);
         assert(preferences.sidebar.selectedRow == 2 && !preferences.width.hiddenOrHasHiddenAncestor);
-        [preferences.window endSheet:preferences.window.attachedSheet];
+        assert([preferences.statusLabel.stringValue containsString:@"请检查宽度"]);
+        preferences.allowClose = YES;
         [preferences.window close];
-        assert([last[@"type"] isEqual:@"configure"] && [last[@"island"] boolValue]);
+        assert(!preferences.window.visible && last == saved);
+        assert([saved[@"type"] isEqual:@"configure"] && [saved[@"island"] boolValue]);
         mdn_panel_destroy(app.panel);
     }
 }

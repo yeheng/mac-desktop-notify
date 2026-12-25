@@ -84,7 +84,7 @@ int main(int argc, const char **argv) {
         assert(fabs(NSWidth(view.meter.fill.bounds) - NSWidth(view.meter.frame) * 0.65) < 0.01);
         assert(!view.expand.hidden);
         assert(NSMinX(view.titleLabel.frame) == 16 && NSMinX(view.message.frame) == 16);
-        assert(!view.close.image && !view.more.image);
+        assert(view.close.image && !view.more.image);
         for (NSView *child in view.surface.subviews)
             assert(![child isKindOfClass:NSImageView.class]);
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
@@ -297,14 +297,14 @@ int main(int argc, const char **argv) {
         assert(![view.surface.layer animationForKey:@"ink"]);
         MDNHistoryRow *first = (MDNHistoryRow *)view.recent[0];
         MDNHistoryRow *second = (MDNHistoryRow *)view.recent[1];
-        assert(first.summary.hidden && second.summary.hidden);
-        NSRect stable = second.frame;
-        [first mouseEntered:mouse];
-        assert(!first.summary.hidden && NSEqualRects(second.frame, stable));
-        [first mouseExited:mouse];
-        assert(first.summary.hidden);
+        assert(!first.summary.hidden && !second.summary.hidden);
         assert([first.summary.stringValue isEqualToString:@"待处理 · 最近的摘要"]);
         assert([second.summary.stringValue isEqualToString:@"上一条摘要"]);
+        NSRect stable = second.frame;
+        [first mouseEntered:mouse];
+        assert(NSEqualRects(second.frame, stable) && !first.summary.hidden);
+        [first mouseExited:mouse];
+        assert(!first.summary.hidden);
         assert(!view.manage.hidden && NSMaxY(view.manage.frame) <= NSMinY(second.frame));
         [view.manage performClick:nil]; assert(received == MDNManage);
         [second performClick:nil]; assert(received == 1001);
@@ -425,6 +425,46 @@ int main(int argc, const char **argv) {
         mdn_panel_destroy(handle);
         waitFor(0.12);
         assert(wakes == 3);
+
+        handle = mdn_panel_create(event, &received, 2);
+        panel = (__bridge NSPanel *)handle;
+        view = (MDNToastView *)panel.contentView;
+        NSRect visible = NSScreen.screens.firstObject.visibleFrame;
+        NSDictionary *trayData = @{
+            @"width": @343, @"margin": @17, @"lines": @2, @"x": @1, @"bottom": @NO,
+            @"trayX": @(NSMidX(visible)), @"trayTop": @(NSMaxY(visible) - 30),
+            @"profile": @{@"radius": @18},
+            @"title": @"部署完成", @"body": @"42 个用例全部通过", @"detail": @"CI · 刚刚",
+            @"expand": @"", @"buttons": @[@[@30, @"查看", @"default"]],
+            @"close": @YES, @"more": @YES, @"history": @NO, @"enter": @YES, @"replace": @YES, @"reduce": @NO
+        };
+        show(handle, trayData);
+        assert(fabs(NSMaxY(panel.frame) - (NSMaxY(visible) - 36)) < 0.01);
+        assert(fabs(NSMidX(panel.frame) - NSMidX(visible)) < 1);
+        assert(view.bubbleMask && view.layer.mask == view.bubbleMask);
+        assert(fabs(view.bubbleTailX - NSWidth(view.bounds) / 2) <= 1);
+        assert(NSHeight(view.bounds) - NSMaxY(view.open.frame) == 8);
+        CGRect bubble = CGPathGetBoundingBox(view.bubbleMask.path);
+        assert(bubble.size.width == NSWidth(panel.frame) && bubble.size.height == NSHeight(panel.frame));
+        assert([view.layer animationForKey:@"pop"].duration == 0.26);
+        assert([view.layer animationForKey:@"appear"] && ![view.layer animationForKey:@"slide"]);
+        MDNActionButton *bubbleButton = (MDNActionButton *)view.controls.firstObject;
+        assert([view hitTest:NSMakePoint(NSMidX(bubbleButton.frame), NSMidY(bubbleButton.frame))] == bubbleButton);
+        mdn_panel_hide(handle, false);
+        if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+            assert([view.layer animationForKey:@"dismiss"].duration == 0.16);
+            assert(![view.layer animationForKey:@"pop"]);
+        }
+        waitFor(0.2);
+        assert(!panel.visible);
+        NSMutableDictionary *edgeData = [trayData mutableCopy];
+        edgeData[@"trayX"] = @(NSMinX(visible) + 10);
+        show(handle, edgeData);
+        assert(NSMinX(panel.frame) == round(NSMinX(visible) + 17));
+        assert(view.bubbleTailX == 26);
+        assert(NSHeight(view.bounds) - NSMaxY(view.open.frame) == 8);
+        mdn_panel_hide(handle, true);
+        mdn_panel_destroy(handle);
         puts("AppKit panel and island checks passed");
     }
 }

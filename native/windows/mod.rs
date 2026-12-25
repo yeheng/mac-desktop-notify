@@ -3,6 +3,7 @@ use crate::{
     center::{Bridge, Request},
     native::{NativeUi, UiCommand, UiEvent},
 };
+use serde_json::Value;
 use std::{
     os::windows::{ffi::OsStrExt, io::FromRawHandle},
     ptr::{null, null_mut},
@@ -10,13 +11,21 @@ use std::{
     thread,
     time::Duration,
 };
+use windows::UI::Notifications::ToastNotifier;
 use windows_sys::{
     Win32::{
         Foundation::*,
         Security::{Authorization::*, *},
         Storage::FileSystem::*,
         System::{LibraryLoader::GetModuleHandleW, Threading::*},
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::{
+                DRAWITEMSTRUCT, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+            },
+            Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
@@ -106,9 +115,14 @@ pub(crate) fn instance_running() -> bool {
     }
 }
 mod history;
+mod settings;
 mod toast;
+mod tray;
+mod ui;
 use crate::config::FocusMode;
 use history::History;
+use settings::Settings;
+use tray::TrayWindow;
 use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
 use windows_registry::CURRENT_USER;
 
@@ -118,6 +132,7 @@ const TRAY: u32 = WM_APP + 3;
 const OPEN: u32 = WM_APP + 4;
 const EXIT: u32 = WM_APP + 5;
 const TRAY_EVENT: u32 = WM_APP + 7;
+const HISTORY: u32 = WM_APP + 8;
 
 fn taskbar_created() -> u32 {
     static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -158,6 +173,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
             WM_CLOSE => {
                 ShowWindow(hwnd, SW_HIDE);
                 PostMessageW(hwnd, ACTION, 0, 0);
+            }
+            WM_DRAWITEM => {
+                let dis = &*(l as *const DRAWITEMSTRUCT);
+                if dis.CtlID == 2 {
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const History;
+                    if !ptr.is_null() {
+                        (*ptr).draw_item(dis);
+                        return 1;
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, w, l);
             }
             WM_COMMAND => {
                 PostMessageW(hwnd, ACTION, w, 0);
@@ -201,6 +227,12 @@ pub(crate) fn prepare() -> Option<(Ui, Desktop)> {
             ..Default::default()
         };
         RegisterClassW(&wc);
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as _,
+            dwICC: ICC_PROGRESS_CLASS,
+        });
+        tray::register();
+        settings::register();
         let window = CreateWindowExW(
             0,
             CLASS,
@@ -208,8 +240,8 @@ pub(crate) fn prepare() -> Option<(Ui, Desktop)> {
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            804,
-            534,
+            830,
+            570,
             null_mut(),
             null_mut(),
             instance,
@@ -236,6 +268,43 @@ fn post(bridge: &Bridge, event: UiEvent) {
         .tx
         .send(Request::Work(Box::new(move |c, cx| cx.event(c, event))));
 }
+
+fn show_history(hwnd: HWND, history: &mut History, filter: usize, focus: Option<String>) {
+    if let Some(id) = focus {
+        history.focus_item(id);
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
+    history.open(filter);
+}
+
+fn sync_toasts(
+    notifier: Option<&ToastNotifier>,
+    toasts: &mut toast::Toasts,
+    items: &[Value],
+) -> Option<bool> {
+    let notifier = notifier?;
+    let sent = toasts.sync(notifier, items).or_else(|_| {
+        thread::sleep(Duration::from_millis(100));
+        toasts.sync(notifier, items)
+    });
+    Some(sent.is_ok())
+}
+
+fn dialog_message(msg: &MSG, main: HWND, tray: &TrayWindow, settings: &Settings) -> bool {
+    let owner = if tray.contains(msg.hwnd) {
+        tray.hwnd()
+    } else if settings.contains(msg.hwnd) {
+        settings.hwnd()
+    } else if msg.hwnd == main || unsafe { IsChild(main, msg.hwnd) } != 0 {
+        main
+    } else {
+        return false;
+    };
+    unsafe { IsDialogMessageW(owner, msg) != 0 }
+}
 fn login(enabled: bool) -> windows::core::Result<()> {
     let key = CURRENT_USER.create(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
     if enabled {
@@ -250,7 +319,15 @@ fn login(enabled: bool) -> windows::core::Result<()> {
     Ok(())
 }
 
-fn popup(hwnd: HWND, silenced: bool, focus: FocusMode, autostart: bool, sound: bool) -> u32 {
+fn popup(
+    hwnd: HWND,
+    silenced: bool,
+    focus: FocusMode,
+    autostart: bool,
+    sound: bool,
+    pending: usize,
+    running: usize,
+) -> u32 {
     unsafe {
         let menu = CreatePopupMenu();
         let add = |id, label: &str, checked| {
@@ -262,6 +339,9 @@ fn popup(hwnd: HWND, silenced: bool, focus: FocusMode, autostart: bool, sound: b
             );
         };
         add(1, "打开通知中心", false);
+        add(20, &format!("待处理  {pending}"), false);
+        add(21, &format!("进行中  {running}"), false);
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         add(
             2,
             if silenced {
@@ -281,6 +361,8 @@ fn popup(hwnd: HWND, silenced: bool, focus: FocusMode, autostart: bool, sound: b
         add(5, "登录时启动", autostart);
         add(6, "提示音", sound);
         add(7, "系统通知设置", false);
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(22, "设置…", false);
         add(8, "退出", false);
         let mut point = POINT::default();
         GetCursorPos(&mut point);
@@ -321,7 +403,10 @@ impl Desktop {
     pub fn run(&self, bridge: &Bridge) {
         unsafe {
             let hwnd = self.window;
-            let mut history = History::new(hwnd);
+            let mut history = Box::new(History::new(hwnd, bridge.clone()));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *history as *mut History as isize);
+            let mut tray_window = TrayWindow::new(hwnd, bridge.clone());
+            let mut settings = Settings::new(bridge.clone());
             let initialized = RoInitialize(RO_INIT_SINGLETHREADED).is_ok();
             SetCurrentProcessExplicitAppUserModelID(CLASS);
             let notifier = toast::register().ok();
@@ -346,52 +431,45 @@ impl Desktop {
             let mut tray = Shell_NotifyIconW(NIM_ADD, &icon) != 0;
             let (mut silenced, mut focus, mut autostart, mut sound) =
                 (false, FocusMode::Daily, false, false);
-            let show = || {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-                post(
-                    bridge,
-                    UiEvent::History {
-                        visible: true,
-                        stack: false,
-                    },
-                );
-            };
+            let (mut pending, mut running) = (0usize, 0usize);
+            let mut backend_window = false;
+            let mut latest_items: Vec<Value> = Vec::new();
+            let mut latest_count = 0usize;
             if !tray
                 || std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--tray"))
             {
-                show()
+                show_history(hwnd, &mut history, 0, None);
             }
             let mut msg = MSG::default();
             loop {
                 while let Ok(command) = self.rx.try_recv() {
                     match command {
-                        UiCommand::Notifications { items, .. } => {
-                            if let Some(n) = &notifier {
-                                // 首次调用偶发失败，稍等重试一次再报错；成功后把提示还原成当前状态。
-                                let sent = toasts.sync(n, &items).or_else(|_| {
-                                    thread::sleep(Duration::from_millis(100));
-                                    toasts.sync(n, &items)
-                                });
-                                if sent.is_ok() {
-                                    history.notice(notify_status())
+                        UiCommand::Notifications { items, count } => {
+                            latest_items = items;
+                            latest_count = count;
+                            history.set_live(latest_items.clone());
+                            if backend_window {
+                                tray_window.update(latest_items.clone(), latest_count);
+                            } else if let Some(ok) =
+                                sync_toasts(notifier.as_ref(), &mut toasts, &latest_items)
+                            {
+                                history.notice(if ok {
+                                    notify_status()
                                 } else {
-                                    history.notice("系统通知发送失败，请检查通知设置")
-                                }
+                                    "系统通知发送失败，请检查通知设置"
+                                })
                             }
                         }
-                        UiCommand::History { items, undo } => {
-                            if IsWindowVisible(hwnd) != 0 {
-                                history.update(items, undo)
-                            }
-                        }
+                        UiCommand::History { items, undo } => history.update(items, undo),
                         UiCommand::Tray {
                             unread,
                             silenced: quiet,
-                            pending,
-                            running,
+                            pending: waiting,
+                            running: active,
                         } => {
                             silenced = quiet;
+                            pending = waiting;
+                            running = active;
                             let title = format!(
                                 "通知中心    未读 {unread}    待处理 {pending}    进行中 {running}{}",
                                 if quiet { "    已静默" } else { "" }
@@ -407,8 +485,34 @@ impl Desktop {
                                 serde_json::from_value(data["focus"].clone()).unwrap_or_default();
                             autostart = data["login"] == true;
                             sound = data["sound"] == true;
+                            let window = data["toast"]["backend"] == "window";
+                            settings.update_data(data);
+                            if window != backend_window {
+                                backend_window = window;
+                                tray_window.set_enabled(window);
+                                if window {
+                                    if let Some(n) = notifier.as_ref() {
+                                        let _ = toasts.sync(n, &[]);
+                                    }
+                                    tray_window.update(latest_items.clone(), latest_count);
+                                } else if let Some(ok) =
+                                    sync_toasts(notifier.as_ref(), &mut toasts, &latest_items)
+                                {
+                                    history.notice(if ok {
+                                        notify_status()
+                                    } else {
+                                        "系统通知发送失败，请检查通知设置"
+                                    })
+                                }
+                            }
                         }
-                        UiCommand::Window { .. } => show(),
+                        UiCommand::Window { name } => {
+                            if name == "settings" {
+                                settings.show();
+                            } else {
+                                show_history(hwnd, &mut history, 0, None);
+                            }
+                        }
                         UiCommand::Login { enabled } => {
                             if login(enabled).is_ok() {
                                 history.notice(notify_status())
@@ -433,9 +537,10 @@ impl Desktop {
                                 open(hwnd, url.as_str());
                             }
                         }
-                        UiCommand::Message { text } | UiCommand::SaveError { text } => {
+                        UiCommand::Message { text } => {
                             MessageBoxW(hwnd, wide(&text).as_ptr(), CLASS, MB_ICONWARNING);
                         }
+                        UiCommand::SaveError { text } => settings.save_error(&text),
                         UiCommand::Sound { .. } => {
                             windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(MB_OK);
                         }
@@ -450,7 +555,7 @@ impl Desktop {
                     WM_HOTKEY => crate::hotkey::dispatch(msg.wParam as u32),
                     OPEN => {
                         history.notice(notify_status());
-                        show()
+                        show_history(hwnd, &mut history, 0, None);
                     }
                     EXIT => break,
                     ACTION if msg.wParam == 0 => {
@@ -464,16 +569,31 @@ impl Desktop {
                                 stack: false,
                             },
                         );
-                        history.update(vec![], false);
+                        history.closed();
                     }
-                    ACTION => history.action(bridge, msg.wParam),
+                    ACTION => {
+                        let button = (msg.wParam & 0xffff) as i32;
+                        let code = (msg.wParam >> 16) as u32;
+                        match button {
+                            21 if code == BN_CLICKED => settings.show(),
+                            22 if code == BN_CLICKED => history.show_shortcuts(),
+                            _ => history.action(msg.wParam),
+                        }
+                    }
+                    HISTORY => {
+                        let focus = tray_window.take_focus_request();
+                        show_history(hwnd, &mut history, msg.wParam, focus);
+                    }
                     TRAY_EVENT if msg.lParam as u32 == WM_LBUTTONUP => {
                         history.notice(notify_status());
-                        show()
+                        show_history(hwnd, &mut history, 0, None);
                     }
                     TRAY_EVENT if matches!(msg.lParam as u32, WM_RBUTTONUP | WM_CONTEXTMENU) => {
-                        match popup(hwnd, silenced, focus, autostart, sound) {
-                            1 => show(),
+                        match popup(hwnd, silenced, focus, autostart, sound, pending, running) {
+                            1 => show_history(hwnd, &mut history, 0, None),
+                            20 => show_history(hwnd, &mut history, 1, None),
+                            21 => show_history(hwnd, &mut history, 2, None),
+                            22 => settings.show(),
                             2 => post(bridge, UiEvent::Silence),
                             3 => post(bridge, UiEvent::ReadAll),
                             4 => post(
@@ -501,11 +621,28 @@ impl Desktop {
                     m if m == WM_APP + 6 => {
                         tray = Shell_NotifyIconW(NIM_ADD, &icon) != 0;
                         if !tray {
-                            show()
+                            show_history(hwnd, &mut history, 0, None);
+                        }
+                    }
+                    WM_KEYDOWN => {
+                        let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                        let key = msg.wParam as u32;
+                        let consumed = if tray_window.contains(msg.hwnd) {
+                            tray_window.key(key, ctrl)
+                        } else if settings.contains(msg.hwnd) {
+                            settings.key(key, ctrl)
+                        } else if msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd) != 0 {
+                            history.key(key, ctrl)
+                        } else {
+                            false
+                        };
+                        if !consumed && !dialog_message(&msg, hwnd, &tray_window, &settings) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
                         }
                     }
                     _ => {
-                        if IsDialogMessageW(hwnd, &msg) == 0 {
+                        if !dialog_message(&msg, hwnd, &tray_window, &settings) {
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
@@ -517,6 +654,8 @@ impl Desktop {
             if initialized {
                 RoUninitialize()
             }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(history);
             DestroyWindow(hwnd);
         }
     }

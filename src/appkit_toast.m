@@ -172,6 +172,37 @@ static CGFloat mdn_luminance(NSColor *color) {
            0.0722 * mdn_linear(rgb.blueComponent);
 }
 
+static const CGFloat kMDNBubbleTailHeight = 8;
+static const CGFloat kMDNBubbleTailHalfWidth = 8;
+
+// NSView backing layers anchor at (0, 0), so translate after scaling to keep the tip fixed.
+static CATransform3D mdn_scale_at(CGFloat scale, CGFloat x, CGFloat y) {
+    CATransform3D transform = CATransform3DIdentity;
+    transform.m11 = transform.m22 = scale;
+    transform.m41 = (1 - scale) * x;
+    transform.m42 = (1 - scale) * y;
+    return transform;
+}
+
+static CGPathRef mdn_bubble_path(CGFloat width, CGFloat cardHeight, CGFloat tipX, CGFloat radius,
+                                 CGFloat tailHeight, CGFloat tailHalf) CF_RETURNS_RETAINED {
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathMoveToPoint(path, NULL, radius, 0);
+    CGPathAddLineToPoint(path, NULL, width - radius, 0);
+    CGPathAddArcToPoint(path, NULL, width, 0, width, radius, radius);
+    CGPathAddLineToPoint(path, NULL, width, cardHeight - radius);
+    CGPathAddArcToPoint(path, NULL, width, cardHeight, width - radius, cardHeight, radius);
+    CGPathAddLineToPoint(path, NULL, tipX + tailHalf, cardHeight);
+    CGPathAddLineToPoint(path, NULL, tipX, cardHeight + tailHeight);
+    CGPathAddLineToPoint(path, NULL, tipX - tailHalf, cardHeight);
+    CGPathAddLineToPoint(path, NULL, radius, cardHeight);
+    CGPathAddArcToPoint(path, NULL, 0, cardHeight, 0, cardHeight - radius, radius);
+    CGPathAddLineToPoint(path, NULL, 0, radius);
+    CGPathAddArcToPoint(path, NULL, 0, 0, radius, 0, radius);
+    CGPathCloseSubpath(path);
+    return path;
+}
+
 @interface MDNToastButton : NSButton
 @end
 @implementation MDNToastButton
@@ -234,7 +265,9 @@ static CGFloat mdn_luminance(NSColor *color) {
 @property(nonatomic) NSRect anchor;
 @property(nonatomic) CGFloat travel, padding;
 @property(nonatomic, strong) NSDictionary *profile;
-@property(nonatomic, strong) NSView *surface;
+@property(nonatomic, strong) NSView *surface, *material;
+@property(nonatomic, strong) CAShapeLayer *bubbleMask;
+@property(nonatomic) CGFloat bubbleTrayX, bubbleTailX;
 @property(nonatomic, strong) NSScrollView *longBody, *choiceScroll;
 @property(nonatomic, strong) NSTextField *titleLabel, *detail, *message, *percent;
 @property(nonatomic, strong) NSButton *open, *close, *expand, *more, *history;
@@ -323,6 +356,7 @@ static CGFloat mdn_luminance(NSColor *color) {
         material = _surface = effect;
     }
     material.autoresizingMask = _surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _material = material;
     [self addSubview:material];
     _titleLabel = [self label:[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold]
                         color:NSColor.labelColor];
@@ -513,15 +547,26 @@ static CGFloat mdn_luminance(NSColor *color) {
     [_longBody removeFromSuperview];
     _longBody = nil;
     CALayer *current = self.layer.presentationLayer ?: self.layer;
-    CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:self.slidePath];
-    slide.fromValue = [current valueForKeyPath:self.slidePath];
-    slide.toValue = _island ? @0 : @(_travel);
-    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    fade.fromValue = @(current.opacity);
-    fade.toValue = @0;
     CAAnimationGroup *exit = [CAAnimationGroup animation];
-    exit.animations = @[slide, fade];
-    exit.duration = slide.duration = fade.duration = _island ? 0.25 : 0.167;
+    CGFloat duration = _island ? 0.25 : _windowMode ? 0.16 : 0.167;
+    if (_windowMode) {
+        CABasicAnimation *shrink = [CABasicAnimation animationWithKeyPath:@"transform"];
+        shrink.fromValue = [NSValue valueWithCATransform3D:current.transform];
+        shrink.toValue = [NSValue valueWithCATransform3D:mdn_scale_at(0.9, _bubbleTailX, NSHeight(self.bounds))];
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @(current.opacity);
+        fade.toValue = @0;
+        exit.animations = @[shrink, fade];
+    } else {
+        CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:self.slidePath];
+        slide.fromValue = [current valueForKeyPath:self.slidePath];
+        slide.toValue = _island ? @0 : @(_travel);
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @(current.opacity);
+        fade.toValue = @0;
+        exit.animations = @[slide, fade];
+    }
+    exit.duration = duration;
     exit.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
     exit.fillMode = kCAFillModeForwards;
     exit.removedOnCompletion = NO;
@@ -761,6 +806,25 @@ static CGFloat mdn_luminance(NSColor *color) {
     _percent.frame = NSMakeRect(w - inset - side, y, side, 18);
 }
 
+- (void)layoutBubbleMaskWithWidth:(CGFloat)w cardHeight:(CGFloat)h {
+    CGFloat radius = _profile[@"radius"] ? [_profile[@"radius"] doubleValue] : 18;
+    CGFloat r = MIN(radius, MIN(w, h) / 2);
+    CGFloat half = kMDNBubbleTailHalfWidth;
+    CGFloat minX = r + half, maxX = w - r - half;
+    CGFloat tip = _bubbleTrayX > 0 ? _bubbleTrayX - NSMinX(_anchor) : w / 2;
+    tip = minX > maxX ? w / 2 : MIN(MAX(tip, minX), maxX);
+    _bubbleTailX = tip;
+    if (!_bubbleMask) {
+        _bubbleMask = [CAShapeLayer layer];
+        _bubbleMask.contentsScale = self.window.backingScaleFactor ?: NSScreen.mainScreen.backingScaleFactor ?: 2;
+        self.layer.mask = _bubbleMask;
+    }
+    _bubbleMask.frame = CGRectMake(0, 0, w, h + kMDNBubbleTailHeight);
+    CGPathRef path = mdn_bubble_path(w, h, tip, r, kMDNBubbleTailHeight, half);
+    _bubbleMask.path = path;
+    CGPathRelease(path);
+}
+
 // Keep the title and message full-width. The footer owns all secondary text and controls.
 - (void)layoutCard {
     if (!_target) return;
@@ -864,8 +928,10 @@ static CGFloat mdn_luminance(NSColor *color) {
     CGFloat menuHeight = _form ? gridHeight + fixedHeight : (rows ? rows * rowStep + 8 : 0);
     menuHeight += tail;
     CGFloat h = cardHeight + menuHeight;
-    NSRect frame = NSMakeRect(NSMinX(_anchor), NSMinY(_anchor) - (_bottom ? 0 : h), w, h);
+    CGFloat bubbleExtra = _windowMode ? kMDNBubbleTailHeight : 0;
+    NSRect frame = NSMakeRect(NSMinX(_anchor), NSMinY(_anchor) - (_bottom ? 0 : h + bubbleExtra), w, h + bubbleExtra);
     if (!NSEqualRects(frame, self.window.frame)) [self.window setFrame:frame display:NO];
+    if (_windowMode) [self layoutBubbleMaskWithWidth:w cardHeight:h];
 
     CGFloat base = _bottom ? 0 : menuHeight;
     CGFloat top = base + cardHeight - _barHeight;
@@ -1080,7 +1146,7 @@ static CGFloat mdn_luminance(NSColor *color) {
         panel.alphaValue = ([_profile[@"opacity"] doubleValue] ?: 100) / 100.;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         if (@available(macOS 26.0, *)) {
-            ((NSGlassEffectView *)self.subviews.firstObject).cornerRadius = radius;
+            ((NSGlassEffectView *)_material).cornerRadius = radius;
             _surface.layer.masksToBounds = YES;
         }
 #endif
@@ -1158,7 +1224,8 @@ static CGFloat mdn_luminance(NSColor *color) {
     CGFloat y = bottom ? NSMinY(screen) + gap : NSMaxY(screen) - gap;
     if (_windowMode) {
         gap = 6;
-        x = [data[@"trayX"] doubleValue] - w / 2;
+        _bubbleTrayX = [data[@"trayX"] doubleValue];
+        x = _bubbleTrayX - w / 2;
         x = MAX(NSMinX(screen) + margin, MIN(x, NSMaxX(screen) - margin - w));
         y = (tray ? [data[@"trayTop"] doubleValue] : NSMaxY(screen)) - gap;
     }
@@ -1206,6 +1273,26 @@ static CGFloat mdn_luminance(NSColor *color) {
         [self.layer removeAllAnimations];
     } else if (entering && _island) {
         [self morphFrom:self.cameraSize to:self.bounds.size duration:0.42];
+    } else if (entering && _windowMode) {
+        CGPoint tip = CGPointMake(_bubbleTailX, NSHeight(self.bounds));
+        CAKeyframeAnimation *pop = [CAKeyframeAnimation animationWithKeyPath:@"transform"];
+        pop.values = @[
+            [NSValue valueWithCATransform3D:mdn_scale_at(0.86, tip.x, tip.y)],
+            [NSValue valueWithCATransform3D:mdn_scale_at(1.02, tip.x, tip.y)],
+            [NSValue valueWithCATransform3D:CATransform3DIdentity]
+        ];
+        pop.keyTimes = @[ @0, @0.68, @1 ];
+        pop.timingFunctions = @[
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]
+        ];
+        pop.duration = 0.26;
+        [self.layer addAnimation:pop forKey:@"pop"];
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @0;
+        fade.toValue = @1;
+        fade.duration = 0.12;
+        [self.layer addAnimation:fade forKey:@"appear"];
     } else if (entering) {
         CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:self.slidePath];
         slide.fromValue = @(_travel);

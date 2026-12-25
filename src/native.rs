@@ -70,7 +70,7 @@ pub enum UiCommand {
         text: String,
     },
 }
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UiEvent {
     Capture {
@@ -625,7 +625,7 @@ fn link_cli(binary: &std::path::Path, home: &std::path::Path) -> std::io::Result
     std::os::unix::fs::symlink(binary, path)
 }
 
-#[derive(Default, Debug, Deserialize)]
+#[derive(Default, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TestCard {
     Long,
