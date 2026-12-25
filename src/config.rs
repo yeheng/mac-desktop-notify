@@ -174,17 +174,19 @@ pub enum ToastBackend {
     #[default]
     AppKit,
     Island,
+    /// 托盘窗口：新消息从菜单栏图标下方弹出独立窗口。
+    Window,
 }
 
 impl ToastBackend {
     pub fn uses_appkit(self) -> bool {
-        matches!(self, Self::AppKit | Self::Island)
+        matches!(self, Self::AppKit | Self::Island | Self::Window)
     }
 
     pub fn mac_layout(self) -> (f32, f32) {
         match self {
             Self::Gpui => (356., 16.),
-            Self::AppKit => (343., 17.),
+            Self::AppKit | Self::Window => (343., 17.),
             Self::Island => (540., 8.),
         }
     }
@@ -792,6 +794,7 @@ impl Config {
                 "gpui" => self.toast.select_backend(ToastBackend::Gpui),
                 "appkit" => self.toast.select_backend(ToastBackend::AppKit),
                 "island" => self.toast.select_backend(ToastBackend::Island),
+                "window" | "tray" => self.toast.select_backend(ToastBackend::Window),
                 _ => {}
             }
         }
@@ -1243,6 +1246,24 @@ mod tests {
         assert_eq!(saved["toast"]["backend"], "appkit");
         config.apply_env_with(&|key| (key == "NC_TOAST_BACKEND").then(|| "other".into()));
         assert_eq!(config.toast.backend, ToastBackend::AppKit);
+    }
+
+    #[test]
+    fn tray_window_backend_round_trips_and_keeps_banner_layout() {
+        let mut config: Config = serde_json::from_str(r#"{"toast":{"width":343,"margin":17}}"#).unwrap();
+        config.apply_env_with(&|key| (key == "NC_TOAST_BACKEND").then(|| "window".into()));
+        assert_eq!(config.toast.backend, ToastBackend::Window);
+        assert!(config.toast.backend.uses_appkit());
+        assert_eq!(config.toast_position(), ToastPosition::TopRight);
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["toast"]["backend"], "window");
+        let mut restored: Config = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.toast.backend, ToastBackend::Window);
+        assert_eq!((restored.toast.width, restored.toast.margin), (343., 17.));
+        restored.toast.select_backend(ToastBackend::AppKit);
+        assert_eq!((restored.toast.width, restored.toast.margin), (343., 17.));
+        config.apply_env_with(&|key| (key == "NC_TOAST_BACKEND").then(|| "tray".into()));
+        assert_eq!(config.toast.backend, ToastBackend::Window);
     }
 
     #[test]

@@ -713,6 +713,32 @@ fn native_theme_edits_keep_other_profiles_and_accept_older_clients() {
 }
 
 #[test]
+fn native_configure_switches_to_tray_window_backend() {
+    use crate::config::ToastBackend;
+    let mut cx = Fixture::new();
+    cx.update(|center, cx| {
+        let event = serde_json::json!({
+            "type":"configure","island":false,"window":true,"dwell":5,"login":false,"follow":false,
+            "focus":"daily","position":"bottomLeft","theme":"system","sound":false,
+            "redact":false,"mirror":"off","quiet":{"enabled":false,"start":"22:00","end":"08:00"},
+            "width":343,"margin":17,"lines":2,"trigger":[240,28,250]
+        });
+        cx.event(center, serde_json::from_value(event.clone()).unwrap());
+        assert_eq!(center.config.toast.backend, ToastBackend::Window);
+        assert_eq!(center.config.toast_position(), crate::config::ToastPosition::BottomLeft);
+        let mut island = event.clone();
+        island["window"] = serde_json::json!(false);
+        island["island"] = serde_json::json!(true);
+        cx.event(center, serde_json::from_value(island).unwrap());
+        assert_eq!(center.config.toast.backend, ToastBackend::Island);
+        let mut legacy = event;
+        legacy.as_object_mut().unwrap().remove("window");
+        cx.event(center, serde_json::from_value(legacy).unwrap());
+        assert_eq!(center.config.toast.backend, ToastBackend::AppKit);
+    });
+}
+
+#[test]
 fn set_config_applies_at_once_and_persists_after_debounce() {
     let mut cx = Fixture::new();
     let settings_path = cx.center.settings_path.clone();

@@ -251,7 +251,7 @@ static CGFloat mdn_luminance(NSColor *color) {
 @property(nonatomic, strong) NSTimer *wakeTimer;
 @property(nonatomic, strong) NSScreen *target;
 @property(nonatomic) BOOL follow;
-@property(nonatomic) BOOL island, reduce, canCompact, settled, compact, collapsing;
+@property(nonatomic) BOOL island, windowMode, reduce, canCompact, settled, compact, collapsing;
 @property(nonatomic) CGFloat notchWidth, barHeight, islandRadius;
 @property(nonatomic, strong) NSTextField *source;
 @property(nonatomic) double arrival;
@@ -284,9 +284,11 @@ static CGFloat mdn_luminance(NSColor *color) {
     return button;
 }
 
-- (instancetype)initWithFrame:(NSRect)frame island:(BOOL)island {
+- (instancetype)initWithFrame:(NSRect)frame mode:(NSInteger)mode {
     self = [super initWithFrame:frame];
     if (!self) return nil;
+    BOOL island = mode == 1;
+    _windowMode = mode == 2;
     _island = island;
     _islandRadius = 32;
     self.wantsLayer = YES;
@@ -786,14 +788,18 @@ static CGFloat mdn_luminance(NSColor *color) {
         _titleLabel.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
         _titleLabel.maximumNumberOfLines = 2;
         _message.hidden = NO;
+    } else if (_windowMode) {
+        _titleLabel.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+        _titleLabel.maximumNumberOfLines = 2;
+        _message.hidden = NO;
     }
     CGFloat w = NSWidth(_anchor);
     CGFloat inset = _island ? (_notchWidth ? 38 : 20) : MIN(_padding ?: (w < 220 ? 12 : 16), MAX(12, (w - 136) / 2));
     CGFloat textWidth = w - 2 * inset;
-    BOOL reveal = _page || _hovered || _controls.count || NSWorkspace.sharedWorkspace.voiceOverEnabled;
-    BOOL showTools = _latest || (!_form && _controls.count) || _hovered || NSWorkspace.sharedWorkspace.voiceOverEnabled;
+    BOOL reveal = _windowMode || _page || _hovered || _controls.count || NSWorkspace.sharedWorkspace.voiceOverEnabled;
+    BOOL showTools = _windowMode || _latest || (!_form && _controls.count) || _hovered || NSWorkspace.sharedWorkspace.voiceOverEnabled;
     _history.hidden = !_allowHistory || !showTools;
-    BOOL headerTools = _island || _allowHistory;
+    BOOL headerTools = _island || _windowMode || _allowHistory;
     _close.hidden = !_allowClose || !(headerTools ? showTools : reveal);
     CGFloat toolStep = _island ? 34 : 42;
     CGFloat toolsWidth = headerTools ? ((_history.hidden ? 0 : toolStep) + (_close.hidden ? 0 : toolStep)) : 0;
@@ -1036,7 +1042,19 @@ static CGFloat mdn_luminance(NSColor *color) {
         panel.ignoresMouseEvents = NO;
     }
     BOOL follow = [data[@"follow"] boolValue];
-    if (!_target || follow != _follow || ![NSScreen.screens containsObject:_target]) {
+    BOOL tray = _windowMode && [data[@"trayX"] doubleValue] > 0 &&
+                [data[@"trayTop"] doubleValue] > 0;
+    if (tray) {
+        NSPoint point = NSMakePoint([data[@"trayX"] doubleValue], [data[@"trayTop"] doubleValue]);
+        _target = NSScreen.screens.firstObject;
+        for (NSScreen *screen in NSScreen.screens) {
+            if (NSPointInRect(point, screen.frame)) {
+                _target = screen;
+                break;
+            }
+        }
+        _follow = NO;
+    } else if (!_target || follow != _follow || ![NSScreen.screens containsObject:_target]) {
         _follow = follow;
         _target = NSScreen.screens.firstObject;
         if (follow) {
@@ -1069,7 +1087,7 @@ static CGFloat mdn_luminance(NSColor *color) {
         _surface.layer.cornerRadius = radius;
     }
     CGFloat x = NSMinX(screen) + margin + [data[@"x"] doubleValue] * (NSWidth(screen) - w - 2 * margin);
-    BOOL bottom = [data[@"bottom"] boolValue];
+    BOOL bottom = _windowMode ? NO : [data[@"bottom"] boolValue];
     _titleLabel.stringValue = data[@"title"];
     _message.stringValue = data[@"body"];
     _detail.stringValue = data[@"detail"];
@@ -1138,6 +1156,12 @@ static CGFloat mdn_luminance(NSColor *color) {
     _bottom = bottom;
     CGFloat gap = bottom ? margin : [data[@"topGap"] doubleValue];
     CGFloat y = bottom ? NSMinY(screen) + gap : NSMaxY(screen) - gap;
+    if (_windowMode) {
+        gap = 6;
+        x = [data[@"trayX"] doubleValue] - w / 2;
+        x = MAX(NSMinX(screen) + margin, MIN(x, NSMaxX(screen) - margin - w));
+        y = (tray ? [data[@"trayTop"] doubleValue] : NSMaxY(screen)) - gap;
+    }
     BOOL entering = [data[@"enter"] boolValue];
     _reduce = [data[@"reduce"] boolValue] || [data[@"hidden"] boolValue];
     if (_island) {
@@ -1175,7 +1199,7 @@ static CGFloat mdn_luminance(NSColor *color) {
     }
     _anchor = NSMakeRect(round(x), round(y), w, 0);
     [self layoutCard];
-    _vertical = [data[@"x"] doubleValue] == 0.5;
+    _vertical = _windowMode || [data[@"x"] doubleValue] == 0.5;
     _travel = _vertical ? (bottom ? -1 : 1) * (NSHeight(panel.frame) + gap) :
         ([data[@"x"] doubleValue] == 0 ? -1 : 1) * (w + margin);
     if (_reduce || ([data[@"replace"] boolValue] && !entering)) {
@@ -1204,7 +1228,9 @@ static CGFloat mdn_luminance(NSColor *color) {
 }
 @end
 
-void *mdn_panel_create(MDNCallback callback, const void *context, bool island) {
+void *mdn_panel_create(MDNCallback callback, const void *context, NSInteger mode) {
+    BOOL island = mode == 1;
+    BOOL windowMode = mode == 2;
     NSPanel *panel = [[MDNIslandPanel alloc] initWithContentRect:NSMakeRect(0, 0, 343, 59)
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
@@ -1214,11 +1240,11 @@ void *mdn_panel_create(MDNCallback callback, const void *context, bool island) {
     panel.backgroundColor = NSColor.clearColor;
     panel.hidesOnDeactivate = NO;
     panel.hasShadow = YES;
-    panel.level = NSStatusWindowLevel + (island ? 1 : 0);
+    panel.level = NSStatusWindowLevel + (island || windowMode ? 1 : 0);
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
         NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
     if (island) panel.collectionBehavior |= NSWindowCollectionBehaviorStationary;
-    MDNToastView *view = [[MDNToastView alloc] initWithFrame:panel.contentView.bounds island:island];
+    MDNToastView *view = [[MDNToastView alloc] initWithFrame:panel.contentView.bounds mode:mode];
     view.callback = callback;
     view.context = context;
     panel.contentView = view;

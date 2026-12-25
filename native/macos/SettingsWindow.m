@@ -36,7 +36,7 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
 
 // 设置页里的草稿预览：只读当前控件值，不写配置、不进历史。
 @interface MDNPreviewView : NSView
-@property NSInteger mode, sample, theme, lines, position;
+@property NSInteger mode, sample, theme, lines, position, displayMode;
 @property(strong) NSDictionary *draft;
 @property CGFloat width, fontSize, radius, padding, opacity, islandRadius, margin;
 @end
@@ -108,8 +108,14 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
     [box stroke];
     NSRect area = NSInsetRect(bounds, 14, 10);
     BOOL dark = [self isDark];
-    if (_mode == 2)
-        [self drawIsland:area dark:dark];
+    if (_mode == 2) {
+        if (_displayMode == 2)
+            [self drawTrayWindow:area dark:dark];
+        else if (_displayMode == 0)
+            [self drawBanner:area dark:dark];
+        else
+            [self drawIsland:area dark:dark];
+    }
     else if (_mode == 1)
         [self drawLayout:area dark:dark];
     else
@@ -234,6 +240,79 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
                  color:[[self colorAt:2 dark:dark] colorWithAlphaComponent:0.72]];
     }
 }
+- (void)drawTrayWindow:(NSRect)area dark:(BOOL)dark {
+    NSArray<NSArray<NSString *> *> *samples = self.samples;
+    NSArray<NSString *> *sample = samples[MIN(MAX(_sample, 0), 3)];
+    [self drawText:@"托盘窗口预览 · 从菜单栏图标下方弹出" 
+                in:NSMakeRect(NSMinX(area), 0, NSWidth(area), 16)
+              font:[NSFont systemFontOfSize:11]
+             color:NSColor.secondaryLabelColor];
+    NSRect bar = NSMakeRect(NSMinX(area) + 4, 22, NSWidth(area) - 8, 22);
+    NSBezierPath *barPath = [NSBezierPath bezierPathWithRoundedRect:bar xRadius:7 yRadius:7];
+    [[NSColor.labelColor colorWithAlphaComponent:0.06] setFill];
+    [barPath fill];
+    [self drawText:@"菜单栏"
+                in:NSMakeRect(NSMinX(bar) + 10, NSMinY(bar) + 3, 80, 16)
+              font:[NSFont systemFontOfSize:11]
+             color:NSColor.secondaryLabelColor];
+    NSRect trayIcon = NSMakeRect(NSMaxX(bar) - 26, NSMinY(bar) + 3, 16, 16);
+    [NSColor.controlAccentColor setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:trayIcon] fill];
+    [self drawPill:NSMakeRect(NSMaxX(bar) - 42, NSMinY(bar) + 2, 12, 18)
+              fill:[NSColor colorWithWhite:0.5 alpha:0.25]
+              text:@"‣"
+             color:NSColor.labelColor];
+    CGFloat cardW = MIN(300, NSWidth(area) - 56);
+    CGFloat cardX = MAX(NSMinX(area) + 20, NSMinX(trayIcon) + 8 - cardW);
+    NSRect card = NSMakeRect(cardX, NSMinY(bar) + 30, cardW, 122);
+    NSBezierPath *shadow = [NSBezierPath bezierPathWithRoundedRect:NSOffsetRect(card, 0, 3)
+                                                           xRadius:12
+                                                           yRadius:12];
+    [[NSColor.blackColor colorWithAlphaComponent:0.10] setFill];
+    [shadow fill];
+    NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:card xRadius:12 yRadius:12];
+    [[self colorAt:0 dark:dark] setFill];
+    [box fill];
+    [[NSColor.labelColor colorWithAlphaComponent:0.12] setStroke];
+    box.lineWidth = 1;
+    [box stroke];
+    CGFloat x = NSMinX(card) + 16, width = NSWidth(card) - 32;
+    [self drawText:([sample[2] length] ? sample[2] : @"通知中心")
+                in:NSMakeRect(x, NSMinY(card) + 12, width * 0.6, 16)
+              font:[NSFont systemFontOfSize:11]
+             color:[self colorAt:2 dark:dark]];
+    [self drawText:(_sample == 2 ? sample[3] : @"刚刚")
+                in:NSMakeRect(NSMaxX(card) - 16 - 54, NSMinY(card) + 12, 54, 16)
+              font:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular]
+             color:[self colorAt:2 dark:dark]
+         alignment:NSTextAlignmentRight];
+    [self drawText:sample[0]
+                in:NSMakeRect(x, NSMinY(card) + 34, width, 20)
+              font:[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold]
+             color:[self colorAt:1 dark:dark]];
+    [self drawText:sample[1]
+                in:NSMakeRect(x, NSMinY(card) + 58, width, 18)
+              font:[NSFont systemFontOfSize:12]
+             color:[self colorAt:2 dark:dark]];
+    if (_sample == 2) {
+        NSRect track = NSMakeRect(x, NSMaxY(card) - 20, width, 5);
+        [[NSColor.labelColor colorWithAlphaComponent:0.12] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:track xRadius:2.5 yRadius:2.5] fill];
+        [NSColor.controlAccentColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x, NSMinY(track), width * 0.68, 5)
+                                        xRadius:2.5
+                                        yRadius:2.5] fill];
+    } else if (_sample == 3) {
+        [self drawPill:NSMakeRect(x, NSMaxY(card) - 32, 80, 22)
+                  fill:NSColor.controlAccentColor
+                  text:@"批准…"
+                 color:NSColor.whiteColor];
+        [self drawPill:NSMakeRect(x + 88, NSMaxY(card) - 32, 80, 22)
+                  fill:[NSColor.labelColor colorWithAlphaComponent:0.08]
+                  text:@"拒绝…"
+                 color:[NSColor.controlAccentColor colorWithAlphaComponent:0.9]];
+    }
+}
 - (void)drawIsland:(NSRect)area dark:(BOOL)dark {
     NSArray<NSArray<NSString *> *> *samples = self.samples;
     NSArray<NSString *> *sample = samples[MIN(MAX(_sample, 0), 3)];
@@ -314,8 +393,8 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
 @property(strong) NSTextField *dwell;
 @property(strong) NSSlider *islandRadius;
 @property(strong) NSTextField *radiusValue;
-@property(strong) NSSwitch *useIsland, *follow, *login;
-@property(strong) NSPopUpButton *position, *mirror, *sample;
+@property(strong) NSSwitch *follow, *login;
+@property(strong) NSPopUpButton *position, *mirror, *sample, *displayMode;
 @property(strong) NSSegmentedControl *theme;
 @property(strong) NSSwitch *sound, *redact, *quiet;
 @property(strong) NSTextField *start, *end, *width, *margin, *lines, *triggerWidth, *triggerHeight, *delay;
@@ -371,7 +450,7 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
         _metrics[0].stringValue ?: @"", _metrics[1].stringValue ?: @"",
         _metrics[2].stringValue ?: @"", _metrics[3].stringValue ?: @"",
         @(_focus.indexOfSelectedItem), _dwell.stringValue ?: @"",
-        @(_useIsland.state), @(_follow.state), @(_login.state), @(_sound.state),
+        @(_displayMode.indexOfSelectedItem), @(_follow.state), @(_login.state), @(_sound.state),
         @(_redact.state), @(_quiet.state), _start.stringValue ?: @"", _end.stringValue ?: @"",
         @(_theme.selectedSegment), @(_position.indexOfSelectedItem),
         @(_mirror.indexOfSelectedItem), _width.stringValue ?: @"", _margin.stringValue ?: @"",
@@ -421,6 +500,7 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
         view.padding = padding.length ? padding.doubleValue : 16;
         view.opacity = opacity.length ? opacity.doubleValue : 100;
         view.islandRadius = _islandRadius.integerValue;
+        view.displayMode = _displayMode.indexOfSelectedItem;
         [view setNeedsDisplay:YES];
     }
 }
@@ -461,7 +541,7 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
     return field;
 }
 - (NSArray *)settingsPages {
-    return @[ @"通用", @"通知", @"布局", @"灵动岛", @"外观", @"工具" ];
+    return @[ @"通用", @"通知", @"布局", @"显示方式", @"外观", @"工具" ];
 }
 - (NSView *)sidebarCell:(NSInteger)index {
     NSString *name = self.settingsPages[index];
@@ -779,9 +859,9 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
                   height:206
                 keywords:@"预览 灵动岛 圆角 悬停"];
         [self section:@"显示方式" page:3];
-        [self row:@"使用灵动岛"
-            controls:@[ self.useIsland = [NSSwitch new] ]
-                note:@"在屏幕顶部居中显示，悬停可查看最近通知；关闭后使用横幅。"];
+        [self row:@"显示方式"
+            controls:@[ self.displayMode = [self popup:@[ @"横幅", @"灵动岛", @"托盘窗口" ]] ]
+                note:@"横幅出现在所选位置；灵动岛固定在屏幕顶部中央；托盘窗口从菜单栏图标下方弹出。"];
         self.islandRadius = [NSSlider sliderWithValue:32 minValue:0 maxValue:48 target:self
                                                action:@selector(changeIslandRadius)];
         _islandRadius.continuous = YES;
@@ -1005,7 +1085,8 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
         return;
     [self loadProfile:self.host.profile];
     NSDictionary *quiet = settings[@"quiet"], *toast = settings[@"toast"];
-    _useIsland.state = [toast[@"backend"] isEqual:@"island"];
+    NSString *backend = toast[@"backend"];
+    [_displayMode selectItemAtIndex:[backend isEqual:@"island"] ? 1 : [backend isEqual:@"window"] ? 2 : 0];
     _follow.state = [settings[@"follow"] boolValue];
     _login.state = [settings[@"login"] boolValue];
     _dwell.doubleValue = [settings[@"dwell"] doubleValue];
@@ -1082,7 +1163,8 @@ static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
         @"profile" : _draft,
         @"focus" : self.modes[_focus.indexOfSelectedItem],
         @"dwell" : @(_dwell.doubleValue),
-        @"island" : jsonBool(_useIsland.state == 1),
+        @"island" : jsonBool(_displayMode.indexOfSelectedItem == 1),
+        @"window" : jsonBool(_displayMode.indexOfSelectedItem == 2),
         @"follow" : jsonBool(_follow.state == 1),
         @"login" : jsonBool(_login.state == 1),
         @"sound" : jsonBool(_sound.state == 1),

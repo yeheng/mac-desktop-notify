@@ -29,7 +29,8 @@ static void trace(const char *event) {
 @property MDNPost post;
 @property void *panel;
 @property(strong) NSDictionary *profile;
-@property BOOL island, hover, menu, hidden, modal;
+@property BOOL island, windowMode, hover, menu, hidden, modal;
+@property NSInteger panelMode;
 @property(strong) NSMutableDictionary *form;
 @property(strong) NSTimer *captureTimer;
 @property(strong) NSStatusItem *status;
@@ -211,16 +212,20 @@ static void clicked(const void *, int, const void *, size_t);
                 [profile removeObjectForKey:key];
         self.profile = profile;
         BOOL island = [t[@"backend"] isEqual:@"island"];
-        if (_panel && island != _island) {
+        BOOL windowMode = [t[@"backend"] isEqual:@"window"];
+        NSInteger mode = windowMode ? 2 : (island ? 1 : 0);
+        if (_panel && mode != _panelMode) {
             _hidden = NO;
             mdn_panel_destroy(_panel);
             _panel = NULL;
             _hover = _menu = NO;
             [self pause];
         }
+        _panelMode = mode;
         _island = island;
+        _windowMode = windowMode;
         if (!_panel)
-            _panel = mdn_panel_create(clicked, (__bridge const void *)self, island);
+            _panel = mdn_panel_create(clicked, (__bridge const void *)self, mode);
         if (island)
             mdn_panel_watch(_panel, [_settings[@"follow"] boolValue], [t[@"islandTriggerWidth"] intValue],
                             [t[@"islandTriggerHeight"] intValue], [t[@"islandTriggerDelayMs"] intValue]);
@@ -400,14 +405,21 @@ static void clicked(const void *, int, const void *, size_t);
     }
     NSString *expand = formActive ? @"取消"
         : _liveCount > 1 ? [NSString stringWithFormat:@"还有 %ld 条", (long)_liveCount - 1] : @"查看全文";
+    NSRect tray = NSZeroRect;
+    if (_windowMode && _status.button.window) {
+        tray = [_status.button convertRect:_status.button.bounds toView:nil];
+        tray = [_status.button.window convertRectToScreen:tray];
+    }
     NSMutableDictionary *data = [@{
+        @"trayX" : @(NSMidX(tray)),
+        @"trayTop" : @(NSMinY(tray)),
         @"profile" : _profile,
         @"width" : t[@"width"],
         @"margin" : t[@"margin"],
         @"lines" : t[@"bodyMaxLines"],
         @"topGap" : ([t[@"width"] doubleValue] == 343 && [t[@"margin"] doubleValue] == 17 ? @10 : t[@"margin"]),
         @"x" : _settings[@"x"],
-        @"bottom" : _settings[@"bottom"],
+        @"bottom" : @(_windowMode ? NO : [_settings[@"bottom"] boolValue]),
         @"follow" : _settings[@"follow"],
         @"title" : i[@"title"],
         @"body" : i[@"body"],

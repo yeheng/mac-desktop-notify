@@ -142,6 +142,8 @@ pub enum UiEvent {
     },
     Configure {
         island: bool,
+        #[serde(default)]
+        window: bool,
         dwell: f64,
         login: bool,
         follow: bool,
@@ -445,6 +447,7 @@ impl Runtime {
             Snooze { id } => c.snooze(id, self),
             Configure {
                 island,
+                window,
                 dwell,
                 login,
                 follow,
@@ -485,7 +488,9 @@ impl Runtime {
                     cfg.toast.island_trigger_height,
                     cfg.toast.island_trigger_delay_ms,
                 ] = trigger;
-                cfg.toast.select_backend(if island {
+                cfg.toast.select_backend(if window {
+                    ToastBackend::Window
+                } else if island {
                     ToastBackend::Island
                 } else {
                     ToastBackend::AppKit
