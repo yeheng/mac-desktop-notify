@@ -359,7 +359,11 @@ impl Runtime {
                             let copy = crate::card::toast_copy(item);
                             let status = display_status(c, item);
                             json!({"id":item.id,"status":status,"title":copy.title,"body":copy.body,
-                                "time":crate::timefmt::format_clock(item.timestamp),"state":item.task_state})
+                                "detail":copy.context,"source":item.source.as_deref()
+                                    .or_else(||item.grouping_key()).unwrap_or(""),
+                                "group":item.grouping_key().unwrap_or(""),
+                                "time":crate::timefmt::format_clock(item.timestamp),
+                                "timestamp":item.timestamp,"state":item.task_state})
                         })
                         .collect()
                 };
@@ -585,8 +589,9 @@ fn projection(
         "id":i.id,"revision":revision(i),"title":title,"detail":context,
         "result":i.resolution.as_ref().map(crate::card::resolution_summary).unwrap_or_default(),
         "markdown":i.body_markdown,"group":i.grouping_key().unwrap_or(""),
-        "source":i.source.as_deref().or_else(||i.grouping_key()).unwrap_or("通知"),
+        "source":i.source.as_deref().or_else(||i.grouping_key()).unwrap_or(""),
         "timestamp":i.timestamp,"reminder":i.remind_at.is_some(),"read":c.read_ids().contains(&i.id),"pinned":i.pinned,
+        "tags":i.tags,"urgency":i.urgency.label(),
         "withheld":i.withheld,"state":i.task_state,"link":i.click_url.is_some(),
         "progress":i.island.as_ref().and_then(|s|s.progress),"critical":i.urgency==Urgency::Critical,
         "actions":actions,"ended":c.ask_has_ended(i.id),

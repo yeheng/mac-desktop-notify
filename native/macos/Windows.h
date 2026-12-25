@@ -11,6 +11,7 @@ static inline NSString *actionTitle(NSDictionary *action) {
     return label;
 }
 BOOL confirm(NSString *title, NSString *text, NSString *action, NSView *input);
+BOOL confirmSafe(NSString *title, NSString *text, NSString *action, NSView *input);
 NSColor *mdn_color(id value);
 
 @protocol MDNWindowHost <NSObject>
@@ -47,6 +48,8 @@ NSColor *mdn_color(id value);
 @interface MDNSettingsWindow : MDNWindow <NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
 - (void)showSettings;
 - (void)loadSettings;
+- (void)saveFailed;
+- (void)retrySaveStarted;
 - (NSArray *)metricKeys;
 - (NSEvent *)handleKey:(NSEvent *)event;
 @end

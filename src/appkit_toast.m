@@ -71,6 +71,34 @@ NSColor *mdn_color(id value) {
                                blue:(rgb & 255) / 255. alpha:alpha];
 }
 
+static NSString *mdn_age_text(double epoch) {
+    if (epoch <= 0) return @"";
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSTimeInterval delta = now - floor(epoch);
+    if (delta < 0) delta = 0;
+    if (delta < 60) return @"刚刚";
+    if (delta < 3600) return [NSString stringWithFormat:@"%.0f 分钟前", floor(delta / 60.0)];
+    NSDate *date = [NSDate dateWithTimeIntervalSince1970:floor(epoch)];
+    NSDate *nowDate = [NSDate dateWithTimeIntervalSince1970:now];
+    NSCalendar *cal = NSCalendar.currentCalendar;
+    NSInteger days = [cal ordinalityOfUnit:NSCalendarUnitDay inUnit:NSCalendarUnitEra forDate:date] -
+                     [cal ordinalityOfUnit:NSCalendarUnitDay inUnit:NSCalendarUnitEra forDate:nowDate];
+    NSDateFormatter *fmt = [NSDateFormatter new];
+    fmt.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+    if (days <= 0) {
+        fmt.dateFormat = @"HH:mm";
+        return [fmt stringFromDate:date];
+    }
+    if (days == 1) {
+        fmt.dateFormat = @"HH:mm";
+        return [@"昨天 " stringByAppendingString:[fmt stringFromDate:date]];
+    }
+    NSInteger year = [cal component:NSCalendarUnitYear fromDate:date];
+    NSInteger nowYear = [cal component:NSCalendarUnitYear fromDate:nowDate];
+    fmt.dateFormat = year == nowYear ? @"MM-dd HH:mm" : @"yyyy-MM-dd";
+    return [fmt stringFromDate:date];
+}
+
 // The title and summary share one native button and one accessibility target.
 @interface MDNHistoryRow : NSButton
 @property(nonatomic, strong) NSTextField *headline, *summary, *time;
@@ -112,24 +140,21 @@ NSColor *mdn_color(id value) {
     }
     return self;
 }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)layout {
     [super layout];
     CGFloat right = NSWidth(self.bounds);
     _arrow.frame = NSMakeRect(right - 16, 17, 16, 16);
-    _time.frame = NSMakeRect(right - 72, 16, 46, 18);
+    _time.frame = NSMakeRect(right - 112, 7, 90, 16);
     _status.frame = NSMakeRect(6, 16, 18, 18);
-    CGFloat width = MAX(0, right - (_time.stringValue.length ? 112 : 58));
-    _headline.frame = NSMakeRect(30, _summary.hidden ? 16 : 6, width, 18);
-    _summary.frame = NSMakeRect(30, 26, width, 17);
+    CGFloat width = MAX(0, right - 30 - 114);
+    _headline.frame = NSMakeRect(30, 6, width, 18);
+    _summary.frame = NSMakeRect(30, 25, MAX(0, right - 30 - 28), 16);
 }
 - (void)mouseEntered:(NSEvent *)event {
-    _summary.hidden = !_summary.stringValue.length;
-    self.needsLayout = YES;
     self.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.1].CGColor;
 }
 - (void)mouseExited:(NSEvent *)event {
-    _summary.hidden = YES;
-    self.needsLayout = YES;
     self.layer.backgroundColor = nil;
 }
 - (NSView *)hitTest:(NSPoint)point {
@@ -147,12 +172,19 @@ static CGFloat mdn_luminance(NSColor *color) {
            0.0722 * mdn_linear(rgb.blueComponent);
 }
 
+@interface MDNToastButton : NSButton
+@end
+@implementation MDNToastButton
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+@end
+
 // Nonactivating panels dim standard button bezels even when actions are available.
 @interface MDNActionButton : NSButton
 @property(nonatomic) BOOL primary, danger, island, hovered, form;
 @end
 
 @implementation MDNActionButton
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)updateColors {
     if (_form || !self.superview) return;
     [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
@@ -222,6 +254,9 @@ static CGFloat mdn_luminance(NSColor *color) {
 @property(nonatomic) BOOL island, reduce, canCompact, settled, compact, collapsing;
 @property(nonatomic) CGFloat notchWidth, barHeight, islandRadius;
 @property(nonatomic, strong) NSTextField *source;
+@property(nonatomic) double arrival;
+@property(nonatomic) BOOL showsAge;
+@property(nonatomic, strong) NSTimer *ageTimer;
 @end
 
 @implementation MDNToastView
@@ -237,7 +272,10 @@ static CGFloat mdn_luminance(NSColor *color) {
 }
 
 - (NSButton *)button:(NSInteger)tag {
-    NSButton *button = [NSButton buttonWithTitle:@"" target:self action:@selector(pressed:)];
+    MDNToastButton *button = [[MDNToastButton alloc] initWithFrame:NSZeroRect];
+    button.title = @"";
+    button.target = self;
+    button.action = @selector(pressed:);
     button.bordered = NO;
     button.tag = tag;
     button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
@@ -331,20 +369,19 @@ static CGFloat mdn_luminance(NSColor *color) {
     _controls = [NSMutableArray array];
     _close = [self button:MDNClose];
     [_close setAccessibilityLabel:@"关闭通知"];
-    if (!island) {
-        _history.title = @"历史";
-        _close.title = @"关闭";
-    } else {
+    _history.image = [NSImage imageWithSystemSymbolName:@"clock.arrow.circlepath" accessibilityDescription:nil];
+    _close.image = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:nil];
+    _history.imagePosition = NSImageOnly;
+    _close.imagePosition = NSImageOnly;
+    _history.toolTip = @"查看全部历史";
+    [_history setAccessibilityLabel:_history.toolTip];
+    if (island) {
         for (NSButton *tool in @[_history, _close, _more]) {
             tool.wantsLayer = YES;
             tool.layer.cornerRadius = 12;
             tool.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
             tool.imagePosition = NSImageOnly;
         }
-        _history.image = [NSImage imageWithSystemSymbolName:@"clock.arrow.circlepath" accessibilityDescription:nil];
-        _close.image = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:nil];
-        _history.toolTip = @"查看全部历史";
-        [_history setAccessibilityLabel:_history.toolTip];
         _titleLabel.textColor = NSColor.whiteColor;
         _detail.alphaValue = 0.78;
     }
@@ -454,6 +491,9 @@ static CGFloat mdn_luminance(NSColor *color) {
     _choiceScroll = nil;
     self.draft = nil;
     [_open setAccessibilityLabel:@""];
+    [_ageTimer invalidate];
+    _ageTimer = nil;
+    _showsAge = NO;
 }
 
 - (NSString *)slidePath {
@@ -500,7 +540,7 @@ static CGFloat mdn_luminance(NSColor *color) {
     [_comment removeFromSuperview];
     _comment = nil;
     if (draft) {
-        _comment = [NSTextField textFieldWithString:@""];
+        _comment = [NSTextField textFieldWithString:draft];
         _commentLabel = [self label:[NSFont systemFontOfSize:13] color:NSColor.labelColor];
         _commentLabel.stringValue = @"批注";
         _comment.placeholderString = @"选填";
@@ -534,17 +574,24 @@ static CGFloat mdn_luminance(NSColor *color) {
         }[item[@"state"] ?: @""] ?: @[@"bell", NSColor.secondaryLabelColor];
         row.status.image = [NSImage imageWithSystemSymbolName:status[0] accessibilityDescription:nil];
         row.status.contentTintColor = status[1];
-        NSString *summary = item[@"body"] ?: @"";
+        NSString *body = [item[@"body"] ?: @"" stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
         NSString *label = item[@"status"];
-        if (label.length)
-            summary = summary.length ? [NSString stringWithFormat:@"%@ · %@", label, summary] : label;
+        NSString *source = [item[@"source"] length] ? item[@"source"] : item[@"group"];
+        if ([source isEqualToString:@"通知"]) source = @"";
+        NSMutableArray *parts = [NSMutableArray array];
+        if (source.length) [parts addObject:source];
+        if (label.length) [parts addObject:label];
+        if (body.length) [parts addObject:body];
+        NSString *summary = [parts componentsJoinedByString:@" · "];
         row.headline.stringValue = item[@"title"];
-        row.time.stringValue = item[@"time"] ?: @"";
-        row.summary.stringValue = [summary stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-        row.summary.hidden = YES;
+        double timestamp = [item[@"timestamp"] doubleValue];
+        row.time.stringValue = timestamp > 0 ? mdn_age_text(timestamp) : (item[@"time"] ?: @"");
+        row.summary.stringValue = summary;
+        row.summary.hidden = NO;
         row.needsLayout = YES;
-        [row setAccessibilityLabel:[NSString stringWithFormat:@"查看历史通知，%@，%@，%@，%@",
-            label.length ? label : @"通知", row.headline.stringValue, row.time.stringValue, item[@"body"] ?: @""]];
+        [row setAccessibilityLabel:[NSString stringWithFormat:@"查看历史通知，%@，%@，%@，%@，%@",
+            source.length ? source : @"通知", label.length ? label : @"通知", row.headline.stringValue,
+            row.time.stringValue, body]];
     }
     while (_recent.count > rows.count) {
         [_recent.lastObject removeFromSuperview];
@@ -776,7 +823,7 @@ static CGFloat mdn_luminance(NSColor *color) {
         (headerTools || _close.hidden ? 0 : secondaryWidth + 4);
     CGFloat expandWidth = MAX(0, MIN(MAX(52, ceil(_expand.intrinsicContentSize.width) + 20), textWidth - secondarySpace));
     CGFloat actions = _form ? 0 : (_expand.hidden ? 0 : expandWidth + 4) + secondarySpace;
-    CGFloat percentWidth = _island || _percent.hidden ? 0 : 44;
+    CGFloat percentWidth = _island || _percent.hidden ? 0 : (_showsAge ? 68 : 44);
     BOOL hasInfo = !_detail.hidden || percentWidth > 0;
     BOOL split = actions && hasInfo && textWidth - actions - percentWidth < 92;
     CGFloat footerHeight = hasInfo || actions ? 30 : 0;
@@ -862,7 +909,8 @@ static CGFloat mdn_luminance(NSColor *color) {
     CGFloat infoY = footerY + 3 + (split ? 24 : 0);
     if (split) right = w - inset;
     _detail.frame = NSMakeRect(inset, infoY, MAX(0, right - inset - percentWidth), 18);
-    _percent.frame = NSMakeRect(right - 40, infoY, 40, 18);
+    CGFloat ageWidth = MAX(40, percentWidth);
+    _percent.frame = NSMakeRect(right - ageWidth, infoY, ageWidth, 18);
     _meter.frame = _meter.task ? NSMakeRect(inset, base + 13, textWidth, 4) :
         NSMakeRect(inset, base + 5, textWidth, 2);
 
@@ -952,6 +1000,30 @@ static CGFloat mdn_luminance(NSColor *color) {
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
     [self applyPalette];
+}
+- (NSString *)ageText {
+    return mdn_age_text(_arrival);
+}
+- (void)refreshAge:(NSTimer *)timer {
+    if (!_showsAge || !_target || !self.window.visible)
+        return;
+    if (_meter.task && !_meter.hidden)
+        return;
+    _percent.stringValue = [self ageText];
+    [self layoutCard];
+}
+- (void)syncAgeTimer {
+    if (_showsAge) {
+        if (!_ageTimer)
+            _ageTimer = [NSTimer scheduledTimerWithTimeInterval:30
+                                                         target:self
+                                                       selector:@selector(refreshAge:)
+                                                       userInfo:nil
+                                                        repeats:YES];
+    } else {
+        [_ageTimer invalidate];
+        _ageTimer = nil;
+    }
 }
 - (void)show:(NSDictionary *)data {
     NSWindow *panel = self.window;
@@ -1055,7 +1127,12 @@ static CGFloat mdn_luminance(NSColor *color) {
     _meter.task = [data[@"taskProgress"] boolValue];
     [_meter setAccessibilityElement:_meter.task];
     [_meter setFraction:-1 remaining:0];
-    _percent.stringValue = data[@"percent"] ?: data[@"status"] ?: @"";
+    NSString *percent = data[@"percent"] ?: @"";
+    _arrival = [data[@"timestamp"] doubleValue];
+    _showsAge = !percent.length && _arrival > 0 && ![data[@"latest"] boolValue];
+    if (!_showsAge && !percent.length)
+        percent = data[@"status"] ?: @"";
+    _percent.stringValue = _showsAge ? [self ageText] : percent;
     _percent.hidden = !_percent.stringValue.length;
     _message.maximumNumberOfLines = MAX(1, [data[@"lines"] integerValue]);
     _bottom = bottom;
@@ -1079,6 +1156,15 @@ static CGFloat mdn_luminance(NSColor *color) {
         x = NSMidX(full) - w / 2;
         y = NSMaxY(full);
         _source.stringValue = data[@"source"] ?: @"";
+        NSString *detailText = data[@"detail"] ?: @"";
+        if (_source.stringValue.length) {
+            NSString *prefix = [_source.stringValue stringByAppendingString:@" · "];
+            if ([detailText hasPrefix:prefix])
+                detailText = [detailText substringFromIndex:prefix.length];
+            else if ([detailText isEqualToString:_source.stringValue])
+                detailText = @"";
+        }
+        _detail.stringValue = detailText;
         _percent.textColor = _meter.task ? _meter.accent : NSColor.secondaryLabelColor;
         double delay = [data[@"compactAfter"] doubleValue];
         if (entering || [data[@"replace"] boolValue] || (_canCompact && delay <= 0) || [data[@"hidden"] boolValue]) [self resetIsland];
@@ -1109,6 +1195,7 @@ static CGFloat mdn_luminance(NSColor *color) {
         fade.duration = 0.15;
         [self.layer addAnimation:fade forKey:@"appear"];
     }
+    [self syncAgeTimer];
     if (!panel.visible) [panel orderFrontRegardless];
     if (focusComment) {
         [panel makeKeyWindow];

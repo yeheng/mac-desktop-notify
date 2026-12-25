@@ -13,8 +13,12 @@
 @property(strong) NSStackView *tools;
 @property(strong) NSTextField *placeholder;
 @property(strong) NSProgressIndicator *taskProgress;
-@property(strong) NSStackView *actions;
+@property(strong) NSView *actions;
 @property(strong) NSDictionary *detailItem;
+@property(strong) NSButton *helpButton;
+@property BOOL globalSearch;
+@property NSInteger savedSegment, savedFilterTag, savedGroupIndex;
+@property(copy) NSString *savedSearch;
 @end
 
 @implementation MDNHistoryWindow
@@ -23,15 +27,26 @@
     BOOL cmd = (event.modifierFlags & NSEventModifierFlagCommand) != 0;
     if (cmd && ([key isEqual:@"f"] || [key isEqual:@"j"])) {
         if ([key isEqual:@"j"])
-            [self showHistory:0];
+            [self beginGlobalSearch];
         [self.window makeFirstResponder:self.search];
         return nil;
     }
     if (event.keyCode == 53) {
-        if (self.stackOnly)
+        if (_globalSearch) {
+            [self endGlobalSearch];
+        } else if (self.stackOnly) {
             [self.window close];
-        else {
+        } else if (self.window.firstResponder == self.search) {
+            if (self.search.stringValue.length) {
+                self.search.stringValue = @"";
+                [self reload];
+            } else {
+                [self.window makeFirstResponder:self.table];
+            }
+        } else if (_scope.selectedSegment != 0 || self.historyFilter > 2 ||
+                   _groups.indexOfSelectedItem > 0) {
             [self resetHistory];
+        } else {
             [self.window makeFirstResponder:self.table];
         }
         return nil;
@@ -52,8 +67,68 @@
     }
     return event;
 }
+- (void)beginGlobalSearch {
+    if (!_globalSearch) {
+        _savedSegment = _scope.selectedSegment;
+        _savedFilterTag = _filter.selectedItem.tag;
+        _savedGroupIndex = _groups.indexOfSelectedItem;
+        _savedSearch = self.search.stringValue ?: @"";
+        _globalSearch = YES;
+    }
+    [self selectFilterTag:0];
+    _scope.selectedSegment = 0;
+    if (_groups.numberOfItems)
+        [_groups selectItemAtIndex:0];
+    self.search.stringValue = @"";
+    [self filterChanged:_scope];
+}
+- (void)endGlobalSearch {
+    _globalSearch = NO;
+    _scope.selectedSegment = _savedSegment;
+    [self selectFilterTag:_savedFilterTag];
+    if (_savedGroupIndex >= 0 && _savedGroupIndex < (NSInteger)_groups.numberOfItems)
+        [_groups selectItemAtIndex:_savedGroupIndex];
+    self.search.stringValue = _savedSearch ?: @"";
+    _stackOnly = self.historyFilter == 8;
+    [self.host send:@{@"type" : @"history", @"visible" : @YES, @"stack" : jsonBool(_stackOnly)}];
+    [self.host pause];
+    [self reload];
+    [self.window makeFirstResponder:self.table];
+}
+- (void)selectFilterTag:(NSInteger)tag {
+    for (NSMenuItem *item in _filter.menu.itemArray)
+        if (item.tag == tag) {
+            [_filter selectItem:item];
+            return;
+        }
+    [_filter selectItemAtIndex:0];
+}
+- (void)addHeader:(NSString *)title toMenu:(NSMenu *)menu {
+    NSMenuItem *item = [NSMenuItem new];
+    item.title = title;
+    item.enabled = NO;
+    [menu addItem:item];
+}
+- (void)addStateItem:(NSString *)title tag:(NSInteger)tag toMenu:(NSMenu *)menu {
+    NSMenuItem *item = [menu addItemWithTitle:title action:@selector(stateItemSelected:) keyEquivalent:@""];
+    item.target = self;
+    item.tag = tag;
+}
+- (void)stateItemSelected:(NSMenuItem *)item {
+    [_filter selectItem:item];
+    [self filterChanged:_filter];
+}
+- (void)showShortcuts {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"通知中心快捷键";
+    alert.informativeText =
+        @"⌘F  搜索当前范围\n⌘J  跨全部搜索（Esc 恢复之前的筛选）\n↑ ↓  移动选择\n回车 / 双击  打开所选通知的链接\nDelete  删除所选通知\n⌘Z  撤销最近一次删除\nEsc  取消搜索 / 退出筛选 / 关闭在屏列表";
+    [alert addButtonWithTitle:@"好"];
+    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+}
 - (void)windowWillClose:(NSNotification *)n {
     _stackOnly = NO;
+    _globalSearch = NO;
     [self.host pause];
     [self.host send:@{@"type" : @"history", @"visible" : @NO}];
     self.history = nil;
@@ -77,6 +152,10 @@
     NSTextView *view = sc.documentView;
     view.editable = NO;
     view.richText = NO;
+    view.linkTextAttributes = @{
+        NSForegroundColorAttributeName : NSColor.linkColor,
+        NSUnderlineStyleAttributeName : @(NSUnderlineStyleSingle)
+    };
     view.textContainerInset = NSMakeSize(14, 16);
     view.font = [NSFont systemFontOfSize:14];
     [self place:sc in:w frame:r mask:NSViewWidthSizable | NSViewHeightSizable];
@@ -91,24 +170,57 @@
                                                       trackingMode:NSSegmentSwitchTrackingSelectOne
                                                             target:self action:@selector(filterChanged:)];
         _scope.segmentDistribution = NSSegmentDistributionFillEqually;
-        [self place:_scope in:window frame:NSMakeRect(14, h - 43, 216, 28) mask:NSViewMinYMargin];
-        self.filter = [self popup:@[ @"更多筛选", @"未读", @"任务异常", @"已结束", @"未送达", @"未上屏", @"在屏通知" ]];
-        _filter.target = self;
-        _filter.action = @selector(filterChanged:);
-        [_filter setAccessibilityLabel:@"更多筛选"];
-        [self place:_filter in:window frame:NSMakeRect(235, h - 44, 94, 30) mask:NSViewMinYMargin];
+        [self place:_scope in:window frame:NSMakeRect(14, h - 43, 204, 28) mask:NSViewMinYMargin];
+        self.filter = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        NSMenu *stateMenu = [NSMenu new];
+        NSMenuItem *none = [stateMenu addItemWithTitle:@"状态筛选"
+                                               action:@selector(stateItemSelected:)
+                                        keyEquivalent:@""];
+        none.target = self;
+        none.tag = 0;
+        [stateMenu addItem:NSMenuItem.separatorItem];
+        [self addHeader:@"阅读状态" toMenu:stateMenu];
+        [self addStateItem:@"未读" tag:3 toMenu:stateMenu];
+        [stateMenu addItem:NSMenuItem.separatorItem];
+        [self addHeader:@"任务结果" toMenu:stateMenu];
+        [self addStateItem:@"失败或中断" tag:4 toMenu:stateMenu];
+        [self addStateItem:@"已完成或取消" tag:5 toMenu:stateMenu];
+        [self addStateItem:@"未送达" tag:6 toMenu:stateMenu];
+        [stateMenu addItem:NSMenuItem.separatorItem];
+        [self addHeader:@"展示状态" toMenu:stateMenu];
+        [self addStateItem:@"未展示" tag:7 toMenu:stateMenu];
+        [self addStateItem:@"正在显示" tag:8 toMenu:stateMenu];
+        _filter.menu = stateMenu;
+        [_filter selectItemAtIndex:0];
+        [_filter setAccessibilityLabel:@"状态筛选"];
+        _filter.toolTip = @"按阅读、任务结果或展示状态筛选";
+        [self place:_filter in:window frame:NSMakeRect(226, h - 44, 112, 30) mask:NSViewMinYMargin];
         self.groups = [NSPopUpButton new];
         _groups.target = self;
         _groups.action = @selector(filterChanged:);
         [_groups setAccessibilityLabel:@"分组"];
-        [self place:_groups in:window frame:NSMakeRect(339, h - 44, 126, 30) mask:NSViewMinYMargin];
+        [self place:_groups in:window frame:NSMakeRect(346, h - 44, 118, 30) mask:NSViewMinYMargin];
         self.search = [NSSearchField new];
-        _search.placeholderString = @"搜索标题、正文或来源";
+        _search.placeholderString = @"搜索标题、正文、来源与分组";
         _search.delegate = self;
-        [self place:_search in:window frame:NSMakeRect(474, h - 42, w - 566, 27)
+        _search.toolTip = @"⌘F 搜索当前范围；⌘J 搜索全部";
+        [self place:_search in:window frame:NSMakeRect(472, h - 42, w - 558, 27)
                mask:NSViewWidthSizable | NSViewMinYMargin];
-        [self place:[self button:@"设置…" action:@selector(showSettings)]
-                 in:window frame:NSMakeRect(w - 84, h - 44, 72, 30) mask:NSViewMinXMargin | NSViewMinYMargin];
+        NSButton *gear = [NSButton buttonWithTitle:@"" target:self action:@selector(showSettings)];
+        gear.image = [NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];
+        gear.bordered = NO;
+        gear.toolTip = @"通知设置";
+        [gear setAccessibilityLabel:@"设置"];
+        [self place:gear in:window frame:NSMakeRect(w - 40, h - 44, 28, 30)
+               mask:NSViewMinXMargin | NSViewMinYMargin];
+        self.helpButton = [NSButton buttonWithTitle:@"" target:self action:@selector(showShortcuts)];
+        _helpButton.image =
+            [NSImage imageWithSystemSymbolName:@"questionmark.circle" accessibilityDescription:nil];
+        _helpButton.bordered = NO;
+        _helpButton.toolTip = @"快捷键与操作提示";
+        [_helpButton setAccessibilityLabel:@"快捷键帮助"];
+        [self place:_helpButton in:window frame:NSMakeRect(w - 72, h - 44, 28, 30)
+               mask:NSViewMinXMargin | NSViewMinYMargin];
         self.table = [NSTableView new];
         _table.headerView = nil;
         _table.rowHeight = 62;
@@ -135,8 +247,7 @@
         _taskProgress.maxValue = 1;
         [_taskProgress setAccessibilityLabel:@"任务进度"];
         [self place:_taskProgress in:window frame:NSMakeRect(356, 94, w - 386, 8) mask:NSViewWidthSizable];
-        self.actions = [NSStackView new];
-        _actions.distribution = NSStackViewDistributionFillEqually;
+        self.actions = [NSView new];
         [self place:_actions in:window frame:NSMakeRect(340, 54, w - 354, 34) mask:NSViewWidthSizable];
         self.placeholder = [NSTextField labelWithString:@""];
         _placeholder.alignment = NSTextAlignmentCenter;
@@ -152,18 +263,28 @@
         _removeButton.tag = 4;
         self.undoButton = [self button:@"撤销删除" action:@selector(operation:)];
         _undoButton.tag = 5;
+        _readButton.toolTip = @"切换所选通知的已读状态";
+        _pinButton.toolTip = @"置顶或取消置顶所选通知";
+        _removeButton.toolTip = @"删除所选通知（Delete）";
+        _undoButton.toolTip = @"撤销最近一次删除（⌘Z）";
         NSStackView *batch = [NSStackView stackViewWithViews:@[ _readButton, _pinButton, _removeButton, _undoButton ]];
         batch.spacing = 2;
         [self place:batch in:window frame:NSMakeRect(12, 12, 318, 32) mask:0];
         self.tools = [NSStackView new];
-        for (NSString *name in @[ @"复制原文", @"打开原文", @"5 分钟后", @"静音此组" ]) {
-            NSButton *b = [self button:name action:@selector(operation:)];
-            b.tag = 6 + _tools.arrangedSubviews.count;
+        NSArray<NSString *> *toolNames = @[ @"复制原文", @"打开原文", @"5 分钟后提醒", @"静音此组" ];
+        NSArray<NSString *> *toolTips = @[
+            @"复制 Markdown 原文", @"在浏览器打开原文（回车）", @"5 分钟后再次提醒",
+            @"仅静音之后到达的这一组通知"
+        ];
+        for (NSUInteger i = 0; i < toolNames.count; i++) {
+            NSButton *b = [self button:toolNames[i] action:@selector(operation:)];
+            b.tag = 6 + i;
+            b.toolTip = toolTips[i];
             [_tools addArrangedSubview:b];
         }
         [self place:_tools in:window frame:NSMakeRect(340, 12, w - 354, 32) mask:NSViewWidthSizable];
     }
-    [_filter selectItemAtIndex:filter > 2 ? filter - 2 : 0];
+    [self selectFilterTag:filter > 2 ? filter : 0];
     _scope.selectedSegment = filter > 2 ? -1 : filter;
     _search.stringValue = @"";
     [_groups selectItemAtIndex:0];
@@ -171,10 +292,12 @@
     [self show:self.window];
 }
 - (NSInteger)historyFilter {
-    return _filter.indexOfSelectedItem > 0 ? _filter.indexOfSelectedItem + 2 : MAX(0, _scope.selectedSegment);
+    NSInteger tag = _filter.selectedItem.tag;
+    return tag > 0 ? tag : MAX(0, _scope.selectedSegment);
 }
 - (void)resetHistory {
     _scope.selectedSegment = 0;
+    [self selectFilterTag:0];
     [_groups selectItemAtIndex:0];
     _search.stringValue = @"";
     [self filterChanged:_scope];
@@ -191,9 +314,9 @@
         return;
     }
     if (sender == _scope)
-        [_filter selectItemAtIndex:0];
+        [self selectFilterTag:0];
     if (sender == _filter)
-        _scope.selectedSegment = _filter.indexOfSelectedItem ? -1 : 0;
+        _scope.selectedSegment = _filter.selectedItem.tag > 0 ? -1 : 0;
     _stackOnly = self.historyFilter == 8;
     [self.host send:@{@"type" : @"history", @"visible" : @YES, @"stack" : jsonBool(_stackOnly)}];
     [self.host pause];
@@ -224,7 +347,11 @@
         if (group && ![group isEqual:i[@"group"]])
             continue;
         if (_search.stringValue.length &&
-            ![[NSString stringWithFormat:@"%@ %@ %@ %@", i[@"title"], i[@"markdown"], i[@"source"], i[@"group"]]
+            ![[NSString stringWithFormat:@"%@ %@ %@ %@ %@", i[@"title"], i[@"markdown"], i[@"source"],
+                                                   i[@"group"],
+                                                   [i[@"tags"] isKindOfClass:NSArray.class]
+                                                       ? [i[@"tags"] componentsJoinedByString:@" "]
+                                                       : @""]
                 localizedCaseInsensitiveContainsString:_search.stringValue])
             continue;
         NSString *state = value(i[@"state"]);
@@ -275,7 +402,9 @@
     for (NSDictionary *item in rows)
         if (![item[@"read"] boolValue])
             unread++;
-    self.window.subtitle = [NSString stringWithFormat:@"%lu 条通知 · %lu 条未读",
+    NSString *active = _filter.selectedItem.tag > 0 ? _filter.titleOfSelectedItem : nil;
+    self.window.subtitle = [NSString stringWithFormat:@"%@%lu 条通知 · %lu 条未读",
+                               active.length ? [active stringByAppendingString:@" · "] : @"",
                                (unsigned long)rows.count, (unsigned long)unread];
     [_table reloadData];
     NSIndexSet *indices = [rows
@@ -335,7 +464,8 @@
     if (!_rows.count) {
         BOOL query = _search.stringValue.length || _groups.indexOfSelectedItem > 0;
         NSArray *messages = @[ @"暂无通知", @"暂无待处理请求", @"当前没有进行中的任务", @"已全部阅读",
-                               @"没有异常任务", @"没有已结束的任务", @"没有未送达的决定", @"没有未上屏的通知", @"当前没有在屏通知" ];
+                               @"没有失败或中断的任务", @"没有已完成或取消的任务", @"没有未送达的决定",
+                               @"没有未展示的通知", @"当前没有正在显示的通知" ];
         _placeholder.stringValue = query ? @"没有找到匹配的通知" : messages[self.historyFilter];
         _resetButton.title = query ? @"清除筛选" : self.historyFilter ? @"查看全部" : @"发送测试通知";
     } else if (!i) {
@@ -352,7 +482,7 @@
                    [_detailItem[@"retry"] boolValue] != [i[@"retry"] boolValue];
     self.detailItem = i;
     if (rebuild) {
-        for (NSView *v in _actions.arrangedSubviews)
+        for (NSView *v in _actions.subviews)
             [v removeFromSuperview];
     }
     _taskProgress.hidden = !value(i[@"progress"]);
@@ -366,7 +496,7 @@
         case 6: b.enabled = [i[@"markdown"] length] > 0; break;
         case 7: b.enabled = [i[@"link"] boolValue]; break;
         case 8:
-            b.title = [i[@"reminder"] boolValue] ? @"取消提醒" : @"5 分钟后";
+            b.title = [i[@"reminder"] boolValue] ? @"取消提醒" : @"5 分钟后提醒";
             b.enabled = [i[@"canRemind"] boolValue];
             break;
         case 9:
@@ -392,17 +522,48 @@
             b.contentTintColor = NSColor.systemRedColor;
         else if ([a[@"style"] isEqual:@"primary"])
             b.bezelColor = NSColor.controlAccentColor;
-        [_actions addArrangedSubview:b];
+        [_actions addSubview:b];
     }
     if ([i[@"retry"] boolValue])
-        [_actions addArrangedSubview:[self button:@"重试原决定…" action:@selector(retrySelected:)]];
+        [_actions addSubview:[self button:@"重试原决定…" action:@selector(retrySelected:)]];
+    [self layoutActionButtons];
+}
+- (void)layoutActionButtons {
+    NSArray<NSButton *> *buttons = _actions.subviews;
+    NSInteger count = buttons.count;
+    if (!count)
+        return;
+    CGFloat available = MAX(160, NSWidth(_actions.bounds));
+    CGFloat gap = 8;
+    CGFloat widths[16];
+    CGFloat total = 0;
+    for (NSInteger i = 0; i < count && i < 16; i++) {
+        NSButton *button = buttons[i];
+        button.font = [NSFont systemFontOfSize:13];
+        CGFloat width = MIN(MAX(76, ceil(button.intrinsicContentSize.width) + 14), 200);
+        widths[i] = width;
+        total += width;
+    }
+    CGFloat maxTotal = available - gap * (count - 1);
+    CGFloat scale = total > maxTotal && total > 0 ? MAX(0.35, maxTotal / total) : 1;
+    CGFloat x = 0;
+    for (NSInteger i = 0; i < count && i < 16; i++) {
+        NSButton *button = buttons[i];
+        CGFloat width = MAX(56, floor(widths[i] * scale));
+        if (x + width > available)
+            width = MAX(0, available - x);
+        button.frame = NSMakeRect(x, 2, width, 30);
+        button.autoresizingMask = NSViewNotSizable;
+        button.cell.lineBreakMode = NSLineBreakByTruncatingTail;
+        x += width + gap;
+    }
 }
 - (void)retrySelected:(NSButton *)sender {
-    if ([_actions.arrangedSubviews containsObject:sender] && [_detailItem[@"retry"] boolValue])
+    if ([_actions.subviews containsObject:sender] && [_detailItem[@"retry"] boolValue])
         [self.host retry:_detailItem];
 }
 - (void)historyAction:(NSButton *)sender {
-    if ([_actions.arrangedSubviews containsObject:sender] && (NSUInteger)sender.tag < [_detailItem[@"actions"] count])
+    if ([_actions.subviews containsObject:sender] && (NSUInteger)sender.tag < [_detailItem[@"actions"] count])
         [self.host invoke:_detailItem action:_detailItem[@"actions"][sender.tag]];
 }
 - (void)openSelected {
@@ -411,8 +572,19 @@
         [self.host send:@{@"type" : @"tap", @"id" : i[@"id"]}];
 }
 - (void)deleteSelection {
-    NSArray *ids = [self.selected valueForKey:@"id"];
-    if (ids.count && confirm(@"删除选中的通知？", @"仍在等待答复的请求会结束。", @"删除", nil))
+    NSArray *selected = [self selected];
+    NSArray *ids = [selected valueForKey:@"id"];
+    if (!ids.count)
+        return;
+    NSUInteger waiting = 0;
+    for (NSDictionary *item in selected)
+        if ([item[@"pending"] boolValue])
+            waiting++;
+    NSString *detail = waiting
+        ? [NSString stringWithFormat:@"所选通知中有 %lu 条仍在等待答复，删除后这些请求会结束。可立即撤销删除。",
+                                     (unsigned long)waiting]
+        : @"删除后可在底部点「撤销删除」恢复（⌘Z）。";
+    if (confirmSafe(@"删除选中的通知？", detail, @"删除", nil))
         [self.host send:@{@"type" : @"remove", @"ids" : ids}];
 }
 - (void)operation:(NSButton *)sender {

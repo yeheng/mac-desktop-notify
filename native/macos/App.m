@@ -30,6 +30,7 @@ static void trace(const char *event) {
 @property void *panel;
 @property(strong) NSDictionary *profile;
 @property BOOL island, hover, menu, hidden, modal;
+@property(strong) NSMutableDictionary *form;
 @property(strong) NSTimer *captureTimer;
 @property(strong) NSStatusItem *status;
 @property(strong) NSDictionary *settings, *front, *tray;
@@ -37,6 +38,15 @@ static void trace(const char *event) {
 @property BOOL latest;
 @property(strong) id keyboard;
 @property NSInteger liveCount;
+@end
+@interface MDNApp ()
+- (void)press:(int)tag text:(NSString *)text;
+- (void)cancelForm;
+- (void)submitForm:(NSString *)text;
+- (void)startFormForAction:(NSDictionary *)action index:(NSUInteger)index;
+- (void)startFormForRetry;
+- (void)startFormForClose:(NSDictionary *)item unread:(BOOL)unread;
+- (void)sendAction:(NSDictionary *)action index:(NSUInteger)index option:(NSInteger)option comment:(NSString *)comment;
 @end
 static void clicked(const void *, int, const void *, size_t);
 @implementation MDNApp
@@ -88,6 +98,15 @@ static void clicked(const void *, int, const void *, size_t);
                                              return [app.preferences handleKey:event];
                                          if (app.inbox.window.isKeyWindow)
                                              return [app.inbox handleKey:event];
+                                         NSPanel *panel = (__bridge NSPanel *)app.panel;
+                                         if (event.keyCode == 53 && panel.visible &&
+                                             !panel.ignoresMouseEvents) {
+                                             if (app.form)
+                                                 [app cancelForm];
+                                             else
+                                                 [app press:MDNClose text:nil];
+                                             return nil;
+                                         }
                                          return event;
                                      }];
     NSMenu *main = [NSMenu new];
@@ -228,6 +247,7 @@ static void clicked(const void *, int, const void *, size_t);
             _latest = NO;
             self.recent = nil;
             _hidden = NO;
+            self.form = nil;
             if (_hover || _menu) {
                 _menu = _hover = NO;
                 [self pause];
@@ -288,8 +308,11 @@ static void clicked(const void *, int, const void *, size_t);
                                        }];
                               }];
     } else if ([type isEqual:@"saveError"]) {
-        if (confirm(@"设置保存失败", d[@"text"], @"重试", nil))
+        [_preferences saveFailed];
+        if (confirm(@"设置保存失败", d[@"text"], @"重试", nil)) {
+            [_preferences retrySaveStarted];
             [self send:@{@"type" : @"retrySave"}];
+        }
     } else if ([type isEqual:@"message"]) {
         NSAlert *a = [NSAlert new];
         a.messageText = @"通知中心";
@@ -303,7 +326,8 @@ static void clicked(const void *, int, const void *, size_t);
     completion(UNNotificationPresentationOptionList);
 }
 - (void)pause {
-    [self send:@{@"type" : @"pause", @"active" : jsonBool(_hover || _modal || _inbox.stackOnly || _menu)}];
+    [self send:@{@"type" : @"pause",
+                 @"active" : jsonBool(_hover || _modal || _inbox.stackOnly || _menu || self.form != nil)}];
 }
 - (void)render:(BOOL)enter {
     if (!_panel)
@@ -344,8 +368,20 @@ static void clicked(const void *, int, const void *, size_t);
     }
     BOOL detail = !hidden && (_hover || NSWorkspace.sharedWorkspace.voiceOverEnabled);
     NSNumber *progress = value(i[@"progress"]), *wait = value(i[@"wait"]);
+    BOOL formActive = self.form != nil;
+    NSDictionary *formAction = formActive ? self.form[@"action"] : nil;
+    NSArray *formOptions = [formAction[@"options"] isKindOfClass:NSArray.class] ? formAction[@"options"] : @[];
+    NSString *formLabel = formAction[@"label"] ?: @"确认";
+    NSInteger formSelected = [self.form[@"option"] integerValue];
     NSMutableArray *buttons = [NSMutableArray array];
-    if (!hidden && _menu) {
+    if (formActive) {
+        for (NSUInteger j = 0; j < formOptions.count; j++)
+            [buttons addObject:@[ @(200 + j), formOptions[j], @"default" ]];
+        if (formOptions.count && formSelected >= 0 && formSelected < (NSInteger)formOptions.count)
+            formLabel = [NSString stringWithFormat:@"%@ · %@", formLabel, formOptions[formSelected]];
+        [buttons addObject:@[ @(MDNConfirm), formLabel,
+                              [formAction[@"style"] isEqual:@"danger"] ? @"danger" : @"primary" ]];
+    } else if (!hidden && _menu) {
         [buttons addObject:@[ @7, @"保留未读" ]];
         if ([i[@"group"] length])
             [buttons addObject:@[ @8, [i[@"muted"] boolValue] ? @"解除静音" : @"静音一小时" ]];
@@ -362,8 +398,8 @@ static void clicked(const void *, int, const void *, size_t);
         if ([i[@"retry"] boolValue])
             [buttons addObject:@[ @51, @"重试…", @"default" ]];
     }
-    NSString *expand =
-        _liveCount > 1 ? [NSString stringWithFormat:@"还有 %ld 条", (long)_liveCount - 1] : @"查看全文";
+    NSString *expand = formActive ? @"取消"
+        : _liveCount > 1 ? [NSString stringWithFormat:@"还有 %ld 条", (long)_liveCount - 1] : @"查看全文";
     NSMutableDictionary *data = [@{
         @"profile" : _profile,
         @"width" : t[@"width"],
@@ -378,25 +414,34 @@ static void clicked(const void *, int, const void *, size_t);
         @"detail" : wait ? [NSString stringWithFormat:@"%@ · %@ 秒", [i[@"status"] length] ? i[@"status"] : @"等待答复", wait]
                          : i[@"detail"],
         @"source" : i[@"source"] ?: @"",
-        @"status" : i[@"time"] ?: @"",
+        @"timestamp" : i[@"timestamp"] ?: @0,
         @"hidden" : @(hidden),
-        @"expand" : hidden ? @"" : expand,
+        @"expand" : hidden && !formActive ? @"" : expand,
         @"buttons" : buttons,
-        @"more" : @(!hidden && !wait),
-        @"menu" : @(_menu),
-        @"close" : @YES,
-        @"history" : @(!hidden),
+        @"more" : @(!hidden && !wait && !formActive),
+        @"menu" : @(_menu && !formActive),
+        @"close" : @(!hidden && !formActive),
+        @"history" : @(!hidden && !formActive),
         @"enter" : @(enter),
         @"replace" : @(enter),
-        @"page" : @(detail),
-        @"front" : @(detail),
+        @"page" : @(detail || formActive),
+        @"front" : @(formActive ? NO : detail),
         @"reduce" : @(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
     } mutableCopy];
+    if (formActive) {
+        data[@"form"] = @YES;
+        data[@"selected"] = @(formSelected >= 0 ? 200 + formSelected : -1);
+        data[@"needsChoice"] = jsonBool(formOptions.count > 0 && formSelected < 0);
+        data[@"danger"] = jsonBool([formAction[@"style"] isEqual:@"danger"] ||
+                                   [self.form[@"kind"] isEqual:@"close"]);
+        if ([formAction[@"comment"] boolValue])
+            data[@"comment"] = self.form[@"comment"] ?: @"";
+    }
     if (progress) {
         data[@"percent"] = [NSString stringWithFormat:@"%.0f%%", progress.doubleValue * 100];
         data[@"taskProgress"] = @YES;
     }
-    if (_island && !detail && !hidden && !wait && ![i[@"critical"] boolValue] && !buttons.count &&
+    if (_island && !detail && !hidden && !wait && !formActive && ![i[@"critical"] boolValue] && !buttons.count &&
         _liveCount == 1)
         data[@"compactAfter"] = @2.4;
     NSPanel *panel = (__bridge NSPanel *)_panel;
@@ -408,7 +453,33 @@ static void clicked(const void *, int, const void *, size_t);
                        progress ? 0 : [i[@"seconds"] doubleValue]);
     trace("appkit-render");
 }
-- (void)press:(int)tag {
+- (void)press:(int)tag text:(NSString *)text {
+    if (self.form) {
+        if (tag == MDNConfirm) {
+            [self submitForm:text];
+            return;
+        }
+        if (tag >= 200 && tag < 300) {
+            self.form[@"option"] = @(tag - 200);
+            if (self.form[@"comment"] != nil)
+                self.form[@"comment"] = text ?: @"";
+            [self render:NO];
+            return;
+        }
+        if (tag == MDNExpand || tag == MDNClose) {
+            [self cancelForm];
+            return;
+        }
+        if (tag == MDNEnter) {
+            _hover = YES;
+            return;
+        }
+        if (tag == MDNLeave) {
+            _hover = NO;
+            return;
+        }
+        return;
+    }
     if (_modal) {
         if (tag == MDNLeave)
             _hover = NO;
@@ -445,17 +516,17 @@ static void clicked(const void *, int, const void *, size_t);
         return;
     if (tag == MDNEnter || tag == MDNLeave) {
         _hover = tag == MDNEnter;
-        if (!_hover) {
+        if (!_hover)
             _menu = NO;
-            _hidden = _island;
-        }
         [self pause];
         [self render:NO];
         return;
     }
     if (tag == MDNClose || tag == 7) {
-        if (value(i[@"wait"]) && ![self ask:i title:@"收起并结束等待？" button:@"结束等待" input:nil])
+        if (value(i[@"wait"])) {
+            [self startFormForClose:i unread:(tag == 7 || [i[@"hidden"] boolValue])];
             return;
+        }
         [self send:@{
             @"type" : @"close",
             @"id" : i[@"id"],
@@ -470,6 +541,8 @@ static void clicked(const void *, int, const void *, size_t);
         return;
     }
     if (tag == MDNExpand) {
+        if (i)
+            _inbox.selection = i[@"id"];
         [_inbox showHistory:8];
         return;
     }
@@ -500,33 +573,126 @@ static void clicked(const void *, int, const void *, size_t);
         [self send:@{@"type" : @"snooze", @"id" : i[@"id"]}];
     else if (tag >= 100)
         [self send:@{@"type" : @"remind", @"id" : i[@"id"], @"minutes" : @(tag - 100)}];
-    else if (tag == 51)
-        [self retry:i];
-    else if (tag >= 30 && (NSUInteger)(tag - 30) < [i[@"actions"] count])
-        [self invoke:i action:i[@"actions"][tag - 30]];
+    else if (tag == 51) {
+        [self startFormForRetry];
+        return;
+    } else if (tag >= 30 && (NSUInteger)(tag - 30) < [i[@"actions"] count]) {
+        NSDictionary *action = i[@"actions"][tag - 30];
+        if ([action[@"confirm"] boolValue] || [action[@"options"] count] || [action[@"comment"] boolValue]) {
+            [self startFormForAction:action index:(NSUInteger)(tag - 30)];
+            return;
+        }
+        [self sendAction:action index:(NSUInteger)(tag - 30) option:-1 comment:nil];
+    }
     _menu = NO;
+    [self pause];
+    [self render:NO];
+}
+- (void)startFormForAction:(NSDictionary *)action index:(NSUInteger)index {
+    NSMutableDictionary *form =
+        [@{ @"kind" : @"action", @"index" : @(index), @"action" : action ?: @{}, @"option" : @(-1) } mutableCopy];
+    if ([action[@"comment"] boolValue])
+        form[@"comment"] = @"";
+    self.form = form;
+    _menu = NO;
+    [self pause];
+    [self render:NO];
+    NSPanel *panel = (__bridge NSPanel *)_panel;
+    if (panel)
+        [panel makeKeyWindow];
+}
+- (void)startFormForRetry {
+    self.form = [@{
+        @"kind" : @"retry",
+        @"option" : @(-1),
+        @"action" : @{ @"label" : @"重试", @"confirm" : @YES }
+    } mutableCopy];
+    _menu = NO;
+    [self pause];
+    [self render:NO];
+    NSPanel *panel = (__bridge NSPanel *)_panel;
+    if (panel)
+        [panel makeKeyWindow];
+}
+- (void)startFormForClose:(NSDictionary *)item unread:(BOOL)unread {
+    self.form = [@{
+        @"kind" : @"close",
+        @"unread" : @(unread),
+        @"option" : @(-1),
+        @"action" : @{ @"label" : @"结束等待", @"style" : @"danger", @"confirm" : @YES }
+    } mutableCopy];
+    _menu = NO;
+    [self pause];
+    [self render:NO];
+    NSPanel *panel = (__bridge NSPanel *)_panel;
+    if (panel)
+        [panel makeKeyWindow];
+}
+- (void)cancelForm {
+    self.form = nil;
+    [self pause];
+    [self render:NO];
+}
+- (void)sendAction:(NSDictionary *)action index:(NSUInteger)index option:(NSInteger)option comment:(NSString *)comment {
+    NSDictionary *i = _front;
+    if (!i || !action)
+        return;
+    NSMutableDictionary *event = [@{
+        @"type" : @"action",
+        @"id" : i[@"id"],
+        @"revision" : i[@"revision"] ?: @"",
+        @"index" : @(index)
+    } mutableCopy];
+    if ([action[@"options"] count])
+        event[@"option"] = @(MAX(0, option));
+    if ([action[@"comment"] boolValue])
+        event[@"comment"] = comment ?: @"";
+    [self send:event];
+}
+- (void)submitForm:(NSString *)text {
+    if (!self.form)
+        return;
+    NSMutableDictionary *form = self.form;
+    NSDictionary *action = form[@"action"];
+    NSString *kind = form[@"kind"];
+    NSInteger option = [form[@"option"] integerValue];
+    if ([kind isEqual:@"action"]) {
+        if ([action[@"options"] count] && option < 0)
+            return;
+        NSString *comment = [action[@"comment"] boolValue]
+            ? (text.length ? text : (form[@"comment"] ?: @""))
+            : nil;
+        [self sendAction:action
+                   index:[form[@"index"] unsignedIntegerValue]
+                  option:option
+                 comment:comment];
+    } else if ([kind isEqual:@"retry"]) {
+        NSDictionary *i = _front;
+        if (i)
+            [self send:@{@"type" : @"retry", @"id" : i[@"id"], @"revision" : i[@"revision"] ?: @""}];
+    } else if ([kind isEqual:@"close"]) {
+        NSDictionary *i = _front;
+        if (i)
+            [self send:@{@"type" : @"close", @"id" : i[@"id"], @"unread" : jsonBool([form[@"unread"] boolValue])}];
+    }
+    self.form = nil;
     [self pause];
     [self render:NO];
 }
 - (void)mute:(NSDictionary *)i {
     [self send:@{@"type" : @"mute", @"group" : i[@"group"], @"enabled" : jsonBool(![i[@"muted"] boolValue])}];
 }
-- (BOOL)ask:(NSDictionary *)i title:(NSString *)title button:(NSString *)button input:(NSView *)input {
-    _modal = YES;
-    [self pause];
-    BOOL accepted = confirm(title, i[@"title"], button, input);
-    _modal = NO;
-    [self pause];
-    return accepted;
-}
 - (void)retry:(NSDictionary *)i {
-    if ([self ask:i title:@"重试原决定？" button:@"重试" input:nil])
-        [self send:@{@"type" : @"retry", @"id" : i[@"id"], @"revision" : i[@"revision"]}];
+    if (confirmSafe(@"重试原决定？", i[@"title"], @"重试", nil))
+        [self send:@{@"type" : @"retry", @"id" : i[@"id"], @"revision" : i[@"revision"] ?: @""}];
 }
 - (void)invoke:(NSDictionary *)i action:(NSDictionary *)a {
-    NSMutableDictionary *event =
-        [@{@"type" : @"action", @"id" : i[@"id"], @"revision" : i[@"revision"], @"index" : a[@"index"]}
-            mutableCopy];
+    NSMutableDictionary *event = [@{
+        @"type" : @"action",
+        @"id" : i[@"id"],
+        @"revision" : i[@"revision"] ?: @"",
+        @"index" : a[@"index"]
+    } mutableCopy];
     NSPopUpButton *options = [NSPopUpButton new];
     NSTextField *comment = [NSTextField textFieldWithString:@""];
     comment.placeholderString = @"批注（选填）";
@@ -542,10 +708,9 @@ static void clicked(const void *, int, const void *, size_t);
     }
     input.frame = NSMakeRect(0, 0, 280, MAX(32, input.fittingSize.height));
     if (([a[@"confirm"] boolValue] || input.arrangedSubviews.count) &&
-        ![self ask:i
-             title:[@"确认" stringByAppendingString:a[@"label"]]
-            button:a[@"label"]
-             input:input.arrangedSubviews.count ? input : nil])
+        !confirmSafe([NSString stringWithFormat:@"确认%@：%@", a[@"label"], i[@"title"] ?: @""],
+                     a[@"comment"] ? @"可填写批注；确认后发送给请求方。" : @"确认后结果会发送给请求方。",
+                     a[@"label"], input.arrangedSubviews.count ? input : nil))
         return;
     if (options.numberOfItems)
         event[@"option"] = @(options.indexOfSelectedItem);
@@ -555,8 +720,11 @@ static void clicked(const void *, int, const void *, size_t);
 }
 @end
 
-static void clicked(const void *context, int tag, __unused const void *bytes, __unused size_t length) {
-    [(__bridge MDNApp *)context press:tag];
+static void clicked(const void *context, int tag, const void *bytes, size_t length) {
+    NSString *text = nil;
+    if (bytes && length)
+        text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    [(__bridge MDNApp *)context press:tag text:text];
 }
 void mdn_dispatch(const uint8_t *bytes, size_t length) {
     @autoreleasepool {

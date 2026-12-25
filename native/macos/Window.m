@@ -11,6 +11,17 @@ BOOL confirm(NSString *title, NSString *text, NSString *action, NSView *input) {
     [NSApp activateIgnoringOtherApps:YES];
     return [alert runModal] == NSAlertFirstButtonReturn;
 }
+BOOL confirmSafe(NSString *title, NSString *text, NSString *action, NSView *input) {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = title;
+    alert.informativeText = text ?: @"";
+    [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:action];
+    if (input)
+        alert.accessoryView = input;
+    [NSApp activateIgnoringOtherApps:YES];
+    return [alert runModal] == NSAlertSecondButtonReturn;
+}
 
 @implementation MDNWindow
 - (NSWindow *)window:(NSString *)title width:(CGFloat)w height:(CGFloat)h {

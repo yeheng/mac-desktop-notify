@@ -10,6 +10,7 @@
 @interface MDNSettingsGroup : NSBox
 @property NSInteger page;
 @property(strong) NSTextField *heading;
+@property(copy) NSString *sectionName;
 @end
 @implementation MDNSettingsGroup
 - (void)viewDidChangeEffectiveAppearance {
@@ -18,6 +19,283 @@
         self.fillColor = [NSColor.labelColor colorWithAlphaComponent:0.035];
         self.borderColor = [NSColor.labelColor colorWithAlphaComponent:0.085];
     }];
+}
+@end
+
+static NSColor *MDNPreviewColor(id value, NSInteger index, BOOL dark) {
+    NSColor *color = mdn_color(value);
+    if (color)
+        return color;
+    switch (index) {
+    case 0: return dark ? [NSColor colorWithWhite:0.16 alpha:1] : NSColor.whiteColor;
+    case 1: return dark ? NSColor.whiteColor : NSColor.blackColor;
+    case 2: return dark ? [NSColor colorWithWhite:0.84 alpha:1] : [NSColor colorWithWhite:0.12 alpha:1];
+    default: return NSColor.controlAccentColor;
+    }
+}
+
+// 设置页里的草稿预览：只读当前控件值，不写配置、不进历史。
+@interface MDNPreviewView : NSView
+@property NSInteger mode, sample, theme, lines, position;
+@property(strong) NSDictionary *draft;
+@property CGFloat width, fontSize, radius, padding, opacity, islandRadius, margin;
+@end
+@implementation MDNPreviewView
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isDark {
+    if (_theme == 2)
+        return YES;
+    if (_theme == 1)
+        return NO;
+    return [[self.effectiveAppearance
+        bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]]
+        isEqual:NSAppearanceNameDarkAqua];
+}
+- (NSColor *)colorAt:(NSInteger)index dark:(BOOL)dark {
+    NSArray *list = _draft[dark ? @"dark" : @"light"];
+    id value = [list isKindOfClass:NSArray.class] && list.count > (NSUInteger)index ? list[index] : nil;
+    return MDNPreviewColor(value, index, dark);
+}
+- (NSArray<NSArray<NSString *> *> *)samples {
+    return @[
+        @[ @"构建完成", @"42 个用例全部通过，用时 18 秒。", @"BuildKit", @"" ],
+        @[ @"构建失败", @"3 个用例失败：登录重定向、空邮箱校验、令牌刷新。点开查看完整日志与失败堆栈。", @"BuildKit", @"" ],
+        @[ @"正在上传构建产物", @"42.6 MB / 62.8 MB · 68%", @"BuildKit", @"68%" ],
+        @[ @"部署 v2.8 到生产环境？", @"发布窗口 22:00–23:00，回滚预案已确认。", @"ReleaseBot", @"" ]
+    ];
+}
+- (void)drawText:(NSString *)text
+              in:(NSRect)rect
+            font:(NSFont *)font
+           color:(NSColor *)color
+       alignment:(NSTextAlignment)alignment {
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    style.alignment = alignment;
+    [text drawWithRect:rect
+               options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+            attributes:@{
+                NSFontAttributeName : font,
+                NSForegroundColorAttributeName : color,
+                NSParagraphStyleAttributeName : style
+            }];
+}
+- (void)drawText:(NSString *)text in:(NSRect)rect font:(NSFont *)font color:(NSColor *)color {
+    [self drawText:text in:rect font:font color:color alignment:NSTextAlignmentLeft];
+}
+- (void)drawPill:(NSRect)rect fill:(NSColor *)fill text:(NSString *)text color:(NSColor *)color {
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:rect
+                                                         xRadius:MIN(14, NSHeight(rect) / 2)
+                                                         yRadius:MIN(14, NSHeight(rect) / 2)];
+    [fill setFill];
+    [path fill];
+    [self drawText:text
+                in:NSInsetRect(rect, 8, 0)
+              font:[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold]
+             color:color
+         alignment:NSTextAlignmentCenter];
+}
+- (void)drawRect:(NSRect)dirty {
+    [super drawRect:dirty];
+    NSRect bounds = self.bounds;
+    NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 1, 1)
+                                                        xRadius:10
+                                                        yRadius:10];
+    [[NSColor.labelColor colorWithAlphaComponent:0.03] setFill];
+    [box fill];
+    [[NSColor.labelColor colorWithAlphaComponent:0.08] setStroke];
+    box.lineWidth = 1;
+    [box stroke];
+    NSRect area = NSInsetRect(bounds, 14, 10);
+    BOOL dark = [self isDark];
+    if (_mode == 2)
+        [self drawIsland:area dark:dark];
+    else if (_mode == 1)
+        [self drawLayout:area dark:dark];
+    else
+        [self drawBanner:area dark:dark];
+}
+- (void)drawBanner:(NSRect)area dark:(BOOL)dark {
+    NSArray<NSArray<NSString *> *> *samples = self.samples;
+    NSArray<NSString *> *sample = samples[MIN(MAX(_sample, 0), 3)];
+    CGFloat fs = _fontSize > 0 ? _fontSize : 13;
+    CGFloat pad = _padding > 0 ? _padding : 16;
+    CGFloat radius = _radius > 0 ? _radius : 18;
+    [self drawText:[NSString stringWithFormat:@"横幅外观预览 · 宽 %.0f pt · 仅作用于横幅", _width]
+                in:NSMakeRect(NSMinX(area), 0, NSWidth(area), 16)
+              font:[NSFont systemFontOfSize:11]
+             color:NSColor.secondaryLabelColor];
+    NSInteger maxLines = MIN(MAX(1, _lines), 3);
+    CGFloat titleH = ceil(fs * 1.4) + 2;
+    CGFloat bodyH = maxLines * ceil(fs * 1.45);
+    CGFloat cardH = 14 + titleH + 4 + bodyH + 10 + 18 + 10 + (_sample == 2 ? 8 : 0) +
+                    (_sample == 3 ? 40 : 0);
+    CGFloat cardW = MIN(MAX(260, _width), NSWidth(area) - 8);
+    NSRect card = NSMakeRect(round(NSMidX(area) - cardW / 2), 20, cardW, cardH);
+    CGFloat r = MIN(radius, cardH / 2);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:card xRadius:r yRadius:r];
+    NSColor *background = [self colorAt:0 dark:dark];
+    CGFloat alpha = _opacity > 0 ? MIN(1, _opacity / 100.0) : 1;
+    [[background colorWithAlphaComponent:alpha] setFill];
+    [path fill];
+    [[NSColor.labelColor colorWithAlphaComponent:0.10] setStroke];
+    path.lineWidth = 1;
+    [path stroke];
+    CGFloat x = NSMinX(card) + pad;
+    CGFloat w = NSWidth(card) - 2 * pad;
+    CGFloat y = NSMinY(card) + 12;
+    [self drawText:sample[0]
+                in:NSMakeRect(x, y, w, titleH)
+              font:[NSFont systemFontOfSize:fs + 1 weight:NSFontWeightSemibold]
+             color:[self colorAt:1 dark:dark]];
+    y += titleH + 2;
+    [self drawText:sample[1]
+                in:NSMakeRect(x, y, w, bodyH)
+              font:[NSFont systemFontOfSize:fs]
+             color:[[self colorAt:2 dark:dark] colorWithAlphaComponent:0.84]];
+    y += bodyH + 8;
+    [self drawText:sample[2]
+                in:NSMakeRect(x, y, w * 0.55, 18)
+              font:[NSFont systemFontOfSize:11]
+             color:[[self colorAt:2 dark:dark] colorWithAlphaComponent:0.68]];
+    [self drawText:(_sample == 2 ? sample[3] : @"刚刚")
+                in:NSMakeRect(NSMaxX(card) - pad - 64, y, 64, 18)
+              font:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular]
+             color:[[self colorAt:2 dark:dark] colorWithAlphaComponent:0.74]
+         alignment:NSTextAlignmentRight];
+    y += 22;
+    if (_sample == 2) {
+        NSRect track = NSMakeRect(x, y, w, 5);
+        [[NSColor.labelColor colorWithAlphaComponent:0.11] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:track xRadius:2.5 yRadius:2.5] fill];
+        NSRect fill = NSMakeRect(x, y, w * 0.68, 5);
+        [[self colorAt:3 dark:dark] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:fill xRadius:2.5 yRadius:2.5] fill];
+        y += 10;
+    }
+    if (_sample == 3) {
+        CGFloat gap = 8;
+        CGFloat buttonW = (w - gap) / 2;
+        [self drawPill:NSMakeRect(x, y, buttonW, 28)
+                  fill:[self colorAt:3 dark:dark]
+                  text:@"批准 · 灰度 10%"
+                 color:NSColor.whiteColor];
+        NSColor *secondary = dark ? [NSColor colorWithWhite:0.16 alpha:1] : [NSColor whiteColor];
+        NSColor *ink = dark ? [NSColor colorWithSRGBRed:1 green:0.49 blue:0.46 alpha:1]
+                            : [NSColor colorWithSRGBRed:0.73 green:0.12 blue:0.14 alpha:1];
+        [self drawPill:NSMakeRect(x + buttonW + gap, y, buttonW, 28)
+                  fill:secondary
+                  text:@"拒绝"
+                 color:ink];
+    }
+}
+- (void)drawLayout:(NSRect)area dark:(BOOL)dark {
+    NSArray<NSString *> *positions = @[ @"右上", @"顶部居中", @"左上", @"右下", @"底部居中", @"左下" ];
+    NSInteger position = MIN(MAX(_position, 0), 5);
+    [self drawText:[NSString
+                       stringWithFormat:@"横幅布局预览 · %@ · 宽 %.0f pt · 边距 %.0f pt · 正文 %ld 行",
+                                        positions[position], _width, _margin, (long)MAX(1, _lines)]
+                in:NSMakeRect(NSMinX(area), 0, NSWidth(area), 16)
+              font:[NSFont systemFontOfSize:11]
+             color:NSColor.secondaryLabelColor];
+    NSRect screen = NSMakeRect(NSMinX(area) + 4, 20, NSWidth(area) - 8, NSHeight(area) - 26);
+    NSBezierPath *frame = [NSBezierPath bezierPathWithRoundedRect:screen xRadius:10 yRadius:10];
+    [[NSColor.labelColor colorWithAlphaComponent:0.04] setFill];
+    [frame fill];
+    [[NSColor.labelColor colorWithAlphaComponent:0.10] setStroke];
+    frame.lineWidth = 1;
+    [frame stroke];
+    CGFloat scale = NSWidth(screen) / 1000.0;
+    CGFloat cardW = MIN(NSWidth(screen) - 24, MAX(120, _width * scale));
+    NSInteger rows = MIN(MAX(_lines, 1), 3);
+    CGFloat cardH = 12 + rows * 13 + 10;
+    CGFloat gap = MAX(4, _margin * scale);
+    CGFloat x = position == 0 || position == 3 ? NSMaxX(screen) - gap - cardW
+                : position == 1 || position == 4 ? round(NSMidX(screen) - cardW / 2)
+                                                  : NSMinX(screen) + gap;
+    CGFloat y = position <= 2 ? NSMinY(screen) + gap : NSMaxY(screen) - gap - cardH;
+    NSRect card = NSMakeRect(x, y, cardW, cardH);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:card xRadius:7 yRadius:7];
+    [[self colorAt:0 dark:dark] setFill];
+    [path fill];
+    [[NSColor.labelColor colorWithAlphaComponent:0.12] setStroke];
+    path.lineWidth = 1;
+    [path stroke];
+    CGFloat fs = MAX(10, MIN(13, _fontSize > 0 ? _fontSize : 13)) - 1;
+    [self drawText:@"构建完成"
+                in:NSMakeRect(x + 10, y + 7, cardW - 20, 15)
+              font:[NSFont systemFontOfSize:fs weight:NSFontWeightSemibold]
+             color:[self colorAt:1 dark:dark]];
+    for (NSInteger i = 0; i < rows; i++) {
+        NSString *line = i == 0 ? @"42 个用例全部通过，用时 18 秒。" : @"点开查看完整日志";
+        [self drawText:line
+                    in:NSMakeRect(x + 10, y + 22 + i * 13, cardW - 20, 12)
+                  font:[NSFont systemFontOfSize:9]
+                 color:[[self colorAt:2 dark:dark] colorWithAlphaComponent:0.72]];
+    }
+}
+- (void)drawIsland:(NSRect)area dark:(BOOL)dark {
+    NSArray<NSArray<NSString *> *> *samples = self.samples;
+    NSArray<NSString *> *sample = samples[MIN(MAX(_sample, 0), 3)];
+    [self drawText:[NSString stringWithFormat:@"灵动岛预览 · 圆角 %.0f pt（0–48，默认 32）", _islandRadius]
+                in:NSMakeRect(NSMinX(area), 0, NSWidth(area), 16)
+              font:[NSFont systemFontOfSize:11]
+             color:NSColor.secondaryLabelColor];
+    NSRect screen = NSMakeRect(NSMinX(area) + 4, 22, NSWidth(area) - 8, NSHeight(area) - 30);
+    NSBezierPath *frame = [NSBezierPath bezierPathWithRoundedRect:screen xRadius:10 yRadius:10];
+    [[NSColor.labelColor colorWithAlphaComponent:0.05] setFill];
+    [frame fill];
+    [[NSColor.labelColor colorWithAlphaComponent:0.10] setStroke];
+    frame.lineWidth = 1;
+    [frame stroke];
+    CGFloat w = MIN(440, NSWidth(screen) - 48);
+    CGFloat h = 92;
+    NSRect island = NSMakeRect(round(NSMidX(screen) - w / 2), NSMinY(screen), w, h);
+    CGFloat r = MIN(_islandRadius, h / 2);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:island xRadius:r yRadius:r];
+    [[NSColor blackColor] setFill];
+    [path fill];
+    CGFloat x = NSMinX(island) + 22, width = NSWidth(island) - 44;
+    [self drawText:sample[2]
+                in:NSMakeRect(x, NSMinY(island) + 10, width * 0.6, 16)
+              font:[NSFont systemFontOfSize:11 weight:NSFontWeightMedium]
+             color:[NSColor colorWithWhite:0.62 alpha:1]];
+    [self drawText:(_sample == 2 ? sample[3] : @"刚刚")
+                in:NSMakeRect(NSMaxX(island) - 22 - 56, NSMinY(island) + 10, 56, 16)
+              font:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular]
+             color:[NSColor colorWithWhite:0.62 alpha:1]
+         alignment:NSTextAlignmentRight];
+    [self drawText:sample[0]
+                in:NSMakeRect(x, NSMinY(island) + 30, width, 20)
+              font:[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold]
+             color:NSColor.whiteColor];
+    [self drawText:sample[1]
+                in:NSMakeRect(x, NSMinY(island) + 52, width, 18)
+              font:[NSFont systemFontOfSize:12]
+             color:[NSColor colorWithWhite:0.84 alpha:1]];
+    if (_sample == 2 || _sample == 3) {
+        CGFloat y = NSMinY(island) + h - 24;
+        NSColor *accent = [NSColor colorWithSRGBRed:0.33 green:0.90 blue:0.78 alpha:1];
+        if (_sample == 2) {
+            NSRect track = NSMakeRect(x, y, width, 5);
+            [[NSColor colorWithWhite:1 alpha:0.14] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:track xRadius:2.5 yRadius:2.5] fill];
+            [[NSColor colorWithSRGBRed:0.33 green:0.90 blue:0.78 alpha:1] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x, y, width * 0.68, 5)
+                                            xRadius:2.5
+                                            yRadius:2.5] fill];
+        } else {
+            CGFloat gap = 8, buttonW = (width - gap) / 2;
+            [self drawPill:NSMakeRect(x, y - 4, buttonW, 24)
+                      fill:NSColor.whiteColor
+                      text:@"批准…"
+                     color:NSColor.blackColor];
+            [self drawPill:NSMakeRect(x + buttonW + gap, y - 4, buttonW, 24)
+                      fill:[NSColor colorWithWhite:1 alpha:0.14]
+                      text:@"拒绝…"
+                     color:accent];
+        }
+    }
 }
 @end
 
@@ -41,6 +319,13 @@
 @property(strong) NSSegmentedControl *theme;
 @property(strong) NSSwitch *sound, *redact, *quiet;
 @property(strong) NSTextField *start, *end, *width, *margin, *lines, *triggerWidth, *triggerHeight, *delay;
+@property(strong) NSTextField *statusLabel;
+@property(strong) NSButton *saveButton, *undoButton;
+@property(strong) MDNPreviewView *bannerPreview, *layoutPreview, *islandPreview;
+@property(strong) NSMutableArray<NSPopUpButton *> *previewSamples;
+@property(strong) NSString *baseline;
+@property NSInteger previewSample;
+@property BOOL dirty, saving, savedFlash, errorShown, allowClose;
 @end
 
 @implementation MDNSettingsWindow
@@ -58,7 +343,92 @@
         [well deactivate];
 }
 - (void)controlTextDidChange:(NSNotification *)n {
-    [self filterSettings];
+    if (n.object == _settingsSearch) {
+        [self filterSettings];
+        return;
+    }
+    [self edited];
+}
+- (void)edited {
+    _savedFlash = NO;
+    _errorShown = NO;
+    [self updateDirty];
+    [self refreshPreview];
+}
+- (void)controlChanged:(id)sender {
+    if (sender == _settingsSearch)
+        return;
+    [self edited];
+}
+- (void)showStatus:(NSString *)text color:(NSColor *)color {
+    _statusLabel.stringValue = text ?: @"";
+    _statusLabel.textColor = color ?: NSColor.secondaryLabelColor;
+}
+- (NSString *)snapshot {
+    NSMutableArray *parts = [NSMutableArray array];
+    NSMutableArray *values = [NSMutableArray arrayWithArray:@[
+        _draft[@"light"] ?: NSNull.null, _draft[@"dark"] ?: NSNull.null,
+        _metrics[0].stringValue ?: @"", _metrics[1].stringValue ?: @"",
+        _metrics[2].stringValue ?: @"", _metrics[3].stringValue ?: @"",
+        @(_focus.indexOfSelectedItem), _dwell.stringValue ?: @"",
+        @(_useIsland.state), @(_follow.state), @(_login.state), @(_sound.state),
+        @(_redact.state), @(_quiet.state), _start.stringValue ?: @"", _end.stringValue ?: @"",
+        @(_theme.selectedSegment), @(_position.indexOfSelectedItem),
+        @(_mirror.indexOfSelectedItem), _width.stringValue ?: @"", _margin.stringValue ?: @"",
+        _lines.stringValue ?: @"", @(_islandRadius.integerValue), _triggerWidth.stringValue ?: @"",
+        _triggerHeight.stringValue ?: @"", _delay.stringValue ?: @""
+    ]];
+    for (id value in values)
+        [parts addObject:[value description] ?: @""];
+    return [parts componentsJoinedByString:@"\x1f"];
+}
+- (void)updateDirty {
+    if (!_saveButton)
+        return;
+    _dirty = _baseline.length > 0 && ![[self snapshot] isEqualToString:_baseline];
+    _saveButton.enabled = _dirty && !_saving;
+    _undoButton.enabled = _dirty && !_saving;
+    if (_saving || _errorShown)
+        return;
+    if (_dirty) {
+        [self showStatus:@"未保存修改" color:NSColor.secondaryLabelColor];
+    } else if (_savedFlash) {
+        [self showStatus:@"已保存" color:NSColor.secondaryLabelColor];
+    } else {
+        [self showStatus:@"" color:NSColor.secondaryLabelColor];
+    }
+}
+- (void)refreshPreview {
+    if (!_bannerPreview)
+        return;
+    NSArray<MDNPreviewView *> *views = @[ _bannerPreview, _layoutPreview, _islandPreview ];
+    for (MDNPreviewView *view in views) {
+        view.draft = _draft;
+        view.sample = _previewSample;
+        view.theme = _theme.selectedSegment;
+        view.width = _width.stringValue.length && _width.stringValue.doubleValue > 0
+                         ? _width.stringValue.doubleValue
+                         : 356;
+        view.margin = _margin.stringValue.length ? _margin.stringValue.doubleValue : 12;
+        view.lines = MAX(1, _lines.integerValue ?: 2);
+        view.position = _position.indexOfSelectedItem;
+        NSString *fontSize = _metrics[0].stringValue;
+        NSString *radius = _metrics[1].stringValue;
+        NSString *padding = _metrics[2].stringValue;
+        NSString *opacity = _metrics[3].stringValue;
+        view.fontSize = fontSize.length ? fontSize.doubleValue : 13;
+        view.radius = radius.length ? radius.doubleValue : 18;
+        view.padding = padding.length ? padding.doubleValue : 16;
+        view.opacity = opacity.length ? opacity.doubleValue : 100;
+        view.islandRadius = _islandRadius.integerValue;
+        [view setNeedsDisplay:YES];
+    }
+}
+- (void)changeSample:(NSPopUpButton *)sender {
+    _previewSample = sender.indexOfSelectedItem;
+    for (NSPopUpButton *popup in _previewSamples)
+        [popup selectItemAtIndex:_previewSample];
+    [self refreshPreview];
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)v {
     return self.settingsPages.count;
@@ -88,7 +458,6 @@
 - (NSTextField *)field:(NSString *)label {
     NSTextField *field = [NSTextField textFieldWithString:@""];
     [field setAccessibilityLabel:label];
-    field.placeholderString = @"默认";
     return field;
 }
 - (NSArray *)settingsPages {
@@ -136,6 +505,7 @@
         [[MDNSettingsGroup alloc] initWithFrame:NSMakeRect(22, 0, NSWidth(_form.bounds) - 44, 44)];
     box.heading = heading;
     box.page = page;
+    box.sectionName = name;
     box.boxType = NSBoxCustom;
     box.titlePosition = NSNoTitle;
     box.contentViewMargins = NSZeroSize;
@@ -185,6 +555,14 @@
         }
         if ([c isKindOfClass:NSSwitch.class] || [c isKindOfClass:NSPopUpButton.class])
             [c setAccessibilityLabel:title];
+        if (([c isKindOfClass:NSSwitch.class] || [c isKindOfClass:NSPopUpButton.class] ||
+             [c isKindOfClass:NSSegmentedControl.class]) &&
+            !c.target) {
+            c.target = self;
+            c.action = @selector(controlChanged:);
+        } else if ([c isKindOfClass:NSTextField.class] && ((NSTextField *)c).isEditable) {
+            ((NSTextField *)c).delegate = self;
+        }
         x -= size.width;
         c.frame = NSMakeRect(x, round((rowHeight - size.height) / 2), size.width, size.height);
         c.autoresizingMask = NSViewMinXMargin;
@@ -211,6 +589,30 @@
     row.identifier = keywords;
     [box.contentView addSubview:row];
 }
+- (void)previewRow:(NSView *)view height:(CGFloat)height keywords:(NSString *)keywords {
+    MDNSettingsGroup *box = _sections.lastObject;
+    CGFloat width = NSWidth(box.contentView.bounds);
+    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    row.autoresizingMask = NSViewWidthSizable;
+    view.frame = NSMakeRect(8, 6, width - 16, height - 12);
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [row addSubview:view];
+    NSBox *line = [[NSBox alloc] initWithFrame:NSMakeRect(14, 0, width - 28, 1)];
+    line.boxType = NSBoxSeparator;
+    line.autoresizingMask = NSViewWidthSizable;
+    [row addSubview:line];
+    row.identifier = keywords;
+    [box.contentView addSubview:row];
+}
+- (NSPopUpButton *)previewSamplePopup {
+    NSPopUpButton *popup =
+        [self popup:@[ @"普通", @"长文", @"进度", @"审批" ]];
+    [popup selectItemAtIndex:_previewSample];
+    popup.target = self;
+    popup.action = @selector(changeSample:);
+    [_previewSamples addObject:popup];
+    return popup;
+}
 - (void)filterSettings {
     NSString *query =
         [_settingsSearch.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
@@ -224,7 +626,10 @@
     CGFloat y = 10;
     for (MDNSettingsGroup *box in _sections) {
         NSString *category = self.settingsPages[box.page];
-        NSString *group = [category stringByAppendingString:box.heading.stringValue];
+        box.heading.stringValue = query.length
+            ? [NSString stringWithFormat:@"%@ · %@", category, box.sectionName]
+            : box.sectionName;
+        NSString *group = [category stringByAppendingString:box.sectionName];
         BOOL all = query.length ? [group localizedCaseInsensitiveContainsString:query] : box.page == _page;
         CGFloat height = 0;
         for (NSView *row in box.contentView.subviews) {
@@ -315,6 +720,13 @@
               frame:NSMakeRect(205, 300, 585, 24)
                mask:NSViewWidthSizable | NSViewMinYMargin | NSViewMaxYMargin];
         self.sections = [NSMutableArray array];
+        self.previewSamples = [NSMutableArray array];
+        self.bannerPreview = [[MDNPreviewView alloc] initWithFrame:NSZeroRect];
+        _bannerPreview.mode = 0;
+        self.layoutPreview = [[MDNPreviewView alloc] initWithFrame:NSZeroRect];
+        _layoutPreview.mode = 1;
+        self.islandPreview = [[MDNPreviewView alloc] initWithFrame:NSZeroRect];
+        _islandPreview.mode = 2;
         [self section:@"启动与显示" page:0];
         [self row:@"登录时启动"
             controls:@[ self.login = [NSSwitch new] ]
@@ -329,7 +741,8 @@
 
         [self section:@"通知方式" page:1];
         [self row:@"通知模式"
-            controls:@[ self.focus = [self popup:@[ @"日常", @"编程", @"专注", @"演示", @"安静" ]] ]];
+            controls:@[ self.focus = [self popup:@[ @"日常", @"编程", @"专注", @"演示", @"安静" ]] ]
+                note:@"日常显示全部；编程、专注、演示只保留重要与待处理消息；安静模式全部静默只进历史。"];
         [self row:@"系统通知镜像"
             controls:@[ self.mirror = [self popup:@[ @"关闭", @"仅未展示时", @"始终" ]] ]
                 note:@"将通知同时发送到 macOS 通知中心。"];
@@ -344,43 +757,69 @@
         _start.placeholderString = @"22:00";
         _end.placeholderString = @"08:00";
 
-        [self section:@"横幅布局" page:2];
+        [self section:@"预览" page:2];
+        [self row:@"预览样例" controls:@[ [self previewSamplePopup] ]];
+        [self previewRow:_layoutPreview
+                  height:210
+                keywords:@"预览 横幅 布局 位置 宽度 边距 正文行数"];
+        [self section:@"位置与尺寸" page:2];
         [self row:@"横幅位置"
             controls:@[ self.position =
-                            [self popup:@[ @"右上", @"顶部居中", @"左上", @"右下", @"底部居中", @"左下" ]] ]];
+                            [self popup:@[ @"右上", @"顶部居中", @"左上", @"右下", @"底部居中", @"左下" ]] ]
+                note:@"只影响横幅；灵动岛固定在屏幕顶部中央。"];
         [self row:@"展开宽度（pt）" controls:@[ self.width = [self field:@"宽度"] ]
-                note:@"灵动岛默认展开宽度为 540 pt。"];
-        [self row:@"屏幕边距（pt）" controls:@[ self.margin = [self field:@"边距"] ]];
-        [self row:@"正文行数" controls:@[ self.lines = [self field:@"正文行数"] ]];
+                note:@"横幅与灵动岛共用；灵动岛默认展开宽度为 540 pt。"];
+        [self row:@"屏幕边距（pt）" controls:@[ self.margin = [self field:@"边距"] ]
+                note:@"横幅距屏幕边缘的留白。"];
+        [self row:@"正文行数" controls:@[ self.lines = [self field:@"正文行数"] ]
+                note:@"横幅与灵动岛共用。"];
+        [self section:@"预览" page:3];
+        [self row:@"预览样例" controls:@[ [self previewSamplePopup] ]];
+        [self previewRow:_islandPreview
+                  height:206
+                keywords:@"预览 灵动岛 圆角 悬停"];
         [self section:@"显示方式" page:3];
         [self row:@"使用灵动岛"
             controls:@[ self.useIsland = [NSSwitch new] ]
-                note:@"在屏幕顶部居中显示，悬停可查看最近通知。"];
+                note:@"在屏幕顶部居中显示，悬停可查看最近通知；关闭后使用横幅。"];
         self.islandRadius = [NSSlider sliderWithValue:32 minValue:0 maxValue:48 target:self
                                                action:@selector(changeIslandRadius)];
         _islandRadius.continuous = YES;
         self.radiusValue = [NSTextField labelWithString:@"32 pt"];
-        [self row:@"灵动岛圆角" controls:@[ _islandRadius, _radiusValue ]];
-        [self section:@"悬停触发" page:3];
-        [self row:@"触发区域宽度（pt）" controls:@[ self.triggerWidth = [self field:@"触发区宽度"] ]];
-        [self row:@"触发区域高度（pt）" controls:@[ self.triggerHeight = [self field:@"触发区高度"] ]];
-        [self row:@"悬停延迟（毫秒）" controls:@[ self.delay = [self field:@"悬停延迟"] ]];
+        [self row:@"灵动岛圆角"
+            controls:@[ _islandRadius, _radiusValue,
+                        [self button:@"默认" action:@selector(resetIslandRadius)] ]
+                note:@"0–48 pt，默认 32 pt；拖动可立即预览。"];
+        [self section:@"顶部悬停" page:3];
+        [self row:@"顶部悬停区域宽度（pt）" controls:@[ self.triggerWidth = [self field:@"悬停区域宽度"] ]
+                note:@"鼠标移到屏幕顶部中央这块区域会展开最近通知。"];
+        [self row:@"顶部悬停区域高度（pt）" controls:@[ self.triggerHeight = [self field:@"悬停区域高度"] ]];
+        [self row:@"展开等待时间（秒）" controls:@[ self.delay = [self field:@"展开等待时间"] ]
+                note:@"默认 0.25 秒；0 表示立即展开。"];
 
-        [self section:@"横幅主题" page:4];
+        [self section:@"预览" page:4];
+        [self row:@"预览样例" controls:@[ [self previewSamplePopup] ]];
+        [self previewRow:_bannerPreview
+                  height:236
+                keywords:@"预览 横幅 外观 颜色 字号 圆角 内边距 不透明度"];
+        [self section:@"横幅主题（仅横幅）" page:4];
         self.theme = [NSSegmentedControl segmentedControlWithLabels:@[ @"跟随系统", @"浅色", @"深色" ]
                                                        trackingMode:NSSegmentSwitchTrackingSelectOne
                                                              target:nil
                                                              action:nil];
         [_theme setAccessibilityLabel:@"应用外观"];
-        [self row:@"应用外观" controls:@[ _theme ]];
+        [self row:@"应用外观" controls:@[ _theme ]
+                note:@"这里的外观与配色只影响横幅，灵动岛使用独立样式。"];
         self.metrics = @[
             [self field:@"字号"], [self field:@"圆角"], [self field:@"左右内边距"], [self field:@"不透明度"]
         ];
+        for (NSTextField *field in _metrics)
+            field.placeholderString = @"默认";
         [self row:@"字号（pt）" controls:@[ _metrics[0] ]];
         [self row:@"横幅圆角（pt）" controls:@[ _metrics[1] ]];
         [self row:@"左右内边距（pt）" controls:@[ _metrics[2] ]];
         [self row:@"不透明度（%）" controls:@[ _metrics[3] ]];
-        [self section:@"横幅配色" page:4];
+        [self section:@"横幅配色（仅横幅）" page:4];
         self.wells = [NSMutableArray array];
         for (NSString *mode in @[ @"浅色", @"深色" ]) {
             NSMutableArray *group = [NSMutableArray array];
@@ -412,13 +851,16 @@
         NSBox *footer = [NSBox new];
         footer.boxType = NSBoxSeparator;
         [self place:footer in:w frame:NSMakeRect(227, 60, 541, 1) mask:NSViewWidthSizable];
-        [self place:[self button:@"撤销修改" action:@selector(loadSettings)]
-                 in:w
-              frame:NSMakeRect(225, 14, 110, 32)
-               mask:NSViewNotSizable];
-        NSButton *save = [self button:@"保存" action:@selector(save)];
-        save.keyEquivalent = @"\r";
-        [self place:save in:w frame:NSMakeRect(672, 14, 98, 32) mask:NSViewMinXMargin];
+        self.undoButton = [self button:@"撤销修改" action:@selector(loadSettings)];
+        [self place:_undoButton in:w frame:NSMakeRect(225, 14, 110, 32) mask:NSViewNotSizable];
+        self.statusLabel = [NSTextField labelWithString:@""];
+        _statusLabel.font = [NSFont systemFontOfSize:12];
+        _statusLabel.textColor = NSColor.secondaryLabelColor;
+        _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        [self place:_statusLabel in:w frame:NSMakeRect(345, 20, 310, 18) mask:NSViewWidthSizable];
+        self.saveButton = [self button:@"保存" action:@selector(save)];
+        _saveButton.keyEquivalent = @"\r";
+        [self place:_saveButton in:w frame:NSMakeRect(672, 14, 98, 32) mask:NSViewMinXMargin];
     }
     if (!self.window.visible) {
         _settingsSearch.stringValue = @"";
@@ -426,6 +868,26 @@
         [self loadSettings];
     }
     [self show:self.window];
+}
+- (BOOL)windowShouldClose:(id)sender {
+    if (!_dirty || _allowClose) {
+        _allowClose = NO;
+        return YES;
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"关闭设置？";
+    alert.informativeText = @"未保存的修改会丢失。";
+    [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:@"关闭"];
+    __weak MDNSettingsWindow *weak = self;
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                      if (response == NSAlertSecondButtonReturn) {
+                          weak.allowClose = YES;
+                          [weak.window close];
+                      }
+                  }];
+    return NO;
 }
 - (NSArray *)metricKeys {
     return @[ @"fontSize", @"radius", @"padding", @"opacity" ];
@@ -448,6 +910,7 @@
 }
 - (void)resetProfile {
     [self loadProfile:@{}];
+    [self edited];
 }
 - (void)changeProfileColor:(NSColorWell *)well {
     NSUInteger index = [_wells indexOfObject:well];
@@ -462,43 +925,49 @@
         [NSString stringWithFormat:@"#%02lX%02lX%02lX", lround(c.redComponent * 255),
                                    lround(c.greenComponent * 255), lround(c.blueComponent * 255)];
     _draft[key] = colors;
+    [self edited];
 }
 - (BOOL)invalid:(NSTextField *)field hint:(NSString *)hint {
-    for (MDNSettingsGroup *box in _sections)
-        if ([field isDescendantOf:box])
-            _page = box.page;
-    _settingsSearch.stringValue = @"";
-    [self filterSettings];
+    NSString *query =
+        [_settingsSearch.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (!query.length) {
+        for (MDNSettingsGroup *box in _sections)
+            if ([field isDescendantOf:box])
+                _page = box.page;
+        if (_sidebar.selectedRow != _page)
+            [_sidebar selectRowIndexes:[NSIndexSet indexSetWithIndex:_page] byExtendingSelection:NO];
+        [self filterSettings];
+    }
     [field scrollRectToVisible:field.bounds];
     [self.window makeFirstResponder:field];
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = [NSString stringWithFormat:@"请检查%@", field.accessibilityLabel];
-    alert.informativeText = hint;
-    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+    _errorShown = YES;
+    [self showStatus:[NSString stringWithFormat:@"请检查%@：%@", field.accessibilityLabel, hint]
+               color:NSColor.systemRedColor];
     return NO;
 }
 - (BOOL)validateSettings {
-    NSArray *fields = @[ _dwell, _width, _margin, _lines, _triggerWidth, _triggerHeight, _delay ];
-    NSArray *min = @[ @0.1, @160, @0, @1, @40, @4, @0, @10, @0, @6, @60 ];
-    NSArray *max = @[ @60, @1200, @80, @20, @600, @80, @1500, @32, @48, @32, @100 ];
+    NSArray<NSTextField *> *fields = @[ _dwell, _width, _margin, _lines, _triggerWidth, _triggerHeight, _delay ];
+    NSArray<NSNumber *> *min = @[ @0.1, @160, @0, @1, @40, @4, @0, @10, @0, @6, @60 ];
+    NSArray<NSNumber *> *max = @[ @60, @1200, @80, @20, @600, @80, @1.5, @32, @48, @32, @100 ];
+    NSArray<NSNumber *> *integers = @[ @NO, @NO, @NO, @YES, @YES, @YES, @NO, @NO, @NO, @NO, @NO ];
     NSUInteger i = 0;
     for (NSTextField *field in [fields arrayByAddingObjectsFromArray:_metrics]) {
         NSString *key = i < fields.count ? nil : self.metricKeys[i - fields.count];
-        if (key && !field.stringValue.length)
+        if (key && !field.stringValue.length) {
             [_draft removeObjectForKey:key];
-        else {
-            double n = field.doubleValue;
-            BOOL integer = i >= 3 && !key;
-            if (![field.stringValue rangeOfString:@"^[0-9]+([.][0-9]+)?$" options:NSRegularExpressionSearch]
-                     .length ||
-                !isfinite(n) || n < [min[i] doubleValue] || n > [max[i] doubleValue] ||
-                (integer && n != floor(n)))
-                return [self invalid:field
-                                hint:[NSString stringWithFormat:@"请输入 %@ 到 %@ 之间的%@。", min[i], max[i],
-                                                                integer ? @"整数" : @"数值"]];
-            if (key)
-                _draft[key] = @(n);
+            i++;
+            continue;
         }
+        double n = field.doubleValue;
+        BOOL integer = integers[i].boolValue;
+        if (![field.stringValue rangeOfString:@"^[0-9]+([.][0-9]+)?$" options:NSRegularExpressionSearch]
+                 .length ||
+            !isfinite(n) || n < min[i].doubleValue || n > max[i].doubleValue || (integer && n != floor(n)))
+            return [self invalid:field
+                            hint:[NSString stringWithFormat:@"请输入 %@ 到 %@ 之间的%@。", min[i], max[i],
+                                                            integer ? @"整数" : @"数值"]];
+        if (key)
+            _draft[key] = @(n);
         i++;
     }
     for (NSTextField *field in @[ _start, _end ])
@@ -514,15 +983,25 @@
     [self.host previewRadius:radius];
 }
 - (void)restoreIslandRadius {
-    [self applyIslandRadius:[(self.host.settings[@"toast"][@"islandRadius"] ?: @32) integerValue]];
+    NSInteger stored = [(self.host.settings[@"toast"][@"islandRadius"] ?: @32) integerValue];
+    [self applyIslandRadius:stored ?: 32];
 }
 - (void)changeIslandRadius {
     [self applyIslandRadius:lround(_islandRadius.doubleValue)];
+    [self edited];
+}
+- (void)resetIslandRadius {
+    [self applyIslandRadius:32];
+    [self edited];
 }
 - (void)loadSettings {
+    if (!self.window)
+        return;
+    BOOL wasSaving = _saving;
+    _saving = NO;
     [self restoreIslandRadius];
     NSDictionary *settings = self.host.settings;
-    if (!self.window || !settings)
+    if (!settings)
         return;
     [self loadProfile:self.host.profile];
     NSDictionary *quiet = settings[@"quiet"], *toast = settings[@"toast"];
@@ -540,11 +1019,45 @@
     _lines.integerValue = [toast[@"bodyMaxLines"] integerValue];
     _triggerWidth.integerValue = [toast[@"islandTriggerWidth"] integerValue];
     _triggerHeight.integerValue = [toast[@"islandTriggerHeight"] integerValue];
-    _delay.integerValue = [toast[@"islandTriggerDelayMs"] integerValue];
-    [_focus selectItemAtIndex:[self.modes indexOfObject:settings[@"focus"]]];
-    _theme.selectedSegment = [self.themes indexOfObject:settings[@"theme"]];
-    [_position selectItemAtIndex:[self.positions indexOfObject:settings[@"position"] ?: @"topRight"]];
-    [_mirror selectItemAtIndex:[self.mirrors indexOfObject:settings[@"mirror"] ?: @"off"]];
+    _delay.doubleValue = [toast[@"islandTriggerDelayMs"] doubleValue] / 1000.0;
+    [_focus selectItemAtIndex:MAX(0, (NSInteger)[self.modes indexOfObject:settings[@"focus"]])];
+    NSInteger themeIndex = [self.themes indexOfObject:settings[@"theme"]];
+    _theme.selectedSegment = themeIndex == NSNotFound ? 0 : themeIndex;
+    [_position selectItemAtIndex:MAX(0, (NSInteger)[self.positions
+                                                    indexOfObject:settings[@"position"] ?: @"topRight"])];
+    [_mirror selectItemAtIndex:MAX(0, (NSInteger)[self.mirrors
+                                                    indexOfObject:settings[@"mirror"] ?: @"off"])];
+    self.baseline = [self snapshot];
+    _errorShown = NO;
+    _savedFlash = wasSaving;
+    _dirty = NO;
+    [self refreshPreview];
+    [self updateDirty];
+}
+- (void)saveFailed {
+    _saving = NO;
+    _savedFlash = NO;
+    _errorShown = YES;
+    [self updateDirty];
+    [self showStatus:@"保存失败 · 请重试" color:NSColor.systemRedColor];
+}
+- (void)retrySaveStarted {
+    _saving = YES;
+    _errorShown = NO;
+    _savedFlash = NO;
+    _saveButton.enabled = NO;
+    _undoButton.enabled = NO;
+    [self showStatus:@"保存中…" color:NSColor.secondaryLabelColor];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(saveTimeout) object:nil];
+    [self performSelector:@selector(saveTimeout) withObject:nil afterDelay:1.5];
+}
+- (void)saveTimeout {
+    if (!_saving)
+        return;
+    _saving = NO;
+    _savedFlash = YES;
+    self.baseline = [self snapshot];
+    [self updateDirty];
 }
 - (void)installCli {
     [self.host send:@{@"type" : @"installCli"}];
@@ -558,6 +1071,12 @@
 - (void)save {
     if (![self validateSettings])
         return;
+    _errorShown = NO;
+    _saving = YES;
+    _savedFlash = NO;
+    _saveButton.enabled = NO;
+    _undoButton.enabled = NO;
+    [self showStatus:@"保存中…" color:NSColor.secondaryLabelColor];
     [self.host send:@{
         @"type" : @"configure",
         @"profile" : _draft,
@@ -582,8 +1101,10 @@
         @"islandRadius" : @(_islandRadius.integerValue),
         @"trigger" : @[
             @(MAX(0, _triggerWidth.integerValue)), @(MAX(0, _triggerHeight.integerValue)),
-            @(MAX(0, _delay.integerValue))
+            @(MAX(0, lround(_delay.doubleValue * 1000)))
         ]
     }];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(saveTimeout) object:nil];
+    [self performSelector:@selector(saveTimeout) withObject:nil afterDelay:1.5];
 }
 @end
